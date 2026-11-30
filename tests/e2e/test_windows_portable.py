@@ -70,6 +70,38 @@ def test_status_reader_serializes_replacement(tmp_path, monkeypatch):
     assert portable.read_record(path) == current
 
 
+def test_role_exits_during_image_query(monkeypatch, tmp_path):
+    import sys
+    import pywintypes
+    import win32process
+    from upload_platform.domain.core import Problem
+    from upload_platform.portable import live_process, process_creation
+
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+    ) as child:
+        record = {
+            "pid": child.pid,
+            "creation_time": process_creation(child._handle),
+            "bundle": str(tmp_path),
+        }
+
+        def denied(*_):
+            raise pywintypes.error(5, "GetModuleFileNameEx", "access denied")
+
+        monkeypatch.setattr(win32process, "GetModuleFileNameEx", denied)
+        with pytest.raises(Problem, match="无法核验"):
+            live_process(record)
+
+        def exiting(*_):
+            child.stdin.close()
+            child.wait(timeout=5)
+            denied()
+
+        monkeypatch.setattr(win32process, "GetModuleFileNameEx", exiting)
+        assert not live_process(record)
+
+
 @pytest.fixture
 def portable_case(tmp_path, monkeypatch):
     with socket.socket() as probe:

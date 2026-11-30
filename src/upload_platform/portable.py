@@ -234,6 +234,11 @@ def live_process(record):
         ):
             raise Problem("portable_process", "后台进程与记录的程序目录不符，请核对运行记录")
         return alive
+    except pywintypes.error as exc:
+        # The role can finish exiting between the zero-time wait and the image query.
+        if win32event.WaitForSingleObject(process, 250) == win32event.WAIT_OBJECT_0:
+            return False
+        raise Problem("portable_process", "无法核验后台进程身份，请检查运行权限") from exc
     finally:
         process.Close()
 

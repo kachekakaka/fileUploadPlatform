@@ -86,6 +86,9 @@ try {
         $projectWheel.FullName
     )
     & $BuildPython @install
+    # Load the DLL by its full path before another Win32 extension imports it.
+    # pywin32's already-loaded DLL lookup truncates deep installation paths.
+    Set-Content -LiteralPath (Join-Path $packages 'zz_upload_platform.pth') -Encoding ascii -Value 'import pywintypes'
 
     npm --prefix web ci --no-audit --no-fund
     npm --prefix web run build

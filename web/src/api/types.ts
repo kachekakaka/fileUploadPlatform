@@ -21,11 +21,12 @@ export interface Login {
 }
 export interface Target { platform: string; account: string; enabled: boolean; options: Record<string, unknown> }
 export interface Manifest {
-  work: { id: string; title?: string; ready: boolean }
-  assets: Record<string, { id: string; path: string }[]>
+  work: { id: string; title?: string; ready: boolean; collection_name?: string }
+  assets: Record<string, { id: string; path: string; metadata?: { title?: string } }[]>
   upload_units: { id: string; mode: string; videos: string[]; targets: Target[] }[]
 }
 export interface Work {
+  collection_counts?: Record<string, number>
   id: string; manifest: Manifest; directory: string; manifest_path?: string
   config_version?: string; source?: { application: string; kind?: string }
   created_at: number; status: string; counts: Record<string, number>
@@ -46,6 +47,7 @@ interface BilibiliProgress {
   phase: string; details?: { code?: number } | null
 }
 export interface Task {
+  collection?: { name: string; state: string; notice?: string; error?: string; season_id?: number; bvid?: string; aid?: number } | null
   id: string; status: string; work_id: string; account_id: string; snapshot: Snapshot
   version: number; submission_round: number; attempt_count: number; created_at: number
   scheduled_at: number; next_attempt_at: number; execution_type: string

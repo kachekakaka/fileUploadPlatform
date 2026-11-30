@@ -1,3 +1,12 @@
-export function detailPath(kind: 'works' | 'tasks', id: string, embedded = false) {
-  return (embedded ? '/embed/' : '/') + kind + '/' + id
+import { embeddedDeployment, embedPrefix } from '../embed/context'
+
+export function pageLocation(path: string, query: Record<string, string> = {}) {
+  return {
+    path: embedPrefix + path,
+    query: embeddedDeployment ? { ...query, deployment: embeddedDeployment } : query,
+  }
+}
+
+export function detailPath(kind: 'works' | 'tasks', id: string) {
+  return pageLocation('/' + kind + '/' + encodeURIComponent(id))
 }

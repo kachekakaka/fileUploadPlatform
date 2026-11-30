@@ -12,6 +12,7 @@ from upload_platform.application.contracts import (
     SchedulePatch,
 )
 from upload_platform.application.manifest import validate_manifest
+from upload_platform.application import collections
 from upload_platform.application.submissions import SubmissionPaths, read_submission_manifest
 from upload_platform.domain.core import (
     Problem,
@@ -666,6 +667,7 @@ class Service:
                             evidence=request.evidence_refs,
                         )
                     )
+                    collections.register_receipt(conn, task, None)
             else:
                 conn.execute(
                     update(db.tasks)
@@ -690,22 +692,33 @@ class Service:
     def work(self, work_id):
         with self.database.read() as conn:
             work = db.get(conn, db.works, work_id)
-            states = (
-                conn.execute(
-                    select(db.tasks.c.status)
-                    .join(db.ledgers, db.ledgers.c.current_task_id == db.tasks.c.id)
-                    .where(db.ledgers.c.work_id == work_id)
-                )
-                .scalars()
-                .all()
+            current = db.many(
+                conn,
+                select(db.tasks.c.id, db.tasks.c.status, db.tasks.c.snapshot)
+                .join(db.ledgers, db.ledgers.c.current_task_id == db.tasks.c.id)
+                .where(db.ledgers.c.work_id == work_id),
             )
+            collections.attach(conn, current)
+            counts = {}
+            for item in current:
+                if "collection" in item:
+                    state = item["collection"]["state"]
+                    counts[state] = counts.get(state, 0) + 1
+            progress = aggregate([item["status"] for item in current])
+            if progress["status"] == "SUCCEEDED" and set(counts) - {"joined"}:
+                progress["status"] = (
+                    "NEEDS_ATTENTION"
+                    if set(counts) & {"failed", "uncertain", "needs_id"}
+                    else "IN_PROGRESS"
+                )
             return {
                 **{
                     key: value
                     for key, value in work.items()
                     if value is not None or key not in ("config_version", "manifest_path", "source")
                 },
-                **aggregate(states),
+                **progress,
+                **({"collection_counts": counts} if counts else {}),
                 "directory": db.get(conn, db.roots, work["root_id"])["directory"],
             }
 
@@ -722,6 +735,7 @@ class Service:
             )
             if task["attempt"] and task["snapshot"]["target"]["platform"] == "fake":
                 task["evidence_ref"] = f"fake://{task['attempt']['execution_id']}/observation"
+            collections.attach(conn, [task])
             return task
 
     def listing(self, relation, limit=50, cursor=None, **filters):
@@ -734,6 +748,8 @@ class Service:
             statement = statement.where(relation.c.id > cursor)
         with self.database.read() as conn:
             items = db.many(conn, statement.order_by(relation.c.id).limit(limit + 1))
+            if relation is db.tasks:
+                collections.attach(conn, items)
         return {
             "items": items[:limit],
             "next_cursor": items[limit - 1]["id"] if len(items) > limit else None,

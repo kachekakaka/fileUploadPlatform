@@ -7,7 +7,12 @@ from typing import Annotated, Literal
 
 from pydantic import Field, UUID4, field_validator
 
-from upload_platform.application.contracts import Manifest, StrictModel, Submission
+from upload_platform.application.contracts import (
+    CollectionSummary,
+    Manifest,
+    StrictModel,
+    Submission,
+)
 from upload_platform.domain.core import Problem, uid, utc
 from upload_platform.infrastructure.files import lexical_root, open_asset, parse_yaml, root_path
 
@@ -72,6 +77,19 @@ class SubmissionReceipt(StrictModel):
 class WorkRegistration(StrictModel):
     work_id: str
     config_version: Version
+
+
+class TaskResult(StrictModel):
+    task_id: str
+    posting: str
+    aid: int | None = None
+    bvid: str | None = None
+    collection: CollectionSummary | None = None
+
+
+class SubmissionStatus(StrictModel):
+    work_id: str
+    tasks: list[TaskResult]
 
 
 @dataclass(frozen=True)
@@ -200,3 +218,35 @@ class UnifiedSubmissions:
         if record is None:
             raise Problem("submission_not_found", "没有找到该请求的受理回执", 404)
         return record["response"]
+
+    def status(self, key):
+        from sqlalchemy import select
+        from upload_platform.infrastructure import database as db
+        from upload_platform.application.collections import attach
+
+        original = self.result(key)
+        ids = original["task_ids"]
+        with self.service.database.read() as conn:
+            tasks = db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(ids)))
+            attach(conn, tasks)
+            by_id = {row["id"]: row for row in tasks}
+            receipts = {
+                row["task_id"]: row["evidence"]
+                for row in db.many(conn, select(db.receipts).where(db.receipts.c.task_id.in_(ids)))
+            }
+        results = []
+        for task_id in ids:
+            task = by_id[task_id]
+            proof = receipts.get(task_id)
+            evidence = proof if isinstance(proof, dict) else {}
+            collection = task.get("collection") or {}
+            results.append(
+                TaskResult(
+                    task_id=task_id,
+                    posting=task["status"],
+                    aid=collection.get("aid") or evidence.get("aid"),
+                    bvid=collection.get("bvid") or evidence.get("bvid"),
+                    collection=collection or None,
+                )
+            )
+        return SubmissionStatus(work_id=original["work_id"], tasks=results)

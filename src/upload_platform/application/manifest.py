@@ -82,6 +82,12 @@ def validate_manifest(directory, value, *, fixed_root=False):
                             "mode": unit["mode"],
                             "item_key": "group" if unit["mode"] == "multipart" else video_ids[0],
                             "target": target,
+                            **(
+                                {"collection_name": manifest["work"]["collection_name"]}
+                                if target["platform"] == "bilibili"
+                                and "collection_name" in manifest["work"]
+                                else {}
+                            ),
                             "metadata": metadata,
                             "sources": sources,
                             "parts": parts,

@@ -1,14 +1,11 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
 import { get } from '../../api/client'
 import type { Account, Page, Platform, Task } from '../../api/types'
 import { platformName } from '../../platforms/registry'
 import { message, state } from '../../shared/display'
 import TaskTable from '../../shared/TaskTable.vue'
 
-const route = useRoute()
-const embedded = route.path.startsWith('/embed/')
 const filters = reactive({ platform: '', account_id: '', work_id: '', status: '', since: '', until: '', sort: 'newest' })
 const options = ['QUEUED', 'CLAIMED', 'VALIDATING', 'RUNNING', 'RETRY_WAIT', 'RECOVERY_PENDING',
   'UNCERTAIN', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED']
@@ -88,7 +85,7 @@ onMounted(async () => {
   <p v-if="error" class="notice error" role="alert">{{ error }} <ElButton @click="load(page)">重试</ElButton></p>
   <section class="panel">
     <p v-if="loading" class="muted" role="status">正在读取任务…</p>
-    <TaskTable v-else :tasks="tasks" :embedded="embedded" />
+    <TaskTable v-else :tasks="tasks" />
     <div v-if="page || next" class="row pager">
       <ElButton :disabled="!page || loading" @click="load(page - 1)">上一页</ElButton>
       <ElButton :disabled="!next || loading" @click="more">下一页</ElButton>

@@ -1,12 +1,14 @@
 from sqlalchemy import func, select, tuple_
 from pydantic import Field
 
-from upload_platform.application.contracts import StrictModel
+from upload_platform.application.collections import attach
+from upload_platform.application.contracts import CollectionSummary, StrictModel
 from upload_platform.domain.core import DEFINITE, Problem, timestamp
 from upload_platform.infrastructure import database as db
 
 
 class TaskRow(StrictModel):
+    collection: CollectionSummary | None = None
     id: str
     work_id: str
     unit_id: str
@@ -151,6 +153,7 @@ class Dashboard:
             )
             accounts = conn.execute(select(func.count()).select_from(db.accounts)).scalar_one()
             recent = db.many(conn, select(db.tasks).order_by(db.tasks.c.created_at.desc()).limit(8))
+            attach(conn, recent)
             incidents = db.many(
                 conn,
                 select(db.tasks)
@@ -214,6 +217,7 @@ class Dashboard:
                     )
                 )
             rows = db.many(conn, query.limit(limit + 1))
+            attach(conn, rows)
         return {
             "items": rows[:limit],
             "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None,

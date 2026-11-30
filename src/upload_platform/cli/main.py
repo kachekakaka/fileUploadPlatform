@@ -74,9 +74,13 @@ def parser():
         "resolutions",
         "query",
         "queries",
+        "retry-collection",
+        "verify-collection",
     ):
         command = task.add_parser(name)
         command.add_argument("id")
+        if name == "verify-collection":
+            command.add_argument("--aid", type=int, required=True)
         if name in ("reupload", "reschedule"):
             execution_args(command)
         if name == "resolve":
@@ -279,6 +283,10 @@ def dispatch(args, client):
                 "POST", f"/works/{args.id}/submit", {**execution(args), **description}
             )
     if group == "task":
+        if action == "retry-collection":
+            return client.mutate("POST", f"/tasks/{args.id}/collection/retry", {})
+        if action == "verify-collection":
+            return client.mutate("POST", f"/tasks/{args.id}/collection/verify", {"aid": args.aid})
         if action == "list":
             return client.read(
                 page_route("/tasks", args, {"work_id": args.work_id, "status": args.status})

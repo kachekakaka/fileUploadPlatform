@@ -10,6 +10,12 @@ def validate_item(item, deployment, *, b18=None):
     metadata = item["metadata"]
     options = item["target"]["options"]
     publish_mode = options["publish_mode"]
+    if "collection_name" in item:
+        mode = "multipart" if len(item["parts"]) > 1 else "single"
+        if b18 is not None or publish_mode not in capabilities.get("collection_modes", {}).get(
+            mode, []
+        ):
+            raise Problem("UNSUPPORTED_OPTION", "当前引擎或投稿模式不支持按名称加入合集", 409)
     if b18 is None:
         mode_allowed = publish_mode in capabilities.get("verified_publish_modes", []) or (
             publish_mode == "self_only" and deployment.allow_self_only

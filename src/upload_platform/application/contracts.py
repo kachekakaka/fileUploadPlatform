@@ -45,6 +45,14 @@ class Metadata(StrictModel):
 class WorkMetadata(Metadata):
     id: str
     ready: bool = False
+    collection_name: str = Field(default=None, min_length=1)
+
+    @field_validator("collection_name")
+    @classmethod
+    def nonblank_collection(cls, value):
+        if not value.strip():
+            raise ValueError("合集名称不能为空白")
+        return value
 
     @field_validator("id")
     @classmethod
@@ -302,3 +310,18 @@ class SchedulePatch(StrictModel):
 
 class Empty(StrictModel):
     pass
+
+
+class CollectionCandidate(StrictModel):
+    aid: int = Field(ge=1)
+
+
+class CollectionSummary(StrictModel):
+    name: str
+    state: Literal["awaiting_upload", "needs_id", "pending", "uncertain", "failed", "joined"]
+    aid: int | None = None
+    bvid: str | None = None
+    season_id: int | None = None
+    match_count: int | None = None
+    notice: str | None = None
+    error: str | None = None

@@ -429,6 +429,14 @@ class Accounts:
             if operation["account_id"]:
                 if db.one(
                     conn,
+                    select(db.collection_jobs.c.id).where(
+                        db.collection_jobs.c.account_id == operation["account_id"],
+                        db.collection_jobs.c.owner.is_not(None),
+                    ),
+                ):
+                    raise Problem("maintenance_waiting", "正在等待该账号的归集操作退出", 409)
+                if db.one(
+                    conn,
                     select(db.remote_queries).where(
                         db.remote_queries.c.account_id == operation["account_id"],
                         db.remote_queries.c.status != "FINISHED",

@@ -38,6 +38,8 @@ $LASTEXITCODE
 
 ## Bilibili 独立引擎与跨仓库检查
 
+按名称归集用例复用下方的 Rust 测试引擎与 HTTP 夹具。运行 `python -m pytest tests/integration/test_bilibili_real_engine.py -k collection_after_acceptance` 检查分页、建集与加稿。运行 `python -m pytest tests/integration/test_collection_recovery.py` 检查独立进程、回执事务及跨来源查回。浏览器用例需要构建 `web/dist` 并设置 `UPLOAD_PLATFORM_TEST_CHROME` 指向本机 Chrome 可执行文件。
+
 Core 新增 `test_bilibili_database.py`、`test_bilibili_runtime.py`、`test_bilibili_crashes.py`、`test_account_maintenance.py`、`test_bilibili_queries.py` 和 `test_bilibili_cli.py`，覆盖旧库只读拒绝、交接取消、身份/结果验证、实际 Worker 崩溃、账号维护、版本提交回滚、迟到查询、三个账号名额及 REST/CLI 入口。`tests/helpers/bilibili_fixture.py` 是独立进程，只生成合成协议，不导入 Adapter，不访问 B 站。
 
 跨仓库测试 `tests/integration/test_bilibili_real_engine.py` 需要先在独立引擎仓库构建 `cargo build --locked -p bilibili-upload-engine --features protocol-fixture`，再设置：
@@ -86,9 +88,12 @@ npm --prefix web run build
 python -m pip install playwright
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路径>'
 python -m pytest tests/e2e/test_dashboard.py -q
+python -m pytest tests/e2e/test_full_embed.py -q
 ```
 
 浏览器用例启动独立 API 和 Worker，使用本机 Chrome、合成素材与 Fake 目标。保存概览和任务截图；浏览器未配置时显式跳过。原生目录验证需由交互式 Windows 会话启动 API，分别选择允许目录和取消，再检查页面是否回填、是否创建作品。真实 Bilibili 投稿仍走授权的独立验收流程。
+
+完整嵌入用例启动本机测试父页面，把测试 Chrome 中的 `127.0.0.1:8000` 映射到夹具端口。检查六栏导航、详情、消息、绑定与旧入口。要用同一用例验收成品，将 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 设为候选 ZIP 全新解压后的包根目录（内含 `runtime` 和 `dashboard`）。用例会运行包内 API 和面板，使用隔离数据库与合成账号、作品、任务。
 
 ### Windows 联调包验收
 
@@ -105,14 +110,18 @@ python -m pytest tests/e2e/test_windows_package.py -q -s
 
 ### MuMu 便携版验收
 
-在有交互桌面的 Windows 测试用户下，用空闲的本机 8765 端口和同一份候选 ZIP。用例在仓外独立解压目录和用户数据目录中验证，双击入口的进程环境只保留 Windows 系统路径。测试文件夹会自动加入中文与空格。Windows 默认路径长度下，从仓外选择较短的 `--basetemp`，留出解压依赖许可目录的空间。候选 ZIP 同时可用于上一节的 MuMu 客户端隔离验包。
+使用空闲的本机 8765 端口，配置本机 Chrome，并在仓外选较短的新测试目录。用例从新解压包运行无窗口命令，使用隔离的用户设置、测试库、合成任务及中文带空格路径。升级用例另从旧 ZIP 在独立测试桌面实际打开并关闭原窗口，再从新包退出旧后台。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<Windows 便携 ZIP 的绝对路径>'
+$env:UPLOAD_PLATFORM_TEST_LEGACY_ZIP = '<带旧窗口的 workspace-test.2 ZIP 的绝对路径>'
+$env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 的绝对路径>'
 python -m pytest tests/e2e/test_windows_portable.py -q -s --basetemp '<较短的新仓外目录>'
 ```
 
 故障夹具覆盖端口已被占用、引擎能力文件缺失或不符、Worker 启动失败、旧库和原库缺失。本用例与真实投稿、B 站传输异常分别记结果。[实机通过条件](../docs/方案/20261121-MuMu用Windows便携版实施方案.md)
+
+状态文件占用专项可在上述便携验收命令中加 `-k "status_reader or role_record_contention"`。专项在隔离的第 12 版默认工作目录布局中，用真实读句柄分别占用 `server.json` 与 `worker.json`，验证短时恢复、持续失败时保留旧记录、错误传回控制命令，以及另一部署运行时的归属保护。
 
 按任务读取文件的端到端用例还需要同一版本的 MuMu 实际控制台、已构建前端、测试台账辅助代码与 FFmpeg。请留空本机 8000 和 8765 端口。若 MuMu 的交付目录没有 `tests/`，通过 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 指定单独保存的辅助文件目录。若在仓外构建了同一版本的控制台，可用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指定其 `dist` 目录。
 

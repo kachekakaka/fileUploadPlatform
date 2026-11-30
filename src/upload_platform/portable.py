@@ -12,6 +12,7 @@ import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
+from typing import NamedTuple
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 from uuid import UUID, uuid4
@@ -26,10 +27,30 @@ ADDRESS = "http://127.0.0.1:8765"
 ROLES = ("server", "worker")
 ENGINE = "bilibili-upload-engine.exe"
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+FILE_BUSY_ERRORS = {5, 32, 33}  # access denied, sharing violation, lock violation
+FILE_RETRIES = 20
+FILE_RETRY_DELAY = 0.25
+
+
+class StartedRole(NamedTuple):
+    process: subprocess.Popen
+    failure_path: Path
 
 
 def fail(message):
     raise Problem("portable_startup", message)
+
+
+def owner_conflict(message, record):
+    raise Problem(
+        "portable_conflict",
+        f"{message}\n当前数据目录：{record['data']}\n运行程序目录：{record['bundle']}",
+        details={
+            "data_dir": record["data"],
+            "bundle": record["bundle"],
+            "deployment_id": record["deployment_id"],
+        },
+    )
 
 
 def load_json(path):
@@ -39,6 +60,62 @@ def load_json(path):
     return value
 
 
+def retry_file_access(path, action, operation):
+    for attempt in range(FILE_RETRIES + 1):
+        try:
+            return operation(), attempt
+        except OSError as exc:
+            error = getattr(exc, "winerror", None)
+            if error not in FILE_BUSY_ERRORS or attempt == FILE_RETRIES:
+                raise Problem(
+                    "portable_state_file",
+                    f"{action}失败：{path}\n{exc}；已重试 {attempt} 次，原文件未替换",
+                ) from exc
+            time.sleep(FILE_RETRY_DELAY)
+
+
+def read_record(path):
+    import ctypes
+    import pywintypes
+    import win32con
+    import win32file
+
+    def snapshot():
+        try:
+            handle = win32file.CreateFile(
+                str(path),
+                win32con.GENERIC_READ,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                None,
+                win32con.OPEN_EXISTING,
+                0,
+                None,
+            )
+            try:
+                return win32file.ReadFile(handle, win32file.GetFileSize(handle))[1]
+            finally:
+                handle.Close()
+        except pywintypes.error as exc:
+            if exc.winerror in (2, 3):
+                return None
+            raise ctypes.WinError(exc.winerror) from exc
+
+    with exclusive(path.with_suffix(".publish.lock"), wait=True):
+        content, _ = retry_file_access(path, "读取进程记录", snapshot)
+    if content is None:
+        return None
+    value = json.loads(content.decode("utf-8"))
+    if not isinstance(value, dict):
+        fail(f"后台进程记录无效\n{path}")
+    return value
+
+
+def publish_record(path, value):
+    # Separate from the lifetime role lock: a live role's record must remain readable.
+    with exclusive(path.with_suffix(".publish.lock"), wait=True):
+        return save_json(path, value)
+
+
 def save_json(path, value):
     temporary = path.with_name(f".{path.name}-{uuid4().hex}.tmp")
     try:
@@ -46,9 +123,14 @@ def save_json(path, value):
             json.dump(value, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        _, retries = retry_file_access(path, "原子替换", lambda: os.replace(temporary, path))
+        return retries
+    except BaseException as failure:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as cleanup:
+            failure.add_note(f"无法清理本次临时文件 {temporary}: {cleanup}")
+        raise
 
 
 def within_either(first, second):
@@ -112,13 +194,13 @@ def engine_capabilities(directory, build_id):
 
 
 @contextmanager
-def exclusive(path):
+def exclusive(path, *, wait=False):
     import msvcrt
 
     with path.open("a+b") as stream:
         stream.seek(0)
         try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise Problem("portable_busy", "正在启动或退出，请稍后再查看") from exc
         try:
@@ -132,6 +214,7 @@ def live_process(record):
     import pywintypes
     import win32api
     import win32event
+    import win32process
 
     try:
         process = win32api.OpenProcess(0x00100000 | 0x1000, False, record["pid"])
@@ -140,10 +223,17 @@ def live_process(record):
             return False
         raise Problem("portable_process", "无法核验后台进程身份，请检查运行权限") from exc
     try:
-        return (
+        alive = (
             win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT
             and process_creation(process) == record["creation_time"]
         )
+        if (
+            alive
+            and Path(win32process.GetModuleFileNameEx(process, 0))
+            != Path(record["bundle"]) / "runtime/python.exe"
+        ):
+            raise Problem("portable_process", "后台进程与记录的程序目录不符，请核对运行记录")
+        return alive
     finally:
         process.Close()
 
@@ -152,32 +242,11 @@ class Portable:
     def __init__(self, bundle, home):
         self.bundle = bundle.resolve(strict=True)
         self.home = stable_directory(home, exists=False)
-        self.settings_file = self.home / "settings.json"
         self.opener = build_opener(ProxyHandler({}))
 
     @classmethod
     def for_user(cls, bundle):
         return cls(bundle, Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform" / "MuMu")
-
-    @property
-    def default_data(self):
-        return self.home / "data"
-
-    def settings(self):
-        if not self.settings_file.exists():
-            return None
-        try:
-            data = load_json(self.settings_file)
-            required = {"data", "deployment_id"}
-            if set(data) not in (required, required | {"recordings"}):
-                raise ValueError()
-            if not isinstance(data["data"], str):
-                raise ValueError()
-            if data["deployment_id"] is not None and not is_deployment_id(data["deployment_id"]):
-                raise ValueError()
-            return data
-        except (OSError, ValueError) as exc:
-            raise Problem("portable_settings", f"无法读取便携版设置\n{self.settings_file}") from exc
 
     def data_directory(self, value):
         data = stable_directory(value, exists=False)
@@ -187,15 +256,6 @@ class Portable:
         stable_directory(data / "bilibili-private", exists=False)
         stable_directory(data / "logs", exists=False)
         return data
-
-    def configure(self):
-        data = self.data_directory(self.default_data)
-        if data.exists() and (not data.is_dir() or any(data.iterdir())):
-            fail(f"默认数据目录已有内容，无法确认原部署，请核对便携版设置和原数据库\n{data}")
-        data.mkdir(exist_ok=True, parents=True)
-        settings = {"data": str(data), "deployment_id": None}
-        save_json(self.settings_file, settings)
-        return settings
 
     def bundle_engine(self):
         try:
@@ -207,7 +267,7 @@ class Portable:
             raise Problem("portable_release", "便携包版本清单缺失或损坏，请完整解压") from exc
         engine = self.bundle / "engines" / build_id
         engine_capabilities(engine, build_id)
-        return build_id, engine
+        return build_id, engine, manifest["release"]
 
     @contextmanager
     def operation(self):
@@ -220,19 +280,17 @@ class Portable:
 
     def record(self, role, deployment, data=None):
         path = self.record_path(role)
-        if not path.exists():
-            return None
-        value = load_json(path)
-        if type(value["pid"]) is not int or value["pid"] <= 0:
+        value = read_record(path)
+        if value is not None and (type(value["pid"]) is not int or value["pid"] <= 0):
             fail(f"后台进程记录无效\n{path}")
-        if not live_process(value):
+        if value is None or not live_process(value):
             return None
-        if value["deployment_id"] != deployment or value["role"] != role:
-            fail(f"后台 {role} 正在使用其他部署\n当前数据目录：{value.get('data', '未知')}\n请求目录：{data}")
-        if data is not None and value.get("data") != str(data):
-            fail(f"后台 {role} 的数据目录不符\n当前数据目录：{value.get('data', '未知')}\n请求目录：{data}")
-        if not re.fullmatch(r"[0-9a-f]{32}", value["token"]):
+        if value["role"] != role or not re.fullmatch(r"[0-9a-f]{32}", value["token"]):
             fail(f"后台进程记录无效\n{path}")
+        if deployment != value["deployment_id"] or (
+            data is not None and Path(value["data"]) != data
+        ):
+            owner_conflict(f"后台 {role} 正在使用其他部署", value)
         return value
 
     def marker(self, token):
@@ -251,13 +309,18 @@ class Portable:
             fail("本机 8765 端口由其他部署使用")
         return value if value.get("api") == value.get("database") == "ready" else None
 
-    def wait(self, status, process, label):
+    def wait(self, status, child, label):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             result = status()
             if result:
                 return result
-            if process is not None and process.poll() is not None:
+            if child is not None and child.process.poll() is not None:
+                # Only this launch knows the token. A previous role's diagnostic cannot match.
+                failure = child.failure_path
+                if failure.is_file():
+                    detail = load_json(failure)
+                    raise Problem(detail["code"], detail["message"])
                 break
             time.sleep(0.2)
         fail(f"{label}未就绪，请查看对应日志")
@@ -296,40 +359,37 @@ class Portable:
         except OSError as exc:
             raise Problem("portable_process", f"无法启动 {role}\n日志位置 {log_path}") from exc
         owned.append((process, token))
-        return process
+        return StartedRole(process, startup_error_path(data, role, token))
 
-    def start(self, report, *, data_dir=None, expected_deployment=None):
+    def start(self, *, data_dir, expected_deployment=None):
         with self.operation():
-            if data_dir is None:
-                settings = self.settings() or self.configure()
-            else:
-                settings = {"data": str(data_dir), "deployment_id": expected_deployment}
-            data = self.data_directory(settings["data"])
+            data = self.data_directory(data_dir)
             db_file = data / "core/core.sqlite3"
-            expected = settings["deployment_id"]
+            expected = expected_deployment
             if (data / "core-v2").exists():
                 fail(f"此目录属于旧上传部署，请使用原上传程序打开\n{data / 'core-v2'}")
             if expected is not None or db_file.exists():
                 deployment = existing_deployment(db_file)
                 if expected is not None and expected != deployment:
-                    fail(f"原数据库的部署编号不符\n{db_file}")
+                    raise Problem("portable_binding", f"原数据库的部署编号不符\n{db_file}")
             else:
-                if data_dir is not None and data.exists() and (not data.is_dir() or any(data.iterdir())):
+                if data.exists() and (not data.is_dir() or any(data.iterdir())):
                     fail(f"上传目录已有内容，无法确认原部署\n{data}")
                 deployment = None
-            build_id, engine = self.bundle_engine()
             server = self.record("server", deployment, data)
             worker = self.record("worker", deployment, data)
+            build_id, engine, release = self.bundle_engine()
             for record in (server, worker):
-                if record and Path(record["bundle"]) != self.bundle:
-                    fail("后台正在从另一处解压目录运行，请先退出上传平台")
+                if record and (
+                    Path(record["bundle"]) != self.bundle or record.get("release") != release
+                ):
+                    owner_conflict(
+                        "后台来自其他解压目录或旧版本，请先用原工作区绑定正常退出", record
+                    )
                 if record and self.marker(record["token"]).exists():
                     fail("上传平台正在退出，请稍后再启动")
             if server is None:
-                try:
-                    check_port()
-                except Problem as exc:
-                    fail(f"{exc.message}\n请求目录：{data}")
+                check_port()
             (data / "logs").mkdir(parents=True, exist_ok=True)
             engine_file = data / "engine.json"
             if server is None and worker is None:
@@ -349,11 +409,7 @@ class Portable:
                     deployment = database.initialize()
                 finally:
                     database.close()
-            if expected is None and data_dir is None:
-                settings["deployment_id"] = deployment
-                save_json(self.settings_file, settings)
             env = process_env(self.bundle, data)
-            report("正在启动 API", "等待 API 就绪", f"引擎已核对 · {build_id}")
             before = activity_count(db_file)
             owned = []
             try:
@@ -363,7 +419,7 @@ class Portable:
 
                 def server_ready():
                     role = self.record("server", deployment, data)
-                    if not role or (server_process and role["pid"] != server_process.pid):
+                    if not role or (server_process and role["pid"] != server_process.process.pid):
                         return None
                     return self.health(deployment)
 
@@ -382,7 +438,6 @@ class Portable:
                     )
                 ):
                     fail("API 报告的 B 站引擎构建或能力不符")
-                report("API 已就绪", "正在等待 Worker 心跳", f"引擎已就绪 · {build_id}")
                 worker_process = None
                 if worker is None:
                     worker_process = self.spawn("worker", deployment, data, env, owned)
@@ -412,28 +467,36 @@ class Portable:
                             except subprocess.TimeoutExpired:
                                 break  # Leave any draining process and its dependency running.
                 raise
-            return build_id, platform["available_accounts"], data / "logs", (data, deployment)
+            started = [role for role, previous in zip(ROLES, (server, worker)) if previous is None]
+            status = "started" if len(started) == 2 else "repaired" if started else "reused"
+            return {"status": status, "deployment_id": deployment, "started_roles": started}
 
-    def stop(self, report, *, binding):
+    def stop(self, *, data_dir, expected_deployment):
         with self.operation():
-            if binding is None:
-                fail("此窗口尚未核对上传部署，不能退出后台服务")
-            data, deployment = binding
-            records = [self.record(role, deployment, data) for role in reversed(ROLES)]
-            if not any(records):
-                # 已退出的后台记录也可能已被其他工作区接管。
-                for role in ROLES:
-                    path = self.record_path(role)
-                    if path.exists():
-                        value = load_json(path)
-                        if value.get("data") != str(data) or value.get("deployment_id") != deployment:
-                            fail(f"启动记录已指向其他部署\n当前数据目录：{value.get('data', '未知')}")
-            for record in records:
+            data = self.data_directory(data_dir)
+            if existing_deployment(data / "core/core.sqlite3") != expected_deployment:
+                raise Problem("portable_binding", f"原数据库的部署编号不符\n{data}")
+            worker, server = (
+                self.record(role, expected_deployment, data) for role in ("worker", "server")
+            )
+            for role, record in (("worker", worker), ("server", server)):
+                lock = self.home / f"{role}.lock"
+                if record is None and lock.exists():
+                    # A role holding the lock without a verifiable record must not be
+                    # treated as stopped, nor may its dependency be shut down.
+                    with exclusive(lock):
+                        pass
+            if server is None:
+                check_port()
+            for record in (worker, server):
                 if record:
-                    report(record["role"])
                     self.marker(record["token"]).touch()
                     while live_process(record):
                         time.sleep(0.25)
+            return {
+                "status": "stopped" if worker or server else "already_stopped",
+                "deployment_id": expected_deployment,
+            }
 
 
 def check_port():
@@ -490,6 +553,10 @@ def process_env(bundle, data):
     }
 
 
+def startup_error_path(data, role, token):
+    return data / "logs" / f"{role}-{token}.startup-error.json"
+
+
 def serve(portable, role, deployment, token):
     import logging
     import win32api
@@ -505,6 +572,7 @@ def serve(portable, role, deployment, token):
             "role": role,
             "pid": os.getpid(),
             "bundle": str(portable.bundle),
+            "release": load_json(portable.bundle / "release.json")["release"],
             "data": str(config.database.parent.parent),
             "creation_time": process_creation(win32api.GetCurrentProcess()),
             "deployment_id": deployment,
@@ -520,7 +588,20 @@ def serve(portable, role, deployment, token):
                 record["worker_id"] = worker.store.worker_id
             else:
                 worker = None
-            save_json(portable.record_path(role), record)
+            path = portable.record_path(role)
+            try:
+                retries = publish_record(path, record)
+            except Problem as exc:
+                # The controller reads this one-shot diagnostic only after this child exits.
+                with startup_error_path(config.data_dir.parent, role, token).open(
+                    "x", encoding="utf-8"
+                ) as report:
+                    json.dump(
+                        {"code": exc.code, "message": exc.message}, report, ensure_ascii=False
+                    )
+                raise
+            if retries:
+                print(f"原子替换成功：{path}；已重试 {retries} 次", flush=True)
 
             def stop_requested():
                 marker = portable.marker(token)
@@ -547,6 +628,7 @@ def serve_api(config, database, stop):
     from upload_platform.api.app import create_app
 
     app = create_app(config, database=database)
+    app.state.portable_stopping = stop
     guard = Lock()
     writes = 0
     closing = False

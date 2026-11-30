@@ -10,11 +10,11 @@ Windows x64 ZIP 包含后端、Python 和已构建的 Dashboard。解压后使�
 
 ### MuMu 便携版候选
 
-含 `release.json` 的 MuMu 便携 ZIP 将正式引擎一同解压。Windows 默认路径长度下，请选择较短的新目录，给包内依赖许可的多层文件夹留出空间。双击 `启动上传平台.cmd` 后自动启动。新装使用 `%LOCALAPPDATA%\fileUploadPlatform\MuMu\data` 保存数据库、引擎私有状态和日志。替换旧包前，在旧窗口点「退出上传平台」，等待两个进程退出。解压新包后沿用已保存的数据目录、账号和部署编号，旧录像目录搬走也能启动。看到「MuMu 可以连接」后，用同机地址 `http://127.0.0.1:8765`。关闭窗口后后台继续运行。[首版便携验收](../方案/20261121-MuMu用Windows便携版实施方案.md) · [按任务读取验收](../../archive/方案/20261122-按任务读取投稿清单和素材.md#台式机成品验收)
+含 `release.json` 的 MuMu 配套 ZIP 将正式引擎一同解压。Windows 默认路径长度下，请选择较短的新目录，给包内依赖许可留出空间。当前用户入口是 MuMu 网页的「上传平台」。MuMu 启动器负责无窗口启动、绑定和退出，命令及返回示例见[MuMu 后台启停](mumu-control.md)。
 
 构建候选包时，在同一脚本另传 `-EngineDirectory`、`-EngineNoticesDirectory`、`-EngineBuildId`、`-EngineSourceRevision` 和 `-MuMuSourceRevision`。两个源码版本参数传完整提交号。候选 ZIP 的命名带便携版本后缀。[便携验包入口](../../tests/README.md#mumu-便携版验收)
 
-MuMu 整合启动时传入 `--data-dir` 的绝对路径，工作区已绑定时再传 `--expected-deployment`。上传启动器只读核验已有 Core 库，启动窗口只可退出本窗口成功核验过的目录和部署。内嵌账号、作品和任务页面沿用 MuMu 提供的部署编号，获取会话或页面刷新后仍核对该编号。部署冲突时接口返回 `409 binding`。
+内嵌页面沿用 MuMu 提供的部署编号，获取会话或页面刷新后仍核对该编号。网页请求的部署冲突由接口返回 `409 binding`。
 
 ## 从源码构建与启动
 
@@ -35,7 +35,7 @@ python -m upload_platform server
 python -m upload_platform worker
 ```
 
-`UPLOAD_PLATFORM_DATA_DIR` 使用空目录初始化上传平台数据库结构版本 4。旧库保留原处，服务发现旧结构时会拒绝启动。可用 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指向构建出的 `web/dist`。
+`UPLOAD_PLATFORM_DATA_DIR` 使用空目录初始化上传平台数据库结构版本 5。旧库保留原处，服务发现旧结构时会拒绝启动。可用 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指向构建出的 `web/dist`。
 
 ## 面板操作
 
@@ -46,7 +46,19 @@ python -m upload_platform worker
 - 「定时规则」支持每日、每周和启停。创建时为本规则指定扫描目录。最近运行摘要报告作品发现、任务创建、跳过和失败；投稿是否成功见任务详情。
 - 「设置」可查看平台数据目录、Worker 心跳及引擎诊断。
 
-MuMu 的父页面来源使用 `http://127.0.0.1:8000`，嵌入路径为 `/embed/accounts`、`/embed/works`、`/embed/tasks` 及作品、任务详情。页面首次打开和刷新都直接载入数据。消息格式见[嵌入协议](../../archive/方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#12-iframe-页面与消息协议)。
+### MuMu 的 iframe 入口
+
+父页面来源为 `http://127.0.0.1:8000`。将以下地址中的占位符替换为当前 MuMu 工作区保存的部署编号，以及要打开的作品或任务编号。
+
+| 用途 | iframe 地址 |
+| --- | --- |
+| 上传平台按钮，默认打开概览 | `http://127.0.0.1:8765/embed/app/overview?deployment=<部署编号>` |
+| 打开指定任务 | `http://127.0.0.1:8765/embed/app/tasks/<任务编号>?deployment=<部署编号>` |
+| 打开指定作品 | `http://127.0.0.1:8765/embed/app/works/<作品编号>?deployment=<部署编号>` |
+
+完整入口显示上传平台自己的导航。打开详情、返回列表、浏览器前进后退及刷新都保留部署绑定。第 9 版可继续使用隐藏导航的 `/embed/accounts`、`/embed/works`、`/embed/tasks` 及其原有详情地址，携带同一个 `deployment` 参数。独立访问仍打开 `http://127.0.0.1:8765/`。
+
+两种嵌入入口使用同一个 `upload-platform-embed` 第 1 版协议。父页收到 `ready` 后可发送 `open-task` 或 `open-account`，账号和任务的状态变化仍使用 `account-updated` 和 `task-updated`。[消息格式](../../archive/方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#12-iframe-页面与消息协议)
 
 ## 程序和网页投稿
 
@@ -58,6 +70,7 @@ MuMu 的父页面来源使用 `http://127.0.0.1:8000`，嵌入路径为 `/embed/
 2. 将正文通过 JSON 发送到 `POST /api/v1/submissions`，在头部传入 `Idempotency-Key`。
 3. 响应丢失时，用同一个头部请求 `GET /api/v1/submissions/result`。找到即用返回的原 Work 和 Task 编号。只读查回返回 404 时，根据当前投稿意图决定是否重放原正文。需要重放时继续用同一键。
 4. 首次受理前若版本冲突，重新预览或冻结新版本后，以新键提交。历史回执无需读取 YAML。
+5. 需要最新进度时，用同一组请求头调用 `GET /api/v1/submissions/status`。返回原单每个任务的投稿状态、可用的稿件编号和 `collection`。其中 `notice` 说明同名选择，`error` 说明失败或待核对原因。网页可以在关闭、重开后继续查，补办归集也沿用原键。[填写合集和分 P 标题](bilibili.md#指定合集和分-p-标题)
 
 MuMu 先从 `GET /api/v1/system/health` 取得 `deployment_id`，随后在请求里携带 `X-Upload-Platform-Deployment`。同库重启沿用编号，新库生成新编号。该头可省略，传错则返回 409 `binding`，请求不会进入业务处理。已保存的投稿需要回到原部署查回。
 

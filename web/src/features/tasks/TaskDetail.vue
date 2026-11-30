@@ -3,16 +3,15 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { eventStream, get, manage } from '../../api/client'
 import type { Page, Task, TaskEvent } from '../../api/types'
-import { detailPath } from '../../app/paths'
+import { detailPath, pageLocation } from '../../app/paths'
 import { notify } from '../../embed/protocol'
 import { platformName, registry } from '../../platforms/registry'
-import { date, message, shortId, state } from '../../shared/display'
+import { collectionState, date, message, shortId, state } from '../../shared/display'
 import Status from '../../shared/Status.vue'
 import ManifestView from '../works/ManifestView.vue'
 
 const route = useRoute()
 const id = String(route.params.id)
-const embedded = route.path.startsWith('/embed/')
 const path = '/tasks/' + id
 const task = ref<Task>()
 const error = ref('')
@@ -24,6 +23,7 @@ const newTask = ref<string>()
 const conclusion = ref('uncertain')
 const rationale = ref('')
 const evidence = ref('')
+const candidateAid = ref<number>()
 const records = ref<Record<string, unknown>[][]>([])
 const events = ref<TaskEvent[]>([])
 const disconnected = ref(false)
@@ -106,7 +106,7 @@ async function execute() {
     expected_task_version: task.value.version,
     conclusion: conclusion.value, reason: rationale.value.trim(),
     evidence_refs: evidence.value.split('\n').map(line => line.trim()).filter(Boolean),
-  } : {}
+  } : name === 'collection/verify' ? { aid: candidateAid.value } : {}
   const signature = name + JSON.stringify(body)
   if (intent?.signature !== signature) intent = { signature, key: crypto.randomUUID() }
   busy.value = true
@@ -130,14 +130,26 @@ onUnmounted(() => {
 })
 </script>
 <template>
-  <RouterLink class="back" :to="embedded ? '/embed/tasks' : '/tasks'">← 任务</RouterLink>
+  <RouterLink class="back" :to="pageLocation('/tasks')">← 任务</RouterLink>
   <header class="page-head"><div><h1>{{ task?.snapshot.metadata.title || '任务详情' }}</h1><p>{{ id }}</p></div>
-    <Status v-if="task" :value="task.status" />
+    <span v-if="task?.collection && task.status === 'SUCCEEDED'">已投稿，{{ collectionState(task.collection.state) }}</span>
+    <Status v-else-if="task" :value="task.status" />
   </header>
   <p v-if="loading" class="muted" role="status">正在读取任务…</p>
   <p v-if="error" class="notice error" role="alert">{{ error }} <ElButton @click="load(true)">重试</ElButton></p>
   <p v-if="disconnected" class="notice" role="status">实时连接已断开，正在通过接口回查并重连</p>
   <template v-if="task">
+    <section v-if="task.collection" class="panel"><h2>合集归属</h2>
+      <p>{{ task.collection.name }} <span v-if="task.collection.season_id">（编号 {{ task.collection.season_id }}）</span></p>
+      <p v-if="task.collection.bvid || task.collection.aid">稿件 {{ task.collection.bvid || task.collection.aid }}</p>
+      <p v-if="task.collection.notice">{{ task.collection.notice }}</p><p v-if="task.collection.error">{{ task.collection.error }}</p>
+      <form v-if="task.collection.state === 'needs_id'" @submit.prevent="operation = 'collection/verify'; execute()">
+        <label>原稿件 AID <input v-model.number="candidateAid" type="number" min="1" required /></label>
+        <ElButton native-type="submit" :disabled="busy">核对稿件编号</ElButton>
+      </form>
+      <ElButton v-if="task.available_actions?.['collection/retry']?.allowed" :disabled="busy"
+        @click="operation = 'collection/retry'; execute()">重试加入合集</ElButton>
+    </section>
     <p v-if="needsBilibiliVerification" class="notice">B 站尚未确认收稿，可能需要本人验证。请先查回原任务，避免重复投稿。</p>
     <p v-else-if="task.status === 'UNCERTAIN'" class="notice">远端结果待核验。请检查原稿件并记录核验依据。</p>
     <section class="panel">
@@ -146,7 +158,7 @@ onUnmounted(() => {
         <ElButton v-for="(label, name) in operations" :key="name" :disabled="busy || !task.available_actions?.[name]?.allowed"
           :title="task.available_actions?.[name]?.reason || undefined" @click="operation = name">{{ label }}</ElButton>
       </div>
-      <form v-if="operation" @submit.prevent="execute">
+      <form v-if="operation && !operation.startsWith('collection/')" @submit.prevent="execute">
         <p>确认{{ operations[operation] }}？</p>
         <div v-if="operation === 'resolve'" class="filters">
           <label class="field">结论<select v-model="conclusion"><option value="uncertain">仍待核验</option>
@@ -158,11 +170,11 @@ onUnmounted(() => {
           <ElButton :disabled="busy" @click="operation = ''">返回</ElButton></div>
       </form>
       <p v-if="actionError" role="alert" class="notice error">{{ actionError }}</p>
-      <p v-if="newTask" class="notice">已提交新一轮任务 <RouterLink :to="detailPath('tasks', newTask, embedded)">{{ shortId(newTask) }}</RouterLink></p>
+      <p v-if="newTask" class="notice">已提交新一轮任务 <RouterLink :to="detailPath('tasks', newTask)">{{ shortId(newTask) }}</RouterLink></p>
     </section>
     <section class="panel"><h2>任务快照</h2>
       <dl class="kv">
-        <dt>作品</dt><dd><RouterLink :to="detailPath('works', task.work_id, embedded)">{{ task.work_id }}</RouterLink></dd>
+        <dt>作品</dt><dd><RouterLink :to="detailPath('works', task.work_id)">{{ task.work_id }}</RouterLink></dd>
         <dt>投稿目标</dt><dd>{{ platformName(task.snapshot.target.platform) }} · {{ task.snapshot.target.account }}</dd>
         <dt>配置版本</dt><dd>{{ task.snapshot.config_version || '—' }}</dd>
         <dt>素材根目录</dt><dd>{{ task.snapshot.directory }}</dd>

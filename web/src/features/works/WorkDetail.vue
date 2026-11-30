@@ -2,14 +2,14 @@
 import { onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { get } from '../../api/client'
+import { pageLocation } from '../../app/paths'
 import type { Page, Task, Work } from '../../api/types'
-import { date, message } from '../../shared/display'
+import { collectionCounts, date, message } from '../../shared/display'
 import Status from '../../shared/Status.vue'
 import TaskTable from '../../shared/TaskTable.vue'
 import ManifestView from './ManifestView.vue'
 
 const route = useRoute()
-const embedded = route.path.startsWith('/embed/')
 const id = String(route.params.id)
 const work = ref<Work>()
 const tasks = ref<Task[]>([])
@@ -35,9 +35,10 @@ async function load(more = false) {
 onMounted(() => load())
 </script>
 <template>
-  <RouterLink class="back" :to="embedded ? '/embed/works' : '/works'">← 作品</RouterLink>
+  <RouterLink class="back" :to="pageLocation('/works')">← 作品</RouterLink>
   <header class="page-head"><div><h1>{{ work?.manifest.work.title || '作品详情' }}</h1><p>{{ id }}</p></div>
     <Status v-if="work" :value="work.status" />
+    <span v-if="work?.collection_counts">{{ collectionCounts(work.collection_counts) }}</span>
   </header>
   <p v-if="error" class="notice error" role="alert">{{ error }} <ElButton @click="load()">重试</ElButton></p>
   <p v-if="loading" class="muted" role="status">正在读取作品…</p>
@@ -50,7 +51,7 @@ onMounted(() => load())
       <dt>素材根目录</dt><dd>{{ work.directory }}</dd>
     </dl></section>
     <section class="panel"><h2>登记时的配置</h2><ManifestView :manifest="work.manifest" /></section>
-    <section class="panel"><h2>任务记录</h2><TaskTable :tasks="tasks" :embedded="embedded" />
+    <section class="panel"><h2>任务记录</h2><TaskTable :tasks="tasks" />
       <ElButton v-if="next" :loading="loading" @click="load(true)">更多任务</ElButton>
     </section>
   </template>

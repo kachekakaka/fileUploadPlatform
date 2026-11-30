@@ -135,6 +135,7 @@ class JobHost:
         terminal_stderr=False,
         output_limit=1024 * 1024,
         output_queue_size=256,
+        kill_on_close=False,
     ):
         import msvcrt
         import win32api
@@ -167,6 +168,10 @@ class JobHost:
             self.job, win32job.JobObjectExtendedLimitInformation
         )
         limits["BasicLimitInformation"]["LimitFlags"] = 0  # no breakaway; recovery owns termination
+        if kill_on_close:
+            limits["BasicLimitInformation"]["LimitFlags"] = (
+                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            )
         win32job.SetInformationJobObject(
             self.job, win32job.JobObjectExtendedLimitInformation, limits
         )
@@ -186,9 +191,9 @@ class JobHost:
             owned_fds.update((err_read, err_fd))
         attribute_list = None
         try:
-            child_handles = [msvcrt.get_osfhandle(fd) for fd in (in_read, out_write, err_fd)] + [
-                int(self.job)
-            ]
+            child_handles = [msvcrt.get_osfhandle(fd) for fd in (in_read, out_write, err_fd)]
+            if not kill_on_close:
+                child_handles.append(int(self.job))
             for handle in child_handles:
                 win32api.SetHandleInformation(handle, 1, 1)
             size = ctypes.c_size_t()

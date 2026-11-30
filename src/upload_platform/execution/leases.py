@@ -87,6 +87,14 @@ class ExecutionStore:
                 if task["attempt_count"] >= task["retry_policy"]["max_attempts"]:
                     continue
                 account = db.get(conn, db.accounts, task["account_id"])
+                if db.one(
+                    conn,
+                    select(db.collection_jobs.c.id).where(
+                        db.collection_jobs.c.account_id == account["id"],
+                        db.collection_jobs.c.owner.is_not(None),
+                    ),
+                ):
+                    continue
                 if (
                     account["status"] != "ACTIVE"
                     or not account["enabled"]
@@ -534,6 +542,10 @@ class ExecutionStore:
                         last_query_at=result["receipt"].get("queried_at") if bilibili else None,
                     )
                 )
+                if bilibili:
+                    from upload_platform.application.collections import register_receipt
+
+                    register_receipt(conn, task, result["receipt"])
             elif outcome == "retryable":
                 state = (
                     "RETRY_WAIT"

@@ -71,7 +71,12 @@ try {
     )
 
     $wheels = Join-Path $build 'wheels'
-    & $BuildPython -m pip wheel --no-deps --wheel-dir $wheels .
+    # Build from current package sources; an older local build/lib can contain removed modules.
+    $source = Join-Path $build 'source'
+    [void](New-Item -ItemType Directory -Path (Join-Path $source 'src'))
+    Copy-Item -LiteralPath (Join-Path $repository 'pyproject.toml') -Destination $source
+    Copy-Item -LiteralPath (Join-Path $repository 'src/upload_platform') -Destination (Join-Path $source 'src') -Recurse
+    & $BuildPython -m pip wheel --no-deps --wheel-dir $wheels $source
     $projectWheel = Get-ChildItem -LiteralPath $wheels -Filter 'upload_platform-*.whl'
     if (@($projectWheel).Count -ne 1) { throw 'Expected one upload-platform wheel.' }
     $install = @(
@@ -96,8 +101,12 @@ try {
         [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force)
         Copy-Item -LiteralPath $file.FullName -Destination $target
     }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_start.ps1') -Destination (Join-Path $stage 'Start.ps1')
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_package_readme.md') -Destination (Join-Path $stage 'README.md')
+    if ($portable) {
+        Copy-Item -LiteralPath (Join-Path $repository 'docs/operations/mumu-control.md') -Destination (Join-Path $stage 'README.md')
+    } else {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_start.ps1') -Destination (Join-Path $stage 'Start.ps1')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_package_readme.md') -Destination (Join-Path $stage 'README.md')
+    }
     & (Join-Path $runtime 'python.exe') -B -c "import sqlite3, win32file; from upload_platform import __version__; assert __version__ == '$version'; print(__version__)"
     if ($portable) {
         $engine = Join-Path $stage "engines/$EngineBuildId"
@@ -121,7 +130,6 @@ try {
         if (!(Get-ChildItem -LiteralPath (Join-Path $engineNotices 'rust') -Recurse -File)) {
             throw 'Rust dependency notices are required.'
         }
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_portable.cmd') -Destination (Join-Path $stage '启动上传平台.cmd')
         @{ release = $name; platform_version = $version
            platform_revision = (git rev-parse HEAD)
            platform_working_tree = [bool](git status --porcelain)

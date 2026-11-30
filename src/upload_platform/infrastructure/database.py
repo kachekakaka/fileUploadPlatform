@@ -31,7 +31,7 @@ from upload_platform.domain.core import Problem, uid, now, TASK_TRANSITIONS, ATT
 
 
 metadata = MetaData()
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def col(name, kind=String, **kw):
@@ -313,6 +313,28 @@ receipts = table(
     col("query_started_at", Float),
     col("query_generation", Integer, nullable=False, server_default="0"),
     col("query_error"),
+)
+collection_jobs = table(
+    "collection_jobs",
+    ref("task_id", "tasks.id", nullable=False, unique=True),
+    ref("account_id", "accounts.id", nullable=False),
+    col("name", nullable=False),
+    col("state", nullable=False),
+    col("aid", Integer),
+    col("bvid"),
+    col("season_id", Integer),
+    col("match_count", Integer),
+    col("add_sent", Boolean, nullable=False, server_default="0"),
+    col("error"),
+    col("owner"),
+    col("due", Float, nullable=False),
+)
+collection_creations = table(
+    "collection_creations",
+    ref("account_id", "accounts.id", nullable=False),
+    col("name", nullable=False),
+    col("season_id", Integer),
+    UniqueConstraint("account_id", "name"),
 )
 resolutions = table(
     "resolutions",

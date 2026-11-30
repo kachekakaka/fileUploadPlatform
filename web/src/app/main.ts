@@ -5,7 +5,7 @@ import 'element-plus/es/components/button/style/css'
 import App from './App.vue'
 import './styles.css'
 import { startEmbed } from '../embed/protocol'
-import { embeddedDeployment } from '../api/client'
+import { embeddedDeployment } from '../embed/context'
 
 const overview = () => import('../features/overview/Overview.vue')
 const accounts = () => import('../features/accounts/Accounts.vue')
@@ -19,19 +19,14 @@ const settings = () => import('../features/settings/Settings.vue')
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', component: overview, alias: '/overview' },
-    { path: '/accounts', component: accounts },
-    { path: '/works', component: works },
-    { path: '/works/:id', component: work },
-    { path: '/tasks', component: tasks },
-    { path: '/tasks/:id', component: task },
-    { path: '/schedules', component: schedules },
-    { path: '/settings', component: settings },
-    { path: '/embed/accounts', component: accounts },
-    { path: '/embed/works', component: works },
-    { path: '/embed/works/:id', component: work },
-    { path: '/embed/tasks', component: tasks },
-    { path: '/embed/tasks/:id', component: task },
+    { path: '/', component: overview, alias: ['/overview', '/embed/app/overview'] },
+    { path: '/accounts', component: accounts, alias: ['/embed/accounts', '/embed/app/accounts'] },
+    { path: '/works', component: works, alias: ['/embed/works', '/embed/app/works'] },
+    { path: '/works/:id', component: work, alias: ['/embed/works/:id', '/embed/app/works/:id'] },
+    { path: '/tasks', component: tasks, alias: ['/embed/tasks', '/embed/app/tasks'] },
+    { path: '/tasks/:id', component: task, alias: ['/embed/tasks/:id', '/embed/app/tasks/:id'] },
+    { path: '/schedules', component: schedules, alias: '/embed/app/schedules' },
+    { path: '/settings', component: settings, alias: '/embed/app/settings' },
   ],
   scrollBehavior: () => ({ top: 0 }),
 })

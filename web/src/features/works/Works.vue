@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { collectionCounts } from '../../shared/display'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
-import { embeddedDeployment, get, manage, previewSubmission, receipt, replaySubmission } from '../../api/client'
+import { get, manage, previewSubmission, receipt, replaySubmission } from '../../api/client'
+import { embeddedDeployment, embedPrefix } from '../../embed/context'
 import type { Page, Preview, Receipt, Work } from '../../api/types'
 import { detailPath } from '../../app/paths'
 import { platformName } from '../../platforms/registry'
@@ -12,8 +13,6 @@ import {
   forgetSubmission, matchesReceipt, restoreSubmission, saveSubmission, type PendingSubmission,
 } from './pendingSubmission'
 
-const route = useRoute()
-const embedded = computed(() => route.path.startsWith('/embed/'))
 const works = ref<Work[]>([])
 const page = ref(0)
 const cursors = ref<string[]>([''])
@@ -74,7 +73,7 @@ async function prepare() {
   invalidate()
   busy.value = true
   try {
-    const deployment = embedded.value ? embeddedDeployment :
+    const deployment = embedPrefix ? embeddedDeployment :
       (await get<{ deployment_id: string }>('/system/health')).deployment_id
     if (!deployment) throw new Error('上传平台没有返回可核对的部署编号')
     preview.value = await previewSubmission<Preview>({
@@ -179,12 +178,12 @@ onUnmounted(() => { active = false })
       <ElButton @click="dismiss">结束本次操作</ElButton>
     </div>
     <p v-if="registered" class="notice" role="status">
-      已登记 <RouterLink :to="detailPath('works', registered, embedded)">查看作品</RouterLink>
+      已登记 <RouterLink :to="detailPath('works', registered)">查看作品</RouterLink>
     </p>
     <div v-if="result" class="notice" role="status">
       已受理 {{ result.task_ids.length }} 个任务
       <ul><li v-for="id in result.task_ids" :key="id">
-        <RouterLink :to="detailPath('tasks', id, embedded)">查看任务 {{ shortId(id) }}</RouterLink>
+        <RouterLink :to="detailPath('tasks', id)">查看任务 {{ shortId(id) }}</RouterLink>
       </li></ul>
     </div>
   </section>
@@ -195,12 +194,13 @@ onUnmounted(() => { active = false })
     <div v-else class="table-scroll"><table>
       <thead><tr><th>作品</th><th>来源</th><th>素材数</th><th>目标平台</th><th>任务状态</th><th>登记时间</th></tr></thead>
       <tbody><tr v-for="work in works" :key="work.id">
-        <td><RouterLink :to="detailPath('works', work.id, embedded)">{{ work.manifest.work.title || shortId(work.id) }}</RouterLink></td>
+        <td><RouterLink :to="detailPath('works', work.id)">{{ work.manifest.work.title || shortId(work.id) }}</RouterLink></td>
         <td>{{ work.source?.kind || work.source?.application || '本机' }}</td>
         <td>{{ Object.values(work.manifest.assets).reduce((total, group) => total + group.length, 0) }}</td>
         <td>{{ [...new Set(work.manifest.upload_units.flatMap(unit =>
           unit.targets.filter(target => target.enabled).map(target => platformName(target.platform))))].join('、') }}</td>
-        <td><Status :value="work.status" /><small class="cell-detail">{{ Object.values(work.counts).reduce((a, b) => a + b, 0) }} 个任务</small></td>
+        <td><Status :value="work.status" /><small v-if="work.collection_counts">{{ collectionCounts(work.collection_counts) }}</small>
+          <small class="cell-detail">{{ Object.values(work.counts).reduce((a, b) => a + b, 0) }} 个任务</small></td>
         <td>{{ date(work.created_at) }}</td>
       </tr></tbody>
     </table></div>

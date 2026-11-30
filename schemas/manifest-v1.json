@@ -411,6 +411,12 @@
           "default": false,
           "title": "Ready",
           "type": "boolean"
+        },
+        "collection_name": {
+          "default": null,
+          "minLength": 1,
+          "title": "Collection Name",
+          "type": "string"
         }
       },
       "required": [

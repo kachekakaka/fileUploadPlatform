@@ -1,5 +1,5 @@
 import type { Router } from 'vue-router'
-import { detailPath } from '../app/paths'
+import { detailPath, pageLocation } from '../app/paths'
 
 const parentOrigin = 'http://127.0.0.1:8000'
 const protocol = 'upload-platform-embed'
@@ -25,10 +25,10 @@ export async function startEmbed(router: Router) {
     const payload = data.payload
     if (!payload || typeof payload !== 'object') return
     if (data.type === 'open-task' && typeof payload.task_id === 'string' && identifier.test(payload.task_id)) {
-      void router.push(detailPath('tasks', payload.task_id, true))
+      void router.push(detailPath('tasks', payload.task_id))
     }
     if (data.type === 'open-account' && typeof payload.account_id === 'string' && identifier.test(payload.account_id)) {
-      void router.push({ path: '/embed/accounts', query: { account: payload.account_id } })
+      void router.push(pageLocation('/accounts', { account: payload.account_id }))
     }
   })
   send('ready', {})

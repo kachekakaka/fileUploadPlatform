@@ -7,6 +7,11 @@ export const states: Record<string, string> = {
   PENDING: '待派发', SKIPPED: '已跳过', PARTIAL_SUCCESS: '部分成功',
 }
 export const state = (value: string) => states[value] ?? value
+const collectionStates: Record<string, string> = { awaiting_upload: '等待投稿', pending: '待归集',
+  joined: '已加入', failed: '归集失败', uncertain: '归集待核对', needs_id: '待核对稿件编号' }
+export const collectionState = (value: string) => collectionStates[value] ?? value
+export const collectionCounts = (counts: Record<string, number>) =>
+  Object.entries(counts).map(([key, count]) => collectionState(key) + ' ' + count).join('，')
 export const date = (value?: number | null) => value == null ? '—' :
   new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })
     .format(new Date(value * 1000))

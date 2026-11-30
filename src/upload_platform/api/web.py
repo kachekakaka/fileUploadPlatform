@@ -16,6 +16,7 @@ from upload_platform.application.submissions import (
     SubmissionPaths,
     SubmissionPreview,
     SubmissionReceipt,
+    SubmissionStatus,
     WorkRegistration,
     local_root,
 )
@@ -27,14 +28,16 @@ PREFIX = "/api/v1"
 SUBMIT = PREFIX + "/submissions"
 PREVIEW = SUBMIT + "/preview"
 RESULT = SUBMIT + "/result"
-PUBLIC_METHODS = {SUBMIT: "POST", PREVIEW: "POST", RESULT: "GET"}
+STATUS = SUBMIT + "/status"
+PUBLIC_METHODS = {SUBMIT: "POST", PREVIEW: "POST", RESULT: "GET", STATUS: "GET"}
 DASHBOARD_SESSION = PREFIX + "/dashboard/session"
 DEPLOYMENT_HEADER = "X-Upload-Platform-Deployment"
 MUMU_ORIGIN = "http://127.0.0.1:8000"
 WRITES = {"POST", "PATCH", "PUT", "DELETE"}
 IDENTIFIER = r"[0-9a-fA-F-]{36}"
 PAGE = re.compile(
-    rf"/(?:|overview|accounts|settings|schedules|(?:embed/)?(?:works|tasks)(?:/{IDENTIFIER})?|embed/accounts)"
+    rf"/(?:|(?:embed/app/)?(?:overview|settings|schedules)|(?:embed/(?:app/)?)?"
+    rf"(?:accounts|(?:works|tasks)(?:/{IDENTIFIER})?))"
 )
 READ = re.compile(
     rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
@@ -44,7 +47,7 @@ READ = re.compile(
 )
 WRITE = re.compile(
     rf"{PREFIX}/(?:dashboard/(?:pick-directory|works)|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
-    rf"|accounts/{IDENTIFIER}|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve)"
+    rf"|accounts/{IDENTIFIER}|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
     rf"|schedules(?:/{IDENTIFIER})?)"
 )
 
@@ -199,6 +202,10 @@ def attach_web(app, config, dashboard, submissions):
     @app.get(RESULT, response_model=SubmissionReceipt)
     def result(request: Request, idempotency_key: str = Header(alias="Idempotency-Key")):
         return submissions.result(key(request, idempotency_key))
+
+    @app.get(STATUS, response_model=SubmissionStatus)
+    def status(request: Request, idempotency_key: str = Header(alias="Idempotency-Key")):
+        return submissions.status(key(request, idempotency_key))
 
     directory = config.dashboard_dir or Path(__file__).resolve().parents[3] / "web" / "dist"
     app.mount(

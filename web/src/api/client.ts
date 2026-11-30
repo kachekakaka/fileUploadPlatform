@@ -1,13 +1,10 @@
 import { ref } from 'vue'
+import { embeddedDeployment, embedPrefix, initialBindingError } from '../embed/context'
 
 const prefix = '/api/v1'
 const deploymentHeader = 'X-Upload-Platform-Deployment'
-const embedded = location.pathname.startsWith('/embed/')
-const bindings = new URLSearchParams(location.search).getAll('deployment')
-export const embeddedDeployment = embedded && bindings.length === 1 &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(bindings[0])
-  ? bindings[0] : undefined
-export const bindingError = ref(embedded && !embeddedDeployment ? '此 MuMu 工作区尚未绑定上传平台' : '')
+const embedded = Boolean(embedPrefix)
+export const bindingError = ref(initialBindingError)
 let csrf: Promise<string> | undefined
 
 export class ApiError extends Error {

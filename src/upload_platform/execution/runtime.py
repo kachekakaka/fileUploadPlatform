@@ -305,8 +305,12 @@ class Worker:
         scheduler_thread.start()
 
         def maintenance_loop():
+            from upload_platform.execution.collection_worker import CollectionWorker
+
+            collections = CollectionWorker(self.database)
             while not self.stop.is_set():
                 try:
+                    collections.tick()
                     accounts.run_automatic_once()
                 except Exception as exc:
                     logger.warning("account maintenance deferred: %s", type(exc).__name__)

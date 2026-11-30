@@ -158,6 +158,137 @@ def post(api, path, body, key=None):
 
 
 @pytest.mark.parametrize(
+    "scenario",
+    [
+        "existing",
+        "create",
+        "duplicate",
+        "add_rejected",
+        "lost_create",
+        "lost_add",
+        "incomplete",
+        "page_error",
+        "foreign",
+        "create_limit",
+    ],
+)
+def test_collection_after_acceptance(real_bilibili, bilibili_work, ordinary_api, scenario):
+    from sqlalchemy import update
+    from upload_platform.execution.collection_worker import CollectionWorker
+    from upload_platform.infrastructure import database as db
+    from upload_platform.application.submissions import version
+
+    service, (_, remote, _) = real_bilibili
+    name = "周末录播"
+    directory, manifest = bilibili_work(publish_mode="self_only")
+    manifest["work"]["collection_name"] = name
+    titles = ["22:15–23:30", "23:30–次日 00:10"]
+    for video, title in zip(manifest["assets"]["videos"], titles, strict=True):
+        video["metadata"]["title"] = title
+    save_manifest(directory, manifest)
+    path = directory / "upload.yaml"
+    key = uid()
+    body = {
+        "manifest_path": str(path),
+        "asset_root": str(directory),
+        "expected_version": version(path.read_bytes()),
+    }
+    preview = post(
+        ordinary_api,
+        "/submissions/preview",
+        {"manifest_path": str(path), "asset_root": str(directory)},
+    ).json()["manifest"]
+    assert preview["work"]["collection_name"] == name
+    assert [v["metadata"]["title"] for v in preview["assets"]["videos"]] == titles
+    assert not any("/creative/web/season" in url for url in remote["calls"])
+    accepted = post(ordinary_api, "/submissions", body, key)
+    assert accepted.status_code == 201, accepted.text
+    (task_id,) = accepted.json()["task_ids"]
+    headers = {"Idempotency-Key": key, "Origin": "http://localhost:30999"}
+    api = ordinary_api
+
+    def status():
+        response = api.get("/api/v1/submissions/status", headers=headers)
+        assert response.headers["access-control-allow-origin"] == "*"
+        return response.json()["tasks"][0]
+
+    assert status()["collection"]["state"] == "awaiting_upload"
+    manifest["work"]["collection_name"] = "修改后的合集"
+    manifest["assets"]["videos"][0]["metadata"]["title"] = "修改后的标题"
+    save_manifest(directory, manifest)
+    store = ExecutionStore(service.database)
+    store.register()
+    Supervisor(store).execute(store.claim())
+    assert status()["aid"] == 123 and status()["collection"]["state"] == "pending"
+    assert [v["title"] for v in remote["submissions"][0]["videos"]] == titles
+    assert status()["collection"]["name"] == name
+    if scenario == "duplicate":
+        remote["seasons"] = [(i, name if i in (2, 31) else "其他") for i in range(1, 32)]
+        remote["overlap_page"] = True
+    elif scenario in ("existing", "add_rejected", "lost_add", "foreign"):
+        remote["seasons"] = [(6, name)]
+    elif scenario == "page_error":
+        remote.update(seasons=[(i, "其他") for i in range(1, 32)], reject_page=True)
+    if scenario == "foreign":
+        remote["season_mid"] = 43
+    remote["incomplete_list"] = scenario == "incomplete"
+    remote["drop_add"] = scenario == "lost_add"
+    remote["collection_limit"] = scenario == "create_limit"
+    remote["reject_add"] = scenario == "add_rejected"
+    remote["drop_create"] = scenario == "lost_create"
+    worker = CollectionWorker(service.database)
+    worker.tick()
+    if scenario in ("incomplete", "page_error", "foreign", "create_limit"):
+        result = status()["collection"]
+        assert result["state"] == "failed" and result["error"] and status()["aid"] == 123
+        assert not any("/season/switch" in path for path in remote["calls"])
+        if scenario == "create_limit":
+            assert "20082" in result["error"] and "创建合集" in result["error"]
+        else:
+            assert not any("/season/add" in path for path in remote["calls"])
+        return
+    if scenario == "lost_add":
+        assert status()["collection"]["state"] == "uncertain"
+        assert post(api, f"/tasks/{task_id}/collection/retry", {}).status_code == 200
+        CollectionWorker(service.database).tick()
+        assert sum("/season/switch" in path for path in remote["calls"]) == 1
+    if scenario == "add_rejected":
+        assert status()["collection"]["state"] == "failed", status()
+        assert service.work(manifest["work"]["id"])["collection_counts"] == {"failed": 1}
+        assert api.get("/api/v1/tasks").json()["items"][0]["collection"]["error"]
+        remote["reject_add"] = False
+        assert post(api, f"/tasks/{task_id}/collection/retry", {}).status_code == 200
+        worker.tick()
+    if scenario == "lost_create":
+        assert status()["collection"]["state"] == "uncertain", status()
+
+        def due():
+            with service.database.transaction() as conn:
+                conn.execute(update(db.collection_jobs).values(due=0))
+
+        due()
+        CollectionWorker(service.database).tick()
+        assert status()["collection"]["state"] == "uncertain"
+        remote["hide_seasons"] = False
+        due()
+        CollectionWorker(service.database).tick()
+        assert len(remote["seasons"]) == 1
+    result = status()["collection"]
+    assert result["state"] == "joined", result
+    if scenario == "duplicate":
+        assert (
+            result["match_count"] == 2 and result["season_id"] == 2 and "第一个" in result["notice"]
+        )
+    assert remote["members"][result["season_id"] + 100] == [123]
+    assert len(remote["submissions"]) == 1
+    assert api.get("/api/v1/submissions/result", headers=headers).json() == accepted.json()
+    assert service.work(manifest["work"]["id"])["collection_counts"] == {"joined": 1}
+    assert (
+        api.get("/api/v1/submissions/status", headers={"Idempotency-Key": uid()}).status_code == 404
+    )
+
+
+@pytest.mark.parametrize(
     "single, second_part_failure, hide, mode",
     [
         (True, False, False, "public"),
@@ -232,6 +363,11 @@ def test_real_core_and_rust_login_upload_query_contract(
         return
     assert task["status"] == "SUCCEEDED", task
     assert not task["receipt"]["fake"] and task["receipt"]["evidence"]["aid"] == 123
+    from upload_platform.execution.collection_worker import CollectionWorker
+
+    CollectionWorker(service.database).tick()
+    assert not service.task(task_id).get("collection")
+    assert not any("/creative/web/season" in path for path in server[1]["calls"])
     server[1]["review_state"] = -4
     assert RemoteQueries(service).query(task_id, uid())[1]["result"]["review_status"] == -4
     [posted] = server[1]["submissions"]

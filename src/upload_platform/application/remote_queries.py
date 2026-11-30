@@ -6,7 +6,7 @@ import threading
 from sqlalchemy import insert, select, update
 
 from upload_platform.adapters.bilibili.protocol import Message, verify_identity
-from upload_platform.application.contracts import Empty
+from upload_platform.application.contracts import Empty, CollectionCandidate
 from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
@@ -72,14 +72,23 @@ class RemoteQueries:
             raise Problem("engine_incompatible", "本次执行的引擎版本不可用", 409)
         return task, account, engine, keys, evidence
 
-    def query(self, task_id, key):
+    def query(self, task_id, key, candidate: CollectionCandidate | None = None):
         with self.lock:
-            return self._query(task_id, key)
+            return self._query(task_id, key, candidate)
 
-    def _query(self, task_id, key):
+    def _query(self, task_id, key, candidate=None):
         # Reserve a durable account operation before any credential process can be started.
         def create(conn, prepared):
             task, account, engine, keys, evidence = prepared
+            if candidate:
+                job = db.one(
+                    conn, select(db.collection_jobs).where(db.collection_jobs.c.task_id == task_id)
+                )
+                if not job or job["state"] != "needs_id":
+                    raise Problem(
+                        "candidate_not_applicable", "仅可为待核对编号的原稿件提供候选", 409
+                    )
+                evidence = {**evidence, "aid": candidate.aid}
             if db.get(conn, db.tasks, task_id)["version"] != task["version"]:
                 raise Problem("version_conflict", "任务状态或版本已经变化", 409)
             current_account = db.get(conn, db.accounts, account["id"])
@@ -143,7 +152,12 @@ class RemoteQueries:
             return {"query_id": identifier}
 
         _, reserved = self.service.mutate(
-            "remote-query:" + task_id, key, Empty(), lambda: self.prepare(task_id), create, 201
+            ("collection-verify:" if candidate else "remote-query:") + task_id,
+            key,
+            candidate or Empty(),
+            lambda: self.prepare(task_id),
+            create,
+            201,
         )
         with self.database.read() as conn:
             operation = db.get(conn, db.remote_queries, reserved["query_id"])
@@ -249,6 +263,7 @@ class RemoteQueries:
             task = db.get(conn, db.tasks, task_id)
             receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
             at = self.service.clock()
+            accepted_for_collection = False
             if receipt and receipt["query_generation"] < operation["generation"]:
                 values = {
                     "query_started_at": operation["started_at"],
@@ -256,6 +271,7 @@ class RemoteQueries:
                     "query_error": error,
                 }
                 if result:
+                    accepted_for_collection = True
                     values.update(review_status=result["review_status"], last_query_at=at)
                 conn.execute(
                     update(db.receipts).where(db.receipts.c.id == receipt["id"]).values(**values)
@@ -267,6 +283,7 @@ class RemoteQueries:
             ):
                 attempt = db.get(conn, db.attempts, task["current_attempt_id"])
                 if attempt["exit_confirmed"]:
+                    accepted_for_collection = True
                     task_state(
                         conn,
                         task,
@@ -288,6 +305,10 @@ class RemoteQueries:
                             query_generation=operation["generation"],
                         )
                     )
+            if accepted_for_collection:
+                from upload_platform.application.collections import register_receipt
+
+                register_receipt(conn, task, result)
             conn.execute(
                 update(db.remote_queries)
                 .where(db.remote_queries.c.id == operation["id"])

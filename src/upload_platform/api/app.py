@@ -20,6 +20,7 @@ from upload_platform.application.contracts import (
     ScheduleRequest,
     SchedulePatch,
     Empty,
+    CollectionCandidate,
     StrictModel,
 )
 from upload_platform.application.service import Service
@@ -139,7 +140,9 @@ def create_app(config=None, database=None, service=None):
             expected += request.query_params.getlist("deployment")
         embedded = headers.get("referer", "").startswith(dashboard.origin + "/embed/")
         if deployment_id and (expected or embedded) and expected != [deployment_id]:
-            message = "上传平台部署已切换，请核对原单" if expected else "此 MuMu 工作区尚未绑定上传平台"
+            message = (
+                "上传平台部署已切换，请核对原单" if expected else "此 MuMu 工作区尚未绑定上传平台"
+            )
             conflict = error(request, Problem("binding", message, 409))
             conflict.headers[web.DEPLOYMENT_HEADER] = deployment_id
             conflict.headers["Cache-Control"] = "no-store"
@@ -366,6 +369,12 @@ def create_app(config=None, database=None, service=None):
     def task(task_id: str, request: Request):
         data = service.task(task_id)
         actions = service.available_actions(data)
+        if data.get("collection"):
+            retryable = data["collection"]["state"] in ("failed", "uncertain")
+            actions["collection/retry"] = {
+                "allowed": retryable,
+                "reason": None if retryable else "当前无需重试归集",
+            }
         query_reason = None
         try:
             remote_queries.prepare(task_id)
@@ -393,9 +402,27 @@ def create_app(config=None, database=None, service=None):
 
         return web.management_view(request, value)
 
+    @app.post(prefix + "/tasks/{task_id}/collection/verify")
+    def verify_collection_candidate(task_id: str, body: CollectionCandidate, request: Request):
+        return response(remote_queries.query(task_id, key(request), body), request)
+
     @app.post(prefix + "/tasks/{task_id}/cancel")
     def cancel(task_id: str, body: Empty, request: Request):
         return response(service.cancel(task_id, key(request), body))
+
+    @app.post(prefix + "/tasks/{task_id}/collection/retry")
+    def retry_collection(task_id: str, body: Empty, request: Request):
+        from upload_platform.application.collections import retry
+
+        return response(
+            service.mutate(
+                "collection-retry:" + task_id,
+                key(request),
+                body,
+                lambda: None,
+                lambda conn, _: retry(conn, task_id),
+            )
+        )
 
     @app.post(prefix + "/tasks/{task_id}/resubmit", status_code=201)
     def resubmit(task_id: str, body: Submission, request: Request):
@@ -442,7 +469,8 @@ def create_app(config=None, database=None, service=None):
 
         async def generate():
             nonlocal after
-            while not await request.is_disconnected():
+            stopping = getattr(app.state, "portable_stopping", None)
+            while not (stopping and stopping.is_set()) and not await request.is_disconnected():
                 page = await asyncio.to_thread(service.event_page, task_id, after, 200)
                 for item in page["items"]:
                     yield f"id: {item['sequence']}\nevent: task\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"

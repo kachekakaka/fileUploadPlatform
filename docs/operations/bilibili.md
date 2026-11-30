@@ -12,10 +12,10 @@ mumu 本机账号页已通过真实扫码登录验收。当前构建支持只读
 
 ```json
 {
-  "executable": "D:/runtime/engines/bue-0.2.0-dev6/bilibili-upload-engine.exe",
-  "build_id": "bue-0.2.0-dev6",
+  "executable": "D:/runtime/engines/bue-0.2.0-dev7/bilibili-upload-engine.exe",
+  "build_id": "bue-0.2.0-dev7",
   "state_root": "D:/runtime/bilibili-private",
-  "capabilities_file": "D:/runtime/engines/bue-0.2.0-dev6/capabilities.json",
+  "capabilities_file": "D:/runtime/engines/bue-0.2.0-dev7/capabilities.json",
   "allow_self_only": true,
   "allow_hide_in_space": true
 }
@@ -24,6 +24,31 @@ mumu 本机账号页已通过真实扫码登录验收。当前构建支持只读
 `allow_self_only` 和 `allow_hide_in_space` 分别让本机普通入口接受引擎支持的私密和空间列表隐藏选项。省略时沿用引擎的已验证声明。Server 和 Worker 都应读取同一份配置，变更后重启相关进程。能力文件保留引擎原始输出。
 
 私有状态根必须在 Core 数据目录外，所有本机 Worker/维护入口共用同一根。引擎创建限制为 Owner Rights、SYSTEM、Administrators 的 Windows ACL；凭据按 MID 与操作 UUID 发布为独立版本，旧版本保留。Core 只保存版本引用，不读取、复制或记录 Cookie。备份必须包含数据库、维护结果与其引用的凭据版本；不要只复制单个新凭据后删除旧版。暂不提供自动凭据清理。
+
+## 指定合集和分 P 标题
+
+在现有 YAML 的 `work` 下填写 `collection_name`。在各视频的 `metadata.title` 填写希望观众看到的分 P 标题。下面是局部示例，投稿单元继续按原有顺序引用视频。
+
+```yaml
+work:
+  collection_name: "某平台 · 某主播的回放"
+assets:
+  videos:
+    - id: part1
+      path: part1.mp4
+      metadata:
+        title: "22:15–23:30"
+    - id: part2
+      path: part2.mp4
+      metadata:
+        title: "23:30–次日 00:10"
+```
+
+名称在本次投稿账号下精确匹配。只有完整读取列表且没有同名合集才会新建。多个同名时使用 B 站返回的第一个，提交方能看到同名数量和选中的编号。多 P 以整份稿件归集，独立投稿则逐份归集。省略合集名即可沿用普通投稿。省略分 P 标题时沿用文件名。
+
+面板的任务详情会分别显示投稿回执和归集进度。归集失败后使用「重试加入合集」，沿用同一稿件；创建或加稿回包不明时，后台会先核对远端。人工确认只有证据引用时，可在任务详情提供原稿件 AID，由引擎校验账号和本次上传的视频键。程序接入见[原请求键查回](dashboard.md#程序和网页投稿)。
+
+这项功能需要支持归集的引擎（本次为 `bue-0.2.0-dev7`）和结构版本 5 的 Core 数据库。旧结构须使用独立的新目录进行验收。真实账号的归集能力与限制见[本次验收记录](../方案/20261130-B站按名称归入合集实施方案.md#实际验收记录)。
 
 ## 使用成品登录
 

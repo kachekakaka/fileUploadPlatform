@@ -1,229 +1,399 @@
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
+from threading import Event
+import time
 from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
 import pytest
 
-from conftest import save_manifest
 from test_cli_server_worker import wait_until
 from upload_platform.application.submissions import version
-from upload_platform.portable import save_json
+from upload_platform.portable import ADDRESS, Portable, existing_deployment
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" or not os.getenv("UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"),
-    reason="supply the final portable Windows ZIP on an interactive Windows desktop",
+    reason="requires the final portable Windows ZIP",
 )
+
+
+def extract(zip_path, destination):
+    with ZipFile(zip_path) as archive:
+        assert archive.testzip() is None
+        assert not any(n.lower().endswith((".mp4", ".sqlite3", ".log")) for n in archive.namelist())
+        archive.extractall(destination)
+    (bundle,) = destination.iterdir()
+    return bundle
+
+
+def test_status_reader_serializes_replacement(tmp_path, monkeypatch):
+    import win32file
+    from upload_platform import portable
+
+    path = tmp_path / "server.json"
+    previous = {"pid": 10}
+    current = {"pid": 20}
+    path.write_text(json.dumps(previous))
+    opened, release, writing = Event(), Event(), Event()
+    read_file = win32file.ReadFile
+
+    def slow_read(handle, size):
+        opened.set()
+        assert release.wait(10)
+        return read_file(handle, size)
+
+    def publish():
+        writing.set()
+        return portable.publish_record(path, current)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(win32file, "ReadFile", slow_read)
+        reading = pool.submit(portable.read_record, path)
+        assert opened.wait(5)
+        writer = pool.submit(publish)
+        try:
+            assert writing.wait(5)
+            time.sleep(0.5)
+            assert not writer.done()
+        finally:
+            release.set()
+        assert reading.result() == previous
+        assert writer.result() == 0  # our own reader never caused a failed replace
+    assert portable.read_record(path) == current
 
 
 @pytest.fixture
 def portable_case(tmp_path, monkeypatch):
-    from upload_platform.portable import Portable
-
     with socket.socket() as probe:
         try:
             probe.bind(("127.0.0.1", 8765))
         except OSError:
-            pytest.skip("the existing deployment owns TCP 8765")
-    with ZipFile(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"]) as archive:
-        assert archive.testzip() is None
-        assert not any(
-            name.lower().endswith((".mp4", ".sqlite3", ".log")) for name in archive.namelist()
-        )
-        archive.extractall(tmp_path / "全新 解压目录")
-    (bundle,) = (tmp_path / "全新 解压目录").iterdir()
+            pytest.skip("existing service owns port 8765")
+    bundle = extract(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "新 包")
+    assert not list(bundle.glob("*.cmd")) and not (bundle / "Start.ps1").exists()
+    assert not list(bundle.rglob("portable_window.*"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "用户设置"))
-    windir = Path(os.environ["SystemRoot"])
-    monkeypatch.setenv("PATH", os.pathsep.join([str(windir / "System32"), str(windir)]))
-    platform = Portable.for_user(bundle)
-    yield platform
-    if platform.settings() and platform.settings()["deployment_id"]:
-        settings = platform.settings()
-        data = platform.data_directory(settings["data"])
-        platform.stop(lambda role: None, binding=(data, settings["deployment_id"]))
+    system = Path(os.environ["SystemRoot"])
+    monkeypatch.setenv("PATH", os.pathsep.join([str(system / "System32"), str(system)]))
+    manager = Portable.for_user(bundle)
+    data = tmp_path / "上传 数据"
 
+    def command(action, path=data, expected=None, code=0):
+        args = [
+            str(bundle / "runtime/python.exe"),
+            "-B",
+            "-X",
+            "utf8",
+            "-m",
+            "upload_platform.portable_control",
+            action,
+            "--bundle",
+            str(bundle),
+            "--data-dir",
+            str(path),
+        ]
+        if expected is not None:
+            args += ["--expected-deployment", expected]
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=100,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        value = json.loads(result.stdout)
+        with (tmp_path / "commands.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps([action, result.returncode, value], ensure_ascii=False) + "\n")
+        assert result.returncode == code and not result.stderr, (
+            result.returncode,
+            value,
+            result.stderr,
+        )
+        assert value["ok"] == (code == 0) and value["version"] == 1
+        assert Path(value["control_log"]).is_file() and value["log_dir"] == str(path / "logs")
+        return value
 
-def test_double_click_setup_reuses_deployment_and_drains(portable_case, work_factory, tmp_path):
-    import win32con as c
-    import win32gui as gui
-
-    platform = portable_case
-    previous_recordings = tmp_path / "已搬走的旧录像"
-
-    def children(hwnd, kind):
-        found = []
-
-        def visit(handle, _):
-            if gui.GetClassName(handle) == kind:
-                found.append(handle)
-            return True
-
-        gui.EnumChildWindows(hwnd, visit, None)
-        return found
-
-    def text(hwnd, label):
-        return any(label in gui.GetWindowText(handle) for handle in children(hwnd, "Static"))
-
-    def windows():
-        found = set()
-
-        def visit(hwnd, _):
-            if gui.GetClassName(hwnd).lower() == "fileuploadplatformportable":
-                found.add(hwnd)
-            return True
-
-        gui.EnumWindows(visit, None)
-        return found
-
-    def launch():
-        old = windows()
-        os.startfile(platform.bundle / "启动上传平台.cmd")
-        return wait_until(lambda: next(iter(windows() - old), None), timeout=35)
-
-    def click(hwnd, button_id):
-        button = gui.GetDlgItem(hwnd, button_id)
-        gui.PostMessage(hwnd, c.WM_COMMAND, button_id, button)
-
-    first = launch()
     try:
-        assert not children(first, "Edit")
-        wait_until(lambda: text(first, "MuMu 可以连接"), timeout=50)
-        assert Path(platform.settings()["data"]) == platform.default_data
-        assert "recordings" not in platform.settings()
-        deployment = platform.settings()["deployment_id"]
-        server = platform.record("server", deployment)
-        worker = platform.record("worker", deployment)
-        first_beat = next(
-            row["heartbeat_at"] for row in platform.health(deployment)["workers"] if row["active"]
-        )
-        second = launch()
-        try:
-            wait_until(lambda: text(second, "MuMu 可以连接"), timeout=45)
-            assert platform.record("server", deployment) == server
-            assert platform.record("worker", deployment) == worker
-            wait_until(
-                lambda: any(
-                    row["active"] and row["heartbeat_at"] > first_beat
-                    for row in platform.health(deployment)["workers"]
-                ),
-                timeout=23,
-            )
-            directory, manifest = work_factory(directory=tmp_path / "本次 媒体", duration=8)
-            config_dir = tmp_path / "单独配置"
-            config_dir.mkdir()
-            save_manifest(config_dir, manifest)
-            config_file = config_dir / "upload.yaml"
-            with httpx.Client(base_url="http://127.0.0.1:8765/api/v1", trust_env=False) as client:
-
-                def post(path, body):
-                    result = client.post(
-                        path,
-                        json=body,
-                        headers={
-                            "X-Upload-Platform-Client": "cli-v1",
-                            "Idempotency-Key": str(uuid4()),
-                        },
-                    )
-                    assert result.status_code == 201, result.text
-                    return result.json()
-
-                (task_id,) = post(
-                    "/submissions",
-                    {
-                        "manifest_path": str(config_file),
-                        "asset_root": str(directory),
-                        "expected_version": version(config_file.read_bytes()),
-                    },
-                )["task_ids"]
-                wait_until(lambda: client.get(f"/tasks/{task_id}").json()["status"] == "RUNNING")
-        finally:
-            gui.PostMessage(second, c.WM_CLOSE, 0, 0)
-        assert platform.health(deployment)
-        click(first, 104)
-        wait_until(lambda: text(first, "上传平台已退出"), timeout=35)
-        assert platform.health(deployment) is None
-        # Exercise replacing an older package with a saved custom data directory.
-        old_data = tmp_path / "旧包的自选 数据"
-        assert platform.default_data.resolve().is_relative_to(tmp_path.resolve())
-        assert old_data.resolve().is_relative_to(tmp_path.resolve())
-        platform.default_data.rename(old_data)
-        save_json(
-            platform.settings_file,
-            {
-                "recordings": str(previous_recordings),
-                "data": str(old_data),
-                "deployment_id": deployment,
-            },
-        )
-        click(first, 103)
-        wait_until(lambda: text(first, "MuMu 可以连接"), timeout=50)
-        assert platform.settings()["deployment_id"] == deployment
-        assert not platform.default_data.exists()
-        assert not previous_recordings.exists()
-        assert platform.record("server", deployment)["token"] != server["token"]
-        assert platform.record("worker", deployment)["token"] != worker["token"]
-        original = platform.diagnostics(f"tasks/{task_id}")
-        assert original["status"] == "SUCCEEDED" and original["attempt_count"] == 1
+        yield manager, data, command
     finally:
-        gui.PostMessage(first, c.WM_CLOSE, 0, 0)
+        # Only drain a deployment with an actual record in this fixture's private launcher home.
+        for role in ("worker", "server"):
+            record = manager.record_path(role)
+            if record.exists():
+                saved = json.loads(record.read_text(encoding="utf-8"))
+                target = Path(saved["data"])
+                if target.is_relative_to(tmp_path) and manager.record(
+                    role, saved["deployment_id"], target
+                ):
+                    command("stop", target, saved["deployment_id"])
+                    break
+
+
+@pytest.mark.skipif(not os.getenv("UPLOAD_PLATFORM_TEST_CHROME"), reason="requires Chrome")
+def test_headless_lifecycle(portable_case, tmp_path, work_factory):
+    import win32gui
+    import win32process
+    from playwright.sync_api import sync_playwright
+
+    manager, data, command = portable_case
+    other = tmp_path / "另一个工作区"
+    other_id = command("start", other)["deployment_id"]
+    assert command("stop", other, other_id)["status"] == "stopped"
+    first = command("start")
+    deployment = first["deployment_id"]
+    assert first["status"] == "started" and first["started_roles"] == ["server", "worker"]
+    server, worker = (manager.record(role, deployment, data) for role in ("server", "worker"))
+    assert any(
+        w["id"] == worker["worker_id"] and w["active"]
+        for w in manager.health(deployment)["workers"]
+    )
+    visible = []
+    win32gui.EnumWindows(
+        lambda handle, _: (
+            visible.append(win32process.GetWindowThreadProcessId(handle)[1])
+            if win32gui.IsWindowVisible(handle)
+            else None
+        ),
+        None,
+    )
+    assert not {server["pid"], worker["pid"]}.intersection(visible)
+    again = command("start", expected=deployment)
+    assert again["status"] == "reused" and again["started_roles"] == []
+    assert [manager.record(r, deployment, data) for r in ("server", "worker")] == [server, worker]
+    for action in ("start", "stop"):
+        conflict = command(action, other, other_id, 4)
+        owner = conflict["conflict"]
+        assert Path(owner["bundle"]) == manager.bundle and Path(owner["data_dir"]) == data
+        assert owner["deployment_id"] == deployment
+        assert command(action, expected=other_id, code=3)["code"] == "portable_binding"
+    assert command("stop", code=2)["code"] == "invalid_arguments"
+    assert existing_deployment(other / "core/core.sqlite3") == other_id
+    headers = {"X-Upload-Platform-Client": "cli-v1", "X-Upload-Platform-Deployment": deployment}
+    with httpx.Client(base_url=ADDRESS + "/api/v1", headers=headers, trust_env=False) as client:
+
+        def submit(seconds):
+            directory, _ = work_factory(duration=seconds)
+            manifest = directory / "upload.yaml"
+            response = client.post(
+                "/submissions",
+                headers={"Idempotency-Key": str(uuid4())},
+                json={
+                    "manifest_path": str(manifest),
+                    "asset_root": str(directory),
+                    "expected_version": version(manifest.read_bytes()),
+                },
+            )
+            response.raise_for_status()
+            return response.json()["task_ids"][0]
+
+        def status(task):
+            return client.get("/tasks/" + task).json()["status"]
+
+        with sync_playwright() as runner:
+            browser = runner.chromium.launch(
+                executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"]
+            )
+            page = browser.new_page()
+            page.goto(ADDRESS + "/embed/app/overview?deployment=" + deployment)
+            page.get_by_role("heading", name="概览").wait_for()
+            original = submit(6)
+            wait_until(lambda: status(original) == "RUNNING")
+            browser.close()
+        wait_until(lambda: status(original) == "SUCCEEDED")
+        draining = submit(10)
+        wait_until(lambda: status(draining) == "RUNNING")
+        with client.stream("GET", f"/tasks/{draining}/events/stream") as events:
+            events.raise_for_status()
+            assert command("stop", expected=deployment)["status"] == "stopped"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 8765))
+    assert command("stop", expected=deployment)["status"] == "already_stopped"
+    assert command("start", expected=deployment)["deployment_id"] == deployment
+    for task in (original, draining):
+        detail = manager.diagnostics("tasks/" + task)
+        assert detail["status"] == "SUCCEEDED" and detail["attempt_count"] == 1
+    original_server = manager.record("server", deployment, data)
+    manager.marker(manager.record("worker", deployment, data)["token"]).touch()
+    wait_until(lambda: manager.record("worker", deployment, data) is None)
+    repair = command("start", expected=deployment)
+    assert repair["status"] == "repaired" and repair["started_roles"] == ["worker"]
+    assert manager.record("server", deployment, data) == original_server
+    assert command("stop", expected=deployment)["status"] == "stopped"
+
+
+def test_role_record_contention(portable_case, tmp_path):
+    import win32con
+    import win32file
+
+    manager, _, run = portable_case
+    # Match the v12 launcher's default workspace layout beside the extracted distribution.
+    data = tmp_path / "mumu_lbcut_tool_dev" / "upload-platform"
+    command = partial(run, path=data)
+    first = command("start")
+    deployment = first["deployment_id"]
+    assert first["status"] == "started" and first["started_roles"] == ["server", "worker"]
+    records = {r: manager.record_path(r).read_bytes() for r in ("server", "worker")}
+    conflict = command("start", path=tmp_path / "其他工作区", code=4)
+    assert conflict["code"] == "portable_conflict"
+    assert conflict["conflict"]["deployment_id"] == deployment
+    assert Path(conflict["conflict"]["data_dir"]) == data
+    assert all(manager.record_path(r).read_bytes() == content for r, content in records.items())
+    assert command("stop", expected=deployment)["status"] == "stopped"
+
+    for role in ("server", "worker"):
+        path = manager.record_path(role)
+        log = data / "logs" / f"{role}.log"
+        offset = log.stat().st_size
+        # A normal Windows reader allows other readers, but denies delete/replace.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with path.open("rb"):
+                launch = pool.submit(command, "start", expected=deployment)
+                wait_until(lambda: next(path.parent.glob(f".{path.name}-*.tmp"), None))
+                time.sleep(0.8)
+                assert not launch.done()
+            assert launch.result()["status"] == "started"
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            assert "原子替换成功" in stream.read().decode("utf-8")
+        record = manager.record(role, deployment, data)
+        assert record and record["role"] == role
+        assert command("stop", expected=deployment)["status"] == "stopped"
+
+        original = path.read_bytes()
+        with path.open("rb"):
+            failure = command("start", expected=deployment, code=1)
+        assert failure["code"] == "portable_state_file"
+        message = failure["message"]
+        assert path.name in message and str(path.parent).lower() in message.lower()
+        assert any(f"WinError {n}]" in message for n in (5, 32, 33))
+        assert "已重试 20 次" in message and "原文件未替换" in message
+        assert message in log.read_text(encoding="utf-8")
+        last_control = Path(failure["control_log"]).read_text(encoding="utf-8").splitlines()[-1]
+        assert json.loads(last_control)["message"] == message
+        assert path.read_bytes() == original and not list(path.parent.glob(f".{path.name}-*.tmp"))
+        assert all(manager.record(r, deployment, data) is None for r in ("server", "worker"))
+    path = manager.record_path("server")
+    original = path.read_bytes()
+    handle = win32file.CreateFile(
+        str(path), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None
+    )
+    try:
+        denied = command("start", expected=deployment, code=1)
+    finally:
+        handle.Close()
+    assert denied["code"] == "portable_state_file" and "读取进程记录" in denied["message"]
+    assert "WinError 32]" in denied["message"] and "已重试 20 次" in denied["message"]
+    assert path.read_bytes() == original
+    assert command("start", expected=deployment)["status"] == "started"
+    assert command("stop", expected=deployment)["status"] == "stopped"
 
 
 def test_startup_faults_preserve_data_and_port_owner(portable_case):
-    from upload_platform.domain.core import Problem
-
-    platform = portable_case
-
-    def start():
-        return platform.start(lambda *_: None)
-
+    manager, data, command = portable_case
+    database = data / "core/core.sqlite3"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 8765))
         listener.listen()
-        with pytest.raises(Problem, match="8765"):
-            start()
-        assert listener.getsockname()[1] == 8765
-        assert not (platform.default_data / "core/core.sqlite3").exists()
-
-    build = json.loads((platform.bundle / "release.json").read_text())["engine_build_id"]
-    caps = platform.bundle / "engines" / build / "capabilities.json"
+        assert command("start", code=4)["code"] == "portable_port"
+        assert not database.exists()
+    manifest = json.loads((manager.bundle / "release.json").read_text())
+    caps = manager.bundle / "engines" / manifest["engine_build_id"] / "capabilities.json"
     original = caps.read_bytes()
     try:
-        caps.write_text('{"engine_build_id": "other"}', encoding="utf-8")
-        with pytest.raises(Problem, match="引擎"):
-            start()
+        caps.write_text('{"engine_build_id": "other"}')
+        assert command("start", code=1)["code"] == "portable_engine"
         caps.unlink()
-        with pytest.raises(Problem, match="引擎"):
-            start()
+        assert command("start", code=1)["code"] == "portable_engine"
     finally:
         caps.write_bytes(original)
-
-    database = platform.default_data / "core/core.sqlite3"
-    database.parent.mkdir()
+    database.parent.mkdir(parents=True)
     with closing(sqlite3.connect(database)) as conn, conn:
         conn.execute("CREATE TABLE schema_version (id, version, deployment_id)")
         conn.execute("INSERT INTO schema_version VALUES ('core', 1, NULL)")
     original_db = database.read_bytes()
-    with pytest.raises(Problem, match="原数据库"):
-        start()
+    assert command("start", code=1)["code"] == "portable_database"
     assert database.read_bytes() == original_db
-    database.rename(database.with_suffix(".old"))
-
-    worker_log = platform.default_data / "logs/worker.log"
-    worker_log.mkdir(parents=True)
-    with pytest.raises(Problem, match="worker"):
-        start()
-    deployment = platform.settings()["deployment_id"]
-    assert platform.record("server", deployment) is None
-    assert platform.health(deployment) is None
+    database.rename(data.parent / "old.sqlite3")
+    database.parent.rmdir()
+    worker_log = data / "logs/worker.log"
+    # Start once successfully so this is a recognized workspace before injecting a log failure.
+    deployment = command("start")["deployment_id"]
+    command("stop", expected=deployment)
+    worker_log.rename(worker_log.with_suffix(".saved"))
+    worker_log.mkdir()
+    assert command("start", expected=deployment, code=1)["code"] == "portable_process"
+    assert manager.record("server", deployment, data) is None
     worker_log.rmdir()
-    assert start()[0] == build
-    platform.stop(lambda role: None, binding=(platform.default_data, deployment))
+    assert command("start", expected=deployment)["status"] == "started"
+    command("stop", expected=deployment)
     database.rename(database.with_suffix(".saved"))
-    with pytest.raises(Problem, match="原数据库丢失"):
-        start()
+    assert "原数据库丢失" in command("start", expected=deployment, code=1)["message"]
     assert not database.exists()
+
+
+@pytest.mark.skipif(
+    not os.getenv("UPLOAD_PLATFORM_TEST_LEGACY_ZIP"), reason="requires previous window-based ZIP"
+)
+def test_new_command_stops_closed_legacy_window(portable_case, tmp_path):
+    import win32con
+    import win32event
+    import win32gui
+    import win32process
+    import win32service
+
+    manager, data, command = portable_case
+    old = extract(os.environ["UPLOAD_PLATFORM_TEST_LEGACY_ZIP"], tmp_path / "旧 包")
+    desktop_name = "Upload-legacy-test-" + uuid4().hex
+    desktop = win32service.CreateDesktop(desktop_name, 0, win32con.GENERIC_ALL, None)
+    startup = win32process.STARTUPINFO()
+    startup.lpDesktop = desktop_name
+    args = [
+        str(old / "runtime/pythonw.exe"),
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "upload_platform.portable_window",
+        "--bundle",
+        str(old),
+        "--data-dir",
+        str(data),
+    ]
+    try:
+        handle, thread, pid, _ = win32process.CreateProcess(
+            None, subprocess.list2cmdline(args), None, None, False, 0, None, str(old), startup
+        )
+        thread.Close()
+        try:
+            wait_until(lambda: manager.record_path("worker").exists())
+            deployment = existing_deployment(data / "core/core.sqlite3")
+            wait_until(lambda: any(row["active"] for row in manager.health(deployment)["workers"]))
+            window = next(
+                hwnd
+                for hwnd in desktop.EnumDesktopWindows()
+                if win32gui.GetClassName(hwnd) == "FileUploadPlatformPortable"
+                and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+            )
+            win32gui.PostMessage(window, win32con.WM_CLOSE, 0, 0)
+            assert win32event.WaitForSingleObject(handle, 15000) == win32event.WAIT_OBJECT_0
+            assert any(row["active"] for row in manager.health(deployment)["workers"])
+            conflict = command("start", expected=deployment, code=4)
+            assert conflict["conflict"]["bundle"] == str(old)
+            assert command("stop", expected=deployment)["status"] == "stopped"
+            assert command("stop", expected=deployment)["status"] == "already_stopped"
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 8765))
+        finally:
+            if win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT:
+                win32process.TerminateProcess(handle, 1)
+            handle.Close()
+    finally:
+        desktop.CloseDesktop()

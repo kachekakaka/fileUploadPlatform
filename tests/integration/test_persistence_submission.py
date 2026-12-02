@@ -219,6 +219,54 @@ def test_no_targets_registered_but_not_submitted(service, work_factory, database
     assert count(database, db.tasks) == 0
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_account_deactivated_between_preparation_and_commit(
+    service, work_factory, database, selected
+):
+    directory, manifest = work_factory()
+    backup_id = uid()
+    with database.transaction() as conn:
+        conn.execute(
+            insert(db.accounts).values(
+                id=backup_id,
+                platform="fake",
+                reference="backup",
+                display_name="备用账号",
+                status="ACTIVE",
+                concurrency_limit=1,
+            )
+        )
+    manifest["upload_units"][0]["targets"].append({"account": "backup", "enabled": selected})
+    prepared = service.prepare_work(str(directory), manifest)
+    with database.transaction() as conn:
+        conn.execute(
+            update(db.accounts).where(db.accounts.c.id == backup_id).values(status="INACTIVE")
+        )
+    if selected:
+        with pytest.raises(Problem, match="账号已停用"), database.transaction() as conn:
+            service.submit_prepared(conn, prepared, Submission())
+        assert (
+            count(database, db.works)
+            == count(database, db.targets)
+            == count(database, db.tasks)
+            == 0
+        )
+    else:
+        with database.transaction() as conn:
+            result = service.submit_prepared(conn, prepared, Submission())
+        (task,) = result["tasks"]
+        assert task["snapshot"]["target"]["account"] == "fake-default"
+        assert count(database, db.targets) == 2 and count(database, db.tasks) == 1
+
+
+def test_unselected_target_still_requires_known_account(service, work_factory, database):
+    directory, manifest = work_factory()
+    manifest["upload_units"][0]["targets"].append({"account": "unknown", "enabled": False})
+    with pytest.raises(Problem, match="目标账号不存在"):
+        service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+    assert count(database, db.works) == 0
+
+
 def test_account_alias_duplicates(service, work_factory, database):
     directory, manifest = work_factory()
     with database.read() as conn:

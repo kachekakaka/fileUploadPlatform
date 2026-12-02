@@ -36,6 +36,8 @@ $LASTEXITCODE
 
 时间边界用可控 Clock 和真实 SQLite，不等待整天；进程/HTTP 用真实时间与子进程。媒体均为最小合成字节，Fake 不解析视频内容。新增账号只在测试库使用，不接触真实账号。
 
+投稿目标开关的回归入口为 `python -m pytest tests/integration/test_unified_submissions.py tests/integration/test_persistence_submission.py -k "unselected or deactivated_between"`。用例检查备用账号的登记、勾选停用账号时的拒绝，以及准备后账号停用时的事务结果。
+
 ## Bilibili 独立引擎与跨仓库检查
 
 按名称归集用例复用下方的 Rust 测试引擎与 HTTP 夹具。运行 `python -m pytest tests/integration/test_bilibili_real_engine.py -k collection_after_acceptance` 检查分页、建集与加稿。运行 `python -m pytest tests/integration/test_collection_recovery.py` 检查独立进程、回执事务及跨来源查回。浏览器用例需要构建 `web/dist` 并设置 `UPLOAD_PLATFORM_TEST_CHROME` 指向本机 Chrome 可执行文件。

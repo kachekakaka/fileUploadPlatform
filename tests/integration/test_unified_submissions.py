@@ -228,6 +228,61 @@ def test_transaction_rollback_concurrency_and_shared_ledger(setup):
     assert counts(database) == [1, 1, 2]
 
 
+@pytest.mark.parametrize(
+    ("status", "enabled", "expected_error"),
+    [
+        ("ACTIVE", False, 409),
+        ("INACTIVE", True, 422),
+    ],
+)
+def test_unselected_unavailable_account_preserved_in_manual_submission(
+    setup, status, enabled, expected_error
+):
+    client, database, _, _, yaml_path, root, manifest = setup
+    backup_id = uid()
+    with database.transaction() as conn:
+        conn.execute(
+            db.accounts.insert().values(
+                id=backup_id,
+                reference="bilibili:72",
+                display_name="备用账号",
+                platform="bilibili",
+                status=status,
+                enabled=enabled,
+                concurrency_limit=1,
+                remote_user_id="72",
+                credential_reference="fixture:72",
+            )
+        )
+    backup = {
+        "platform": "bilibili",
+        "account": "bilibili:72",
+        "enabled": False,
+        "options": {"category_id": 21, "copyright": 1, "publish_mode": "self_only"},
+    }
+    manifest["upload_units"][0]["targets"].append(backup)
+    yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    preview = client.post(PREVIEW, json=paths(yaml_path, root))
+    assert preview.status_code == 200, preview.text
+    posted = client.post(
+        SUBMIT, json={"preview_id": preview.json()["preview_id"]}, headers=headers()
+    )
+    assert posted.status_code == 201, posted.text
+    (task_id,) = posted.json()["task_ids"]
+    task = client.get("/api/v1/tasks/" + task_id).json()
+    assert task["snapshot"]["target"]["account"] == "fake-default"
+    assert task["snapshot"]["manifest"]["upload_units"][0]["targets"][1]["enabled"] is False
+    with database.read() as conn:
+        targets = dict(conn.execute(select(db.targets.c.account_id, db.targets.c.enabled)).all())
+    assert targets == {task["account_id"]: True, backup_id: False}
+
+    backup["enabled"] = True
+    yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    rejected = client.post(SUBMIT, json=automatic(yaml_path, root), headers=headers())
+    assert (rejected.status_code, rejected.json()["code"]) == (expected_error, "invalid_account")
+    assert counts(database) == [1, 1, 1]
+
+
 def test_independent_and_multipart_expand_across_enabled_targets(setup):
     client, database, _, _, yaml_path, root, manifest = setup
     with database.transaction() as conn:

@@ -146,7 +146,7 @@ class Service:
                     ),
                     None,
                 )
-                if not account or account["status"] != "ACTIVE":
+                if account is None or (target["enabled"] and account["status"] != "ACTIVE"):
                     raise Problem("invalid_account", "目标账号不存在或不可用")
                 identity = (target["platform"], account["id"])
                 if target["enabled"] and identity in seen:
@@ -155,7 +155,7 @@ class Service:
                     seen.add(identity)
                 target["account_id"] = account["id"]
                 if target["platform"] == "bilibili":
-                    if not account["enabled"]:
+                    if target["enabled"] and not account["enabled"]:
                         raise Problem("invalid_account", "目标账号已手动停用", 409)
                     target["expected_mid"] = account["remote_user_id"]
         # Expanded targets refer to the same objects in the normalized manifest.
@@ -241,13 +241,10 @@ class Service:
                 )
             for target in unit["targets"]:
                 account = db.get(conn, db.accounts, target["account_id"])
-                if account["status"] != "ACTIVE" or (
-                    target["platform"] == "bilibili"
-                    and (
-                        not account["enabled"]
-                        or target["expected_mid"] != account["remote_user_id"]
-                    )
-                ):
+                bilibili = target["platform"] == "bilibili"
+                mid_changed = bilibili and target["expected_mid"] != account["remote_user_id"]
+                unavailable = account["status"] != "ACTIVE" or (bilibili and not account["enabled"])
+                if mid_changed or (target["enabled"] and unavailable):
                     raise Problem("invalid_account", "目标账号已停用", 409)
                 target_id = uid()
                 if target["enabled"]:

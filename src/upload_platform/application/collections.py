@@ -1,6 +1,6 @@
 """Persist collection progress independently of the upload receipt."""
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 
 from upload_platform.domain.core import Problem, now, uid
 from upload_platform.infrastructure import database as db
@@ -68,17 +68,52 @@ def attach(conn, tasks):
         named[job["task_id"]]["collection"] = summary(job)
 
 
-def retry(conn, task_id):
-    jobs = db.collection_jobs
-    changed = conn.execute(
-        update(jobs)
+def confirmation_sequence(conn, task_id):
+    jobs, events = db.collection_jobs.c, db.events.c
+    # Older attempts have collection events but no explicit dispatch marker in their payload.
+    dispatch = func.max(events.sequence).filter(events.payload["add_sent"].as_boolean().is_(True))
+    return conn.scalar(
+        select(func.coalesce(dispatch, func.min(events.sequence)))
+        .join(db.collection_jobs, jobs.task_id == events.task_id)
         .where(
-            jobs.c.task_id == task_id,
-            jobs.c.state.in_(["failed", "uncertain"]),
-            jobs.c.owner.is_(None),
+            jobs.task_id == task_id,
+            jobs.state.in_(["uncertain", "failed"]),
+            jobs.owner.is_(None),
+            jobs.add_sent.is_(True),
+            events.type == "collection.updated",
         )
-        .values(state="pending", due=now())
     )
-    if not changed.rowcount:
+
+
+def retry(conn, task_id, confirmed_absent_at_sequence=None):
+    jobs = db.collection_jobs
+    changes = {"state": "pending", "due": now()}
+    if confirmed_absent_at_sequence is not None:
+        if confirmed_absent_at_sequence != confirmation_sequence(conn, task_id):
+            raise Problem("collection_changed", "归集记录已变化，请刷新并重新核对原稿件", 409)
+        changes["add_sent"] = False
+    changed = (
+        conn.execute(
+            update(jobs)
+            .where(
+                jobs.c.task_id == task_id,
+                jobs.c.state.in_(["failed", "uncertain"]),
+                jobs.c.owner.is_(None),
+            )
+            .values(**changes)
+            .returning(jobs.c.aid, jobs.c.season_id)
+        )
+        .mappings()
+        .first()
+    )
+    if changed is None:
         raise Problem("collection_retry_unavailable", "当前归集状态无需重试或正在办理", 409)
+    if confirmed_absent_at_sequence is not None:
+        db.add_event(
+            conn,
+            task_id,
+            "collection.absence_confirmed",
+            {**changed, "confirmed_absent_at_sequence": confirmed_absent_at_sequence},
+            task_id=task_id,
+        )
     return {"task_id": task_id, "collection_state": "pending"}

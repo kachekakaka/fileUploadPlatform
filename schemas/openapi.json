@@ -3561,7 +3561,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Empty"
+                "$ref": "#/components/schemas/CollectionRetry"
               }
             }
           }
@@ -6231,6 +6231,25 @@
         ],
         "title": "CollectionCandidate"
       },
+      "CollectionRetry": {
+        "properties": {
+          "confirmed_absent_at_sequence": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed Absent At Sequence"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "CollectionRetry"
+      },
       "CollectionSummary": {
         "properties": {
           "name": {
@@ -7387,6 +7406,17 @@
               }
             ],
             "title": "Reason"
+          },
+          "confirmation_sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Sequence"
           }
         },
         "additionalProperties": false,

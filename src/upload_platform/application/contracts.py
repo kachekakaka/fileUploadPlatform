@@ -316,6 +316,10 @@ class CollectionCandidate(StrictModel):
     aid: int = Field(ge=1)
 
 
+class CollectionRetry(StrictModel):
+    confirmed_absent_at_sequence: int | None = Field(default=None, ge=1)
+
+
 class CollectionSummary(StrictModel):
     name: str
     state: Literal["awaiting_upload", "needs_id", "pending", "uncertain", "failed", "joined"]

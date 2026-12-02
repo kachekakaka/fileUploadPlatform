@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 import re
 import sqlite3
@@ -503,7 +503,9 @@ class Database:
         # or journal configuration. Revalidate under the initialization transaction for races.
         if self.config.database.exists() and self.config.database.stat().st_size:
             try:
-                with sqlite3.connect(self.config.database.as_uri() + "?mode=ro", uri=True) as probe:
+                with closing(
+                    sqlite3.connect(self.config.database.as_uri() + "?mode=ro", uri=True)
+                ) as probe:
                     existing = probe.execute(
                         "SELECT name, sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%'"
                     ).fetchall()

@@ -328,6 +328,81 @@ def test_role_record_contention(portable_case, tmp_path):
     assert command("stop", expected=deployment)["status"] == "stopped"
 
 
+@pytest.mark.parametrize("boundary", ["before_commit", "before_publish", "before_config"])
+def test_first_start_retries_after_process_exit(portable_case, boundary):
+    manager, data, command = portable_case
+    script = """
+import os, sys
+from pathlib import Path
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from upload_platform import portable, portable_control
+boundary = sys.argv.pop(1)
+def crash(*args, **kwargs):
+    os._exit(76)
+if boundary == "before_commit":
+    event.listen(Engine, "commit", crash)
+elif boundary == "before_publish":
+    Path.rename = crash
+else:
+    portable.save_json = crash
+sys.exit(portable_control.main())
+"""
+    result = subprocess.run(
+        [
+            str(manager.bundle / "runtime/python.exe"),
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            script,
+            boundary,
+            "start",
+            "--bundle",
+            str(manager.bundle),
+            "--data-dir",
+            str(data),
+        ],
+        capture_output=True,
+        timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 76, (result.stdout, result.stderr)
+    final_db = data / "core/core.sqlite3"
+    staged_db = data / ".upload-platform-initializing/core.sqlite3"
+    assert final_db.exists() == (boundary == "before_config")
+    original = None
+    if boundary != "before_commit":
+        original = existing_deployment(final_db if final_db.exists() else staged_db)
+    started = command("start")
+    deployment = started["deployment_id"]
+    assert started["status"] == "started" and existing_deployment(final_db) == deployment
+    if original is not None:
+        assert deployment == original
+    assert not staged_db.parent.exists()
+    assert command("stop", expected=deployment)["status"] == "stopped"
+
+
+def test_legacy_empty_logs_retry_and_foreign_files(portable_case):
+    _, data, command = portable_case
+    logs = data / "logs"
+    logs.mkdir(parents=True)
+    for rel in [
+        "logs/previous.log",
+        ".upload-platform-initializing/notes.txt",
+        ".upload-platform-initializing/core.sqlite3-wal",
+    ]:
+        other = logs.parent.parent / ("foreign-" + Path(rel).name)
+        sentinel = other / rel
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"preserve")
+        assert command("start", other, code=1)["code"] == "portable_startup"
+        assert sentinel.read_bytes() == b"preserve" and not (other / "core").exists()
+    deployment = command("start")["deployment_id"]
+    assert existing_deployment(data / "core/core.sqlite3") == deployment
+    assert command("stop", expected=deployment)["status"] == "stopped"
+
+
 def test_startup_faults_preserve_data_and_port_owner(portable_case):
     manager, data, command = portable_case
     database = data / "core/core.sqlite3"

@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+from dataclasses import replace
 from threading import Event
 
 import pytest
@@ -16,9 +17,9 @@ from upload_platform.application.contracts import ResolutionRequest, CollectionC
 from upload_platform.application.remote_queries import RemoteQueries
 from upload_platform.application.submissions import version
 from upload_platform.domain.core import uid
-from upload_platform.execution.collection_worker import CollectionWorker
+from upload_platform.execution.collection_worker import CollectionWorker, EngineCollection
 from upload_platform.execution.leases import ExecutionStore
-from upload_platform.execution.runtime import Supervisor
+from upload_platform.execution.runtime import Supervisor, Worker
 from upload_platform.infrastructure import database as db
 
 pytestmark = pytest.mark.skipif(
@@ -51,6 +52,82 @@ def run_once(config):
         CollectionWorker(database).tick()
     finally:
         database.close()
+
+
+def run_until_stopped(config, stop):
+    database = db.Database(config)
+    try:
+        Worker(database, stop=stop).run()
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("lose_reply", [False, True])
+def test_worker_shutdown_drains_inflight_collection(
+    real_bilibili, bilibili_work, ordinary_api, lose_reply
+):
+    service, (_, remote, _) = real_bilibili
+    accepted, _, _ = enqueue(bilibili_work, ordinary_api, independent=True)
+    entered, release = Event(), Event()
+
+    class SlowMembers(list):
+        def append(self, aid):
+            entered.set()
+            if not release.wait(30):
+                raise TimeoutError("test did not release the in-flight add")
+            super().append(aid)
+
+    remote.update(
+        seasons=[(7, "验收合集")],
+        members={107: SlowMembers()},
+        separate_archives=True,
+        drop_add=lose_reply,
+    )
+    config = service.database.config
+    # Finish the prerequisite uploads with a normal lease; shorten only the drain check.
+    setup_db = db.Database(
+        replace(config, lease_seconds=30, handshake_timeout=15, execution_timeout=60)
+    )
+    try:
+        store = ExecutionStore(setup_db)
+        store.register()
+        for _ in accepted["task_ids"]:
+            Supervisor(store).execute(store.claim())
+    finally:
+        setup_db.close()
+    assert all(service.task(t)["status"] == "SUCCEEDED" for t in accepted["task_ids"])
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    proc = ctx.Process(target=run_until_stopped, args=(config, stop))
+    proc.start()
+    try:
+        assert entered.wait(35)
+        stop.set()
+        proc.join(config.lease_seconds + 1)
+        assert proc.is_alive(), "Worker exited while the engine was still adding the archive"
+        with service.database.read() as conn:
+            assert (
+                conn.scalar(select(db.workers.c.status).where(db.workers.c.pid == proc.pid))
+                == "RUNNING"
+            )
+        release.set()
+        proc.join(25)
+        assert proc.exitcode == 0
+    finally:
+        stop.set()
+        release.set()
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
+    with service.database.read() as conn:
+        assert (
+            conn.scalar(select(db.workers.c.status).where(db.workers.c.pid == proc.pid))
+            == "STOPPED"
+        )
+    states = sorted(service.task(t)["collection"]["state"] for t in accepted["task_ids"])
+    assert states == sorted(["uncertain" if lose_reply else "joined", "pending"])
+    assert len(remote["members"][107]) == sum("/season/switch" in p for p in remote["calls"]) == 1
+    assert len(remote["submissions"]) == 2
 
 
 def test_unresolved_creation_in_another_account(real_bilibili, bilibili_work, ordinary_api):
@@ -246,7 +323,12 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
             assert failed["collection"]["error"] and "第一个" in failed["collection"]["notice"]
             cli = subprocess.check_output(
                 [sys.executable, "-m", "upload_platform", "--json", "task", "status", tid],
-                env={**os.environ, "PYTHONUTF8": "1", "UPLOAD_PLATFORM_API_URL": origin},
+                env={
+                    **os.environ,
+                    "PYTHONUTF8": "1",
+                    "UPLOAD_PLATFORM_API_URL": origin,
+                    "UPLOAD_PLATFORM_DATA_DIR": str(config.data_dir),
+                },
                 encoding="utf-8",
                 timeout=20,
             )
@@ -255,10 +337,11 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
             remote.update(hidden_member=None, reject_members=False)
             page.goto(origin + "/tasks/" + tid)
             with page.expect_response(lambda r: r.url.endswith("/collection/retry")) as res:
-                page.get_by_role("button", name="重试加入合集").click()
+                page.get_by_role("button", name="我已核实未加入，补办原稿件").click()
             assert res.value.status == 200
             worker.tick()
             views("已投稿，已加入", "已加入 2")
+            assert sum("/season/switch" in path for path in remote["calls"]) == 2
             final = request("/status")[1]["tasks"]
             assert sorted(t["aid"] for t in final) == [123, 124] and all(
                 t["collection"]["season_id"] == 11 for t in final
@@ -278,6 +361,121 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
 def make_due(database):
     with database.transaction() as conn:
         conn.execute(update(db.collection_jobs).values(due=0))
+
+
+def exit_before_add_handoff(config, marked):
+    class InterruptedEngine(EngineCollection):
+        def __call__(self, action, job, **kwargs):
+            if action == "add":
+                if marked:
+                    kwargs["before_send"]()
+                os._exit(76)
+            return super().__call__(action, job, **kwargs)
+
+    CollectionWorker(db.Database(config), remote=InterruptedEngine).tick()
+
+
+@pytest.mark.parametrize("marked", [False, True, "legacy"])
+def test_worker_death_before_add_handoff(real_bilibili, bilibili_work, ordinary_api, marked):
+    service, (_, remote, _) = real_bilibili
+    accepted, _, _ = enqueue(bilibili_work, ordinary_api)
+    (tid,) = accepted["task_ids"]
+    remote["seasons"] = [(7, "验收合集")]
+    store = ExecutionStore(service.database)
+    store.register()
+    Supervisor(store).execute(store.claim())
+    proc = multiprocessing.get_context("spawn").Process(
+        target=exit_before_add_handoff, args=(service.database.config, marked)
+    )
+    proc.start()
+    try:
+        proc.join(25)
+        assert proc.exitcode == 76
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
+    assert not any("/season/switch" in p for p in remote["calls"])
+    if marked == "legacy":
+        # Version 5 databases from before this repair stored {} for the dispatch event.
+        with service.database.transaction() as conn:
+            changed = conn.execute(
+                update(db.events)
+                .where(
+                    db.events.c.task_id == tid,
+                    db.events.c.payload["add_sent"].as_boolean().is_(True),
+                )
+                .values(payload={})
+            )
+            assert changed.rowcount == 1
+    run_once(service.database.config)
+    if marked:
+        path = f"/tasks/{tid}/collection/retry"
+        assert service.task(tid)["collection"]["state"] == "uncertain"
+        assert post(ordinary_api, path, {}).status_code == 200
+        run_once(service.database.config)
+        assert not any("/season/switch" in p for p in remote["calls"])
+
+        def get_sequence():
+            detail = ordinary_api.get(f"/api/v1/tasks/{tid}").json()
+            return detail["available_actions"]["collection/retry"]["confirmation_sequence"]
+
+        original = {"confirmed_absent_at_sequence": get_sequence()}
+        key = uid()
+        assert post(ordinary_api, path, original, key).status_code == 200
+        assert post(ordinary_api, path, original, key).status_code == 200
+        with service.database.read() as conn:
+            audit = conn.scalars(
+                select(db.events.c.payload).where(
+                    db.events.c.task_id == tid, db.events.c.type == "collection.absence_confirmed"
+                )
+            ).one()
+            assert audit == {**original, "aid": 123, "season_id": 7}
+        # A second dispatch loses its reply and membership takes time to become visible.
+        remote.update(drop_add=True, hidden_member=123)
+        run_once(service.database.config)
+        assert get_sequence() != original["confirmed_absent_at_sequence"]
+        assert post(ordinary_api, path, original).status_code == 409
+        assert post(ordinary_api, path, {}).status_code == 200
+        run_once(service.database.config)
+        assert service.task(tid)["collection"]["state"] == "uncertain"
+        remote["hidden_member"] = None
+        make_due(service.database)
+        run_once(service.database.config)
+    assert service.task(tid)["collection"]["state"] == "joined"
+    assert remote["members"][107] == [123]
+    assert sum("/season/switch" in p for p in remote["calls"]) == len(remote["submissions"]) == 1
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_old_collection_disappears_from_list(real_bilibili, bilibili_work, ordinary_api, renamed):
+    service, (_, remote, _) = real_bilibili
+    accepted, _, _ = enqueue(bilibili_work, ordinary_api, independent=True)
+    remote["separate_archives"] = True
+    store = ExecutionStore(service.database)
+    store.register()
+    for _ in accepted["task_ids"]:
+        Supervisor(store).execute(store.claim())
+    worker = CollectionWorker(service.database)
+    worker.tick()
+    ((sid, name),) = remote["seasons"]
+    make_due(service.database)  # The successful join is older than the former 10-minute cutoff.
+    remote["hide_seasons"] = True
+    worker.tick()
+    assert remote["seasons"] == [(sid, name)]
+    results = [service.task(t)["collection"] for t in accepted["task_ids"]]
+    (waiting,) = [result for result in results if result["state"] != "joined"]
+    assert waiting["state"] == "uncertain"
+    if renamed:
+        remote["seasons"] = [(sid, "已改名")]
+    remote["hide_seasons"] = False
+    make_due(service.database)
+    run_once(service.database.config)
+    assert all(service.task(t)["collection"]["state"] == "joined" for t in accepted["task_ids"])
+    assert len(remote["seasons"]) == (2 if renamed else 1)
+    assert sum("/season/add" in p for p in remote["calls"]) == len(remote["seasons"])
+    assert sorted(aid for members in remote["members"].values() for aid in members) == [123, 124]
+    assert len(remote["submissions"]) == 2
 
 
 def resolve_and_exit(config, tid, key, request, stage):

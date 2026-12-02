@@ -310,8 +310,9 @@ class Worker:
             collections = CollectionWorker(self.database)
             while not self.stop.is_set():
                 try:
-                    collections.tick()
-                    accounts.run_automatic_once()
+                    collections.tick(stop=self.stop)
+                    if not self.stop.is_set():
+                        accounts.run_automatic_once()
                 except Exception as exc:
                     logger.warning("account maintenance deferred: %s", type(exc).__name__)
                 self.stop.wait(max(self.config.poll_seconds, 1))
@@ -342,5 +343,5 @@ class Worker:
         finally:
             self.stop.set()
             scheduler_thread.join(timeout=self.config.lease_seconds)
-            maintenance_thread.join(timeout=self.config.lease_seconds)
+            maintenance_thread.join()
             self.store.worker_heartbeat("STOPPED")

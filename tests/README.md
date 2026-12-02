@@ -121,6 +121,8 @@ python -m pytest tests/e2e/test_windows_portable.py -q -s --basetemp '<较短的
 
 故障夹具覆盖端口已被占用、引擎能力文件缺失或不符、Worker 启动失败、旧库和原库缺失。本用例与真实投稿、B 站传输异常分别记结果。[实机通过条件](../docs/方案/20261121-MuMu用Windows便携版实施方案.md)
 
+首次初始化与重试在上述命令中选 `-k "first_start or legacy_empty or startup_faults"`。正常退出等待归集需要前述 Rust 引擎和本机 HTTP 夹具，运行 `python -m pytest tests/integration/test_collection_recovery.py -k shutdown_drains -q`，分别覆盖慢加稿成功和回包丢失。
+
 状态文件占用专项可在上述便携验收命令中加 `-k "status_reader or role_record_contention"`。专项在隔离的第 12 版默认工作目录布局中，用真实读句柄分别占用 `server.json` 与 `worker.json`，验证短时恢复、持续失败时保留旧记录、错误传回控制命令，以及另一部署运行时的归属保护。
 
 按任务读取文件的端到端用例还需要同一版本的 MuMu 实际控制台、已构建前端、测试台账辅助代码与 FFmpeg。请留空本机 8000 和 8765 端口。若 MuMu 的交付目录没有 `tests/`，通过 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 指定单独保存的辅助文件目录。若在仓外构建了同一版本的控制台，可用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指定其 `dist` 目录。

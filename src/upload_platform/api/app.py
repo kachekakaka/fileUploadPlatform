@@ -21,9 +21,11 @@ from upload_platform.application.contracts import (
     SchedulePatch,
     Empty,
     CollectionCandidate,
+    CollectionRetry,
     StrictModel,
 )
 from upload_platform.application.service import Service
+from upload_platform.application import collections
 from upload_platform.application.dashboard import Dashboard, TaskDetail, TaskPage
 from upload_platform.application.submissions import UnifiedSubmissions
 from upload_platform.api import web
@@ -375,6 +377,11 @@ def create_app(config=None, database=None, service=None):
                 "allowed": retryable,
                 "reason": None if retryable else "当前无需重试归集",
             }
+            if retryable:
+                with database.read() as conn:
+                    sequence = collections.confirmation_sequence(conn, task_id)
+                if sequence is not None:
+                    actions["collection/retry"]["confirmation_sequence"] = sequence
         query_reason = None
         try:
             remote_queries.prepare(task_id)
@@ -411,16 +418,14 @@ def create_app(config=None, database=None, service=None):
         return response(service.cancel(task_id, key(request), body))
 
     @app.post(prefix + "/tasks/{task_id}/collection/retry")
-    def retry_collection(task_id: str, body: Empty, request: Request):
-        from upload_platform.application.collections import retry
-
+    def retry_collection(task_id: str, body: CollectionRetry, request: Request):
         return response(
             service.mutate(
                 "collection-retry:" + task_id,
                 key(request),
                 body,
                 lambda: None,
-                lambda conn, _: retry(conn, task_id),
+                lambda conn, _: collections.retry(conn, task_id, body.confirmed_absent_at_sequence),
             )
         )
 

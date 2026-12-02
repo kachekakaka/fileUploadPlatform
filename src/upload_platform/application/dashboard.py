@@ -37,6 +37,7 @@ class TaskRow(StrictModel):
 class TaskAction(StrictModel):
     allowed: bool
     reason: str | None
+    confirmation_sequence: int | None = None
 
 
 class TaskDetail(TaskRow):

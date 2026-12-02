@@ -27,7 +27,7 @@ class EngineCollection:
         self.account = account
         self.target = task["snapshot"]["target"]
 
-    def __call__(self, action, job):
+    def __call__(self, action, job, *, before_send=None):
         if (
             self.engine.build_id != self.target["engine_build_id"]
             or self.account["remote_user_id"] != self.target["expected_mid"]
@@ -59,6 +59,8 @@ class EngineCollection:
             kill_on_close=True,
         )
         try:
+            if before_send is not None:
+                before_send()
             host.send(request)
             end = time.monotonic() + 100
             while not host.exited() or host.active_count():
@@ -130,7 +132,7 @@ class CollectionWorker:
     def __init__(self, database, remote=EngineCollection):
         self.database, self.remote = database, remote
 
-    def tick(self):
+    def tick(self, *, stop=None):
         import win32event
         import win32api
 
@@ -149,6 +151,8 @@ class CollectionWorker:
                 .order_by(JOBS.c.due, JOBS.c.id),
             )
         for job in candidates:
+            if stop is not None and stop.is_set():
+                return
             # Kernel ownership is released even if the Worker is terminated. The short-lived
             # engine process is separately confined to a kill-on-close Job Object.
             mutex = win32event.CreateMutex(
@@ -236,7 +240,11 @@ class CollectionWorker:
                 conn,
                 job["task_id"],
                 "collection.updated",
-                {k: v for k, v in values.items() if k in ("state", "season_id", "error")},
+                {
+                    k: v
+                    for k, v in values.items()
+                    if k in ("state", "season_id", "error", "add_sent")
+                },
                 task_id=job["task_id"],
                 at=now(),
             )
@@ -256,30 +264,19 @@ class CollectionWorker:
             or (not count and first is not None)
         ):
             raise RemoteError("合集列表不完整")
+        known_name = found.get("known_name")
+        if not count and record and record["season_id"] and known_name == job["name"]:
+            self.save(job, token, season_id=record["season_id"], match_count=count, error=None)
+            return True
         with self.database.transaction() as conn:
-            # A renamed collection or an old, previously observed creation no longer
-            # reserves this name. A lost create response has no expiry.
-            last_joined = None
-            if not count and record and record["season_id"]:
-                last_joined = conn.execute(
-                    select(JOBS.c.due)
-                    .where(
-                        JOBS.c.account_id == job["account_id"],
-                        JOBS.c.name == job["name"],
-                        JOBS.c.season_id == record["season_id"],
-                        JOBS.c.state == "joined",
-                    )
-                    .order_by(JOBS.c.due.desc())
-                    .limit(1)
-                ).scalar_one_or_none()
             if (
                 not count
                 and record
-                and (
-                    found.get("known_name") not in (None, job["name"])
-                    or (last_joined is not None and now() - last_joined >= 600)
-                )
+                and record["season_id"]
+                and isinstance(known_name, str)
+                and known_name.strip()
             ):
+                # The old ID is still visible under a different name.
                 conn.execute(delete(CREATES).where(*key))
                 record = None
             if count and record:
@@ -333,9 +330,8 @@ class CollectionWorker:
         if type(observed) is not bool:
             raise RemoteError("合集成员信息不完整")
         if not observed and not job["add_sent"]:
-            self.save(job, token, add_sent=True)
             try:
-                remote("add", job)
+                remote("add", job, before_send=lambda: self.save(job, token, add_sent=True))
             except RemoteError as exc:
                 if exc.rejected:
                     self.save(job, token, add_sent=False)
@@ -351,5 +347,5 @@ class CollectionWorker:
                 token,
                 state="uncertain",
                 due=now() + 60,
-                error="加稿请求已发出，等待合集成员确认",
+                error="加稿请求可能已发出，等待合集成员确认",
             )

@@ -24,6 +24,7 @@ const conclusion = ref('uncertain')
 const rationale = ref('')
 const evidence = ref('')
 const candidateAid = ref<number>()
+const confirmable = computed(() => task.value?.available_actions?.['collection/retry']?.confirmation_sequence)
 const records = ref<Record<string, unknown>[][]>([])
 const events = ref<TaskEvent[]>([])
 const disconnected = ref(false)
@@ -106,13 +107,15 @@ async function execute() {
     expected_task_version: task.value.version,
     conclusion: conclusion.value, reason: rationale.value.trim(),
     evidence_refs: evidence.value.split('\n').map(line => line.trim()).filter(Boolean),
-  } : name === 'collection/verify' ? { aid: candidateAid.value } : {}
+  } : name === 'collection/verify' ? { aid: candidateAid.value }
+    : name === 'collection/confirm-absent' ? { confirmed_absent_at_sequence: confirmable.value } : {}
+  const endpoint = name === 'collection/confirm-absent' ? 'collection/retry' : name
   const signature = name + JSON.stringify(body)
   if (intent?.signature !== signature) intent = { signature, key: crypto.randomUUID() }
   busy.value = true
   actionError.value = ''
   try {
-    const value = await manage<{ tasks?: { task_id: string }[] }>(path + '/' + name, body, 'POST', intent.key)
+    const value = await manage<{ tasks?: { task_id: string }[] }>(path + '/' + endpoint, body, 'POST', intent.key)
     newTask.value = value.tasks?.[0]?.task_id
     intent = undefined
     operation.value = ''
@@ -149,6 +152,10 @@ onUnmounted(() => {
       </form>
       <ElButton v-if="task.available_actions?.['collection/retry']?.allowed" :disabled="busy"
         @click="operation = 'collection/retry'; execute()">重试加入合集</ElButton>
+      <template v-if="confirmable">
+        <p>普通重试会查回原稿件。若已用投稿账号在创作中心核实稿件 {{ task.collection.aid }} 确实未加入合集 {{ task.collection.season_id }}，可补办一次。</p>
+        <ElButton :disabled="busy" @click="operation = 'collection/confirm-absent'; execute()">我已核实未加入，补办原稿件</ElButton>
+      </template>
     </section>
     <p v-if="needsBilibiliVerification" class="notice">B 站尚未确认收稿，可能需要本人验证。请先查回原任务，避免重复投稿。</p>
     <p v-else-if="task.status === 'UNCERTAIN'" class="notice">远端结果待核验。请检查原稿件并记录核验依据。</p>

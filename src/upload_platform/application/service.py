@@ -7,6 +7,7 @@ from sqlalchemy import select, insert, update
 from upload_platform.adapters.bilibili.b18 import B18Allowlist, denied
 from upload_platform.application.contracts import (
     Registration,
+    CollectionRetry,
     Submission,
     ResolutionRequest,
     SchedulePatch,
@@ -32,6 +33,8 @@ from upload_platform.infrastructure.files import lexical_root, read_manifest
 def normalized_request(model):
     # PATCH omission means retain; explicit null means clear (or fail validation).
     value = model.model_dump(mode="json")
+    if isinstance(model, CollectionRetry):
+        return model.model_dump(mode="json", exclude_none=True)  # Preserve existing {} replay keys.
     if isinstance(model, SchedulePatch):
         # Only top-level fields are partial; a supplied retry policy is a complete value.
         value = {name: value[name] for name in model.model_fields_set}

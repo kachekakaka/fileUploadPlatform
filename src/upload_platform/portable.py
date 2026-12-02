@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 from threading import Event, Lock, Thread
@@ -30,6 +31,7 @@ BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 FILE_BUSY_ERRORS = {5, 32, 33}  # access denied, sharing violation, lock violation
 FILE_RETRIES = 20
 FILE_RETRY_DELAY = 0.25
+INITIAL_CORE = ".upload-platform-initializing"
 
 
 class StartedRole(NamedTuple):
@@ -135,6 +137,39 @@ def save_json(path, value):
 
 def within_either(first, second):
     return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def check_initial_directory(data):
+    if not data.exists():
+        return
+    if data.is_dir():
+        sqlite_files = {
+            "core.sqlite3",
+            "core.sqlite3-journal",
+            "core.sqlite3-wal",
+            "core.sqlite3-shm",
+        }
+        for entry in data.iterdir():
+            if entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                break
+            if entry.name == "logs" and entry.is_dir() and not any(entry.iterdir()):
+                continue  # Older launchers created an empty log directory before the database.
+            if entry.name == INITIAL_CORE and entry.is_dir():
+                files = list(entry.iterdir())
+                if not files or (
+                    (entry / "core.sqlite3").is_file()
+                    and all(
+                        p.name in sqlite_files
+                        and not (p.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                        and p.is_file()
+                        for p in files
+                    )
+                ):
+                    continue
+            break
+        else:
+            return
+    fail(f"上传目录已有内容，无法确认原部署\n{data}")
 
 
 def stable_directory(value, *, exists):
@@ -378,8 +413,7 @@ class Portable:
                 if expected is not None and expected != deployment:
                     raise Problem("portable_binding", f"原数据库的部署编号不符\n{db_file}")
             else:
-                if data.exists() and (not data.is_dir() or any(data.iterdir())):
-                    fail(f"上传目录已有内容，无法确认原部署\n{data}")
+                check_initial_directory(data)
                 deployment = None
             server = self.record("server", deployment, data)
             worker = self.record("worker", deployment, data)
@@ -395,6 +429,15 @@ class Portable:
                     fail("上传平台正在退出，请稍后再启动")
             if server is None:
                 check_port()
+            if deployment is None:
+                staged = data / INITIAL_CORE
+                database = Database(Config(staged))
+                try:
+                    deployment = database.initialize()
+                finally:
+                    database.close()
+                # On Windows rename publishes the complete database without replacing an existing core.
+                staged.rename(db_file.parent)
             (data / "logs").mkdir(parents=True, exist_ok=True)
             engine_file = data / "engine.json"
             if server is None and worker is None:
@@ -408,12 +451,6 @@ class Portable:
                         "allow_self_only": True,
                     },
                 )
-            if deployment is None:
-                database = Database(Config(data / "core"))
-                try:
-                    deployment = database.initialize()
-                finally:
-                    database.close()
             env = process_env(self.bundle, data)
             before = activity_count(db_file)
             owned = []

@@ -51,7 +51,7 @@ export interface Task {
   id: string; status: string; work_id: string; account_id: string; snapshot: Snapshot
   version: number; submission_round: number; attempt_count: number; created_at: number
   scheduled_at: number; next_attempt_at: number; execution_type: string
-  available_actions?: Record<string, { allowed: boolean; reason: string | null }>
+  available_actions?: Record<string, { allowed: boolean; reason: string | null; confirmation_sequence?: number }>
   receipt?: Record<string, unknown> | null
   evidence_ref?: string
   attempt?: {

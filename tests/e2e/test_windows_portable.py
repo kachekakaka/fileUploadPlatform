@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
@@ -32,6 +32,14 @@ def extract(zip_path, destination):
         archive.extractall(destination)
     (bundle,) = destination.iterdir()
     return bundle
+
+
+def database_identity(data):
+    uri = (data / "core/core.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        return db.execute(
+            "SELECT version, deployment_id FROM schema_version WHERE id='core'"
+        ).fetchone()
 
 
 def test_status_reader_serializes_replacement(tmp_path, monkeypatch):
@@ -118,9 +126,9 @@ def portable_case(tmp_path, monkeypatch):
     manager = Portable.for_user(bundle)
     data = tmp_path / "上传 数据"
 
-    def command(action, path=data, expected=None, code=0):
+    def command(action, path=data, expected=None, code=0, *, from_bundle=bundle):
         args = [
-            str(bundle / "runtime/python.exe"),
+            str(from_bundle / "runtime/python.exe"),
             "-B",
             "-X",
             "utf8",
@@ -128,7 +136,7 @@ def portable_case(tmp_path, monkeypatch):
             "upload_platform.portable_control",
             action,
             "--bundle",
-            str(bundle),
+            str(from_bundle),
             "--data-dir",
             str(path),
         ]
@@ -447,6 +455,75 @@ def test_startup_faults_preserve_data_and_port_owner(portable_case):
 
 
 @pytest.mark.skipif(
+    not os.getenv("UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP"),
+    reason="requires the previous headless ZIP with an incompatible database format",
+)
+def test_switch_database_format_keeps_old_work(portable_case, tmp_path, work_factory):
+    manager, new_data, command = portable_case
+    old = extract(os.environ["UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP"], tmp_path / "旧 包")
+    old_data = tmp_path / "旧 数据"
+
+    @contextmanager
+    def running(bundle, data, expected=None):
+        started = command("start", data, expected, from_bundle=bundle)
+        deployment = started["deployment_id"]
+        try:
+            assert started["status"] == "started"
+            schema, stored = database_identity(data)
+            assert deployment == stored
+            headers = {
+                "X-Upload-Platform-Client": "cli-v1",
+                "X-Upload-Platform-Deployment": deployment,
+            }
+            with httpx.Client(
+                base_url=ADDRESS + "/api/v1", headers=headers, trust_env=False
+            ) as api:
+                yield deployment, schema, api
+        finally:
+            assert command("stop", data, deployment, from_bundle=bundle)["status"] == "stopped"
+
+    with running(old, old_data) as (old_id, old_schema, api):
+        directory, _ = work_factory()
+        manifest = directory / "upload.yaml"
+        response = api.post(
+            "/submissions",
+            headers={"Idempotency-Key": str(uuid4())},
+            json={
+                "manifest_path": str(manifest),
+                "asset_root": str(directory),
+                "expected_version": version(manifest.read_bytes()),
+            },
+        )
+        response.raise_for_status()
+        (task_id,) = response.json()["task_ids"]
+        wait_until(lambda: api.get(f"/tasks/{task_id}").json()["status"] == "SUCCEEDED")
+
+    refused = command("start", old_data, expected=old_id, code=1)
+    assert refused["code"] == "portable_database"
+    with running(manager.bundle, new_data) as (new_id, new_schema, api):
+        assert new_schema != old_schema
+        assert new_id != old_id
+        assert api.get(f"/tasks/{task_id}").status_code == 404
+    with running(old, old_data, old_id) as (restored_id, restored_schema, api):
+        assert (restored_id, restored_schema) == (old_id, old_schema)
+        detail = api.get(f"/tasks/{task_id}")
+        detail.raise_for_status()
+        assert detail.json()["status"] == "SUCCEEDED" and detail.json()["attempt_count"] == 1
+
+    evidence = {
+        "old_bundle": old.name,
+        "new_bundle": manager.bundle.name,
+        "old_schema": old_schema,
+        "new_schema": new_schema,
+        "old_deployment": restored_id,
+        "new_deployment": new_id,
+        "refusal": refused["code"],
+        "restored_task": task_id,
+    }
+    (tmp_path / "switch-result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+
+
+@pytest.mark.skipif(
     not os.getenv("UPLOAD_PLATFORM_TEST_LEGACY_ZIP"), reason="requires previous window-based ZIP"
 )
 def test_new_command_stops_closed_legacy_window(portable_case, tmp_path):
@@ -458,6 +535,15 @@ def test_new_command_stops_closed_legacy_window(portable_case, tmp_path):
 
     manager, data, command = portable_case
     old = extract(os.environ["UPLOAD_PLATFORM_TEST_LEGACY_ZIP"], tmp_path / "旧 包")
+    schema_query = (
+        "from upload_platform.infrastructure.database import SCHEMA_VERSION; print(SCHEMA_VERSION)"
+    )
+    formats = [
+        int(subprocess.check_output([str(b / "runtime/python.exe"), "-B", "-c", schema_query]))
+        for b in (old, manager.bundle)
+    ]
+    if formats[0] != formats[1]:
+        pytest.skip("the legacy-window scenario requires two bundles with the same database format")
     desktop_name = "Upload-legacy-test-" + uuid4().hex
     desktop = win32service.CreateDesktop(desktop_name, 0, win32con.GENERIC_ALL, None)
     startup = win32process.STARTUPINFO()
@@ -481,7 +567,8 @@ def test_new_command_stops_closed_legacy_window(portable_case, tmp_path):
         thread.Close()
         try:
             wait_until(lambda: manager.record_path("worker").exists())
-            deployment = existing_deployment(data / "core/core.sqlite3")
+            stored_format, deployment = database_identity(data)
+            assert stored_format == formats[1]
             wait_until(lambda: any(row["active"] for row in manager.health(deployment)["workers"]))
             window = next(
                 hwnd

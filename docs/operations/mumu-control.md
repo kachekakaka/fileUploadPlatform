@@ -24,9 +24,15 @@ def upload_control(action, bundle, data, deployment=None):
 
 首次启动用 `upload_control("start", bundle, data)`。成功后保存返回的 `deployment_id`。已有绑定时传 `upload_control("start", bundle, data, deployment)`。退出使用 `upload_control("stop", bundle, data, deployment)`。命令在收尾完成后返回，正在上传时可能耗时较长，调用方应在后台等待。切换版本请解压到新目录。
 
-## 接入可选的 B 站合集
+## 首次启动与换包
 
-本包的数据库结构版本为 5。首次集成请给上传后台独立的空数据目录，并保存新启动返回的部署编号。版本 4 的库会被拒绝，原目录可继续供旧包使用。新部署中需配置投稿账号。
+本包使用数据库格式 5。首次集成时给上传后台独立的空数据目录，保存启动返回的部署编号，并在新部署中配置投稿账号。
+
+从格式 4 换到格式 5（例如 `workspace-test.4` 换 `workspace-test.9`）时，先用旧包、原数据目录和原部署编号正常退出。保留原目录，将新包解压到另一个程序目录。给新包一个新的空数据目录，按首次启动取得新编号。新包指向格式 4 的目录会提示拒绝。以后如需查看旧任务，先正常退出新包，再用旧包、原目录和原编号启动。
+
+已验过的同格式旧窗口组合是 `workspace-test.2` 换 `workspace-test.3`，两者都用格式 4。旧窗口关闭后，同一用户可用原目录和部署编号调用 `.3` 的 `stop`，等旧 Worker 收尾和 API 退出。
+
+## 接入可选的 B 站合集
 
 普通投稿可继续发送原有 YAML，省略 `work.collection_name` 即可。若要归集，在原清单相应位置填写以下字段（局部示例）：
 
@@ -66,4 +72,4 @@ assets:
 
 遇到短暂文件占用时，命令自动重试。若返回退出码 1、`code: "portable_state_file"`，可直接显示 `message` 中的操作、文件路径、Windows 错误和重试次数。原子替换失败时原状态文件保留。查看 `control_log`，子进程发布失败时也可查看对应的 `server.log` 或 `worker.log`。解除占用后按同一工作区绑定重试。
 
-旧窗口已经关闭时，同一用户仍可用原工作区的数据目录和部署编号调用新包的 stop；它按存活记录核验角色、进程号、创建时间及程序路径，先等 Worker 收尾，再等 API 退出。完整网页入口为 `http://127.0.0.1:8765/embed/app/overview?deployment=<工作区保存的部署编号>`，继续使用 upload-platform-embed 第 1 版。
+完整网页入口为 `http://127.0.0.1:8765/embed/app/overview?deployment=<工作区保存的部署编号>`，继续使用 upload-platform-embed 第 1 版。

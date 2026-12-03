@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+import yaml
 
 from test_cli_server_worker import wait_until
 
@@ -109,10 +110,7 @@ def launch(bundle, role, env, log, database):
 
 def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
-    monkeypatch.syspath_prepend(os.environ["UPLOAD_PLATFORM_TEST_MUMU"])
-    from src.orchestrator.segment_upload_api import Parameters
-    from src.orchestrator.upload_manifest import file_snapshot, manifest_for, save_manifest
-    from src.orchestrator.upload_platform import BridgeError, UploadPlatform
+    mumu = Path(os.environ["UPLOAD_PLATFORM_TEST_MUMU"])
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 8765))
@@ -124,6 +122,23 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
         )
         archive.extractall(extracted)
     (bundle,) = extracted.iterdir()
+    release_file = bundle / "release.json"
+    release = json.loads(release_file.read_text(encoding="utf-8")) if release_file.is_file() else {}
+    declared_mumu_revision = release.get("mumu_revision")
+    mumu_revision = None
+    if (mumu / ".git").exists():
+        mumu_revision = subprocess.check_output(
+            ["git", "-C", str(mumu), "rev-parse", "HEAD"], text=True
+        ).strip()
+        if declared_mumu_revision:
+            assert mumu_revision == declared_mumu_revision, (
+                f"MuMu 版本不符，包内声明 {declared_mumu_revision}，检出版本 {mumu_revision}"
+            )
+    monkeypatch.syspath_prepend(str(mumu))
+    from src.orchestrator.segment_upload_api import Parameters
+    from src.orchestrator.upload_manifest import file_snapshot, manifest_for, save_manifest
+    from src.orchestrator.upload_platform import BridgeError, UploadPlatform
+
     python = bundle / "runtime/python.exe"
     assert "Python 3.13." in subprocess.check_output([str(python), "--version"], text=True)
     spec = json.loads((bundle / "schemas/openapi.json").read_text(encoding="utf-8"))
@@ -265,7 +280,11 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
                         ).model_dump(),
                     },
                 )
-                path, revision = save_manifest(output, work_id, manifest)
+                path, revision = save_manifest(output, manifest)
+                written = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+                expected_paths = ["job-b/000001.mp4", "job-a/000001.mp4"]
+                assert written["work"]["id"] == work_id
+                assert [video["path"] for video in written["assets"]["videos"]] == expected_paths
                 detached = tmp_path / "独立清单" / "upload.yaml"
                 detached.parent.mkdir()
                 Path(path).rename(detached)
@@ -325,12 +344,15 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
                     return task if task["status"] == "SUCCEEDED" else None
 
                 task = wait_until(succeeded)
+                assert task["attempt_count"] == 1
                 assert task["receipt"]["evidence"]["verified_mid"] == "42"
-                assert [entry["relative_path"] for entry in task["snapshot"]["assets"]] == [
-                    "job-b/000001.mp4",
-                    "job-a/000001.mp4",
-                ]
-                assert len(list(simulated.glob("*.json"))) == 1
+                assert [
+                    entry["relative_path"] for entry in task["snapshot"]["assets"]
+                ] == expected_paths
+                (submission_file,) = simulated.glob("*.json")
+                submission = json.loads(submission_file.read_text(encoding="utf-8"))
+                assert [part["path"] for part in submission["parts"]] == expected_paths
+                assert submission["aid"] == task["receipt"]["evidence"]["aid"]
                 assert counts(data) == [1, 1, 1]
 
         with launch(bundle, "server", env, tmp_path / "new-database.log", fresh):
@@ -359,6 +381,10 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
             assert reply.status_code == 409 and reply.headers[DEPLOYMENT] == new
             assert counts(fresh) == [0, 0, 0]
         evidence = {
+            "package": Path(os.environ["UPLOAD_PLATFORM_TEST_ZIP"]).name,
+            "declared_mumu_revision": declared_mumu_revision,
+            "mumu_revision": mumu_revision,
+            "received_parts": [part["path"] for part in submission["parts"]],
             "deployment_id": deployment,
             "new_deployment_id": new,
             "recovered": recovered,

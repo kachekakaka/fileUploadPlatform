@@ -99,7 +99,7 @@ python -m pytest tests/e2e/test_full_embed.py -q
 
 ### Windows 联调包验收
 
-使用上文的测试环境、已构建的 ZIP 和实际 MuMu 工作区。在测试环境另外安装 MuMu 仓库 `requirements.txt`，使 Python 能正常导入实际客户端。验收使用 MuMu 客户端固定连接的本机端口 8765，输出放在本轮仓外目录。
+MuMu 交单、部署绑定或回执查回有变化时，使用已构建的候选 ZIP 和实际 MuMu 客户端。含 `release.json` 的配套包按其中的 `mumu_revision` 准备独立的客户端检出目录。用例会核对包内提交号和 Git 检出版本，发现不符即报错。使用无 Git 记录的导出目录时，版本匹配记为未核验。在测试环境安装该版本的 `requirements.txt`，留出本机端口 8765。独立面板改动从包内面板操作，嵌入改动按上文用成品运行 iframe 用例，启停改动按下文验便携包。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'
@@ -108,24 +108,41 @@ $env:UPLOAD_PLATFORM_TEST_MUMU = '<MuMu 仓库的绝对路径>'
 python -m pytest tests/e2e/test_windows_package.py -q -s
 ```
 
-用例解压后用包内 Python 直接运行 API 与 Worker，将进程纳入测试的 Windows Job，并使用 MuMu 的 `UploadPlatform` 客户端、清单生成器与两段合成素材。测试执行器只产生模拟投稿。首次受理后丢弃 HTTP 回执，核对同库重启、原键查回和原请求重放。换新库时用新库中的部署编号确认 API 已切换，再检查旧部署的请求返回 409。浏览器回执恢复由 `tests/e2e/test_dashboard.py` 覆盖。
+用例解压后用包内 Python 直接运行 API 与 Worker，用 MuMu 生成实际 YAML，核对作品编号和两段素材顺序后提交。首次受理后丢弃 HTTP 回执，移走清单并重启同库 API，再用原键查回并重发。两次均应返回原任务，模拟接收端只有一份稿件，其两段顺序与清单一致。换新库后，旧部署的请求应返回 409。仓外 `package-result.json` 记录 ZIP 名称、客户端提交号、回执和接收顺序。交付时说明该 ZIP 可交给谁、验过哪些动作及剩余项。真实 B 站结果按对应实机记录单列。
 
 ### MuMu 便携版验收
 
-使用空闲的本机 8765 端口，配置本机 Chrome，并在仓外选较短的新测试目录。用例从新解压包运行无窗口命令，使用隔离的用户设置、测试库、合成任务及中文带空格路径。升级用例另从旧 ZIP 在独立测试桌面实际打开并关闭原窗口，再从新包退出旧后台。
+使用空闲的本机 8765 端口，配置本机 Chrome，每轮在仓外选一个较短的新测试目录。单包用例从全新解压目录运行无窗口命令，使用隔离的用户设置、测试库、合成任务及中文带空格路径。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<Windows 便携 ZIP 的绝对路径>'
-$env:UPLOAD_PLATFORM_TEST_LEGACY_ZIP = '<带旧窗口的 workspace-test.2 ZIP 的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 的绝对路径>'
-python -m pytest tests/e2e/test_windows_portable.py -q -s --basetemp '<较短的新仓外目录>'
+python -m pytest tests/e2e/test_windows_portable.py -k 'not switch_database_format and not stops_closed_legacy_window' -q -s --basetemp '<较短的新仓外目录>'
 ```
+
+换包时按输入版本选下列专项。缺包、端口被占用或用例跳过时，把对应场景列为未验，并记录原因。
+
+- **跨数据库格式，例如 `.4 → .9`。** 旧包正常退出后，新包拒绝原目录，用新空目录取得另一部署编号。新包退出后再用旧包重开，原任务和执行次数应能查回。`switch-result.json` 留存两包、两种库格式、部署编号和原任务号。
+
+  ```powershell
+  $env:UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP = '<workspace-test.4 无窗口旧包的绝对路径>'
+  $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<workspace-test.9 的绝对路径>'
+  python -m pytest tests/e2e/test_windows_portable.py::test_switch_database_format_keeps_old_work -q --basetemp '<本次跨格式专项的新目录>'
+  ```
+
+- **同格式旧窗口，历史 `.2 → .3`。** 在隔离 Windows 桌面用 `.2` 打开并关闭窗口，让 `.3` 核对原部署并退出旧后台。两包均为格式 4。该专项使用的旧包变量仅供此场景。[历史验收](../archive/方案/20261128-MuMu后台启停.md#成品与验收结果)
+
+  ```powershell
+  $env:UPLOAD_PLATFORM_TEST_LEGACY_ZIP = '<workspace-test.2 带旧窗口包的绝对路径>'
+  $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<workspace-test.3 的绝对路径>'
+  python -m pytest tests/e2e/test_windows_portable.py::test_new_command_stops_closed_legacy_window -q --basetemp '<本次旧窗口专项的新目录>'
+  ```
 
 故障夹具覆盖端口已被占用、引擎能力文件缺失或不符、Worker 启动失败、旧库和原库缺失。本用例与真实投稿、B 站传输异常分别记结果。[实机通过条件](../docs/方案/20261121-MuMu用Windows便携版实施方案.md)
 
-首次初始化与重试在上述命令中选 `-k "first_start or legacy_empty or startup_faults"`。正常退出等待归集需要前述 Rust 引擎和本机 HTTP 夹具，运行 `python -m pytest tests/integration/test_collection_recovery.py -k shutdown_drains -q`，分别覆盖慢加稿成功和回包丢失。
+单独验证首次初始化与重试时，将上方单包命令的 `-k` 表达式换成 `"first_start or legacy_empty or startup_faults"`。正常退出等待归集需要前述 Rust 引擎和本机 HTTP 夹具，运行 `python -m pytest tests/integration/test_collection_recovery.py -k shutdown_drains -q`，分别覆盖慢加稿成功和回包丢失。
 
-状态文件占用专项可在上述便携验收命令中加 `-k "status_reader or role_record_contention"`。专项在隔离的第 12 版默认工作目录布局中，用真实读句柄分别占用 `server.json` 与 `worker.json`，验证短时恢复、持续失败时保留旧记录、错误传回控制命令，以及另一部署运行时的归属保护。
+单独验证状态文件占用时，将上方单包命令的 `-k` 表达式换成 `"status_reader or role_record_contention"`。专项在隔离的第 12 版默认工作目录布局中，用真实读句柄分别占用 `server.json` 与 `worker.json`，验证短时恢复、持续失败时保留旧记录、错误传回控制命令，以及另一部署运行时的归属保护。
 
 按任务读取文件的端到端用例还需要同一版本的 MuMu 实际控制台、已构建前端、测试台账辅助代码与 FFmpeg。请留空本机 8000 和 8765 端口。若 MuMu 的交付目录没有 `tests/`，通过 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 指定单独保存的辅助文件目录。若在仓外构建了同一版本的控制台，可用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指定其 `dist` 目录。
 

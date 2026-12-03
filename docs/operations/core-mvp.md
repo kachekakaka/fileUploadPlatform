@@ -72,11 +72,17 @@ upload_units:
 upload-platform work ready --dir <作品目录>
 upload-platform work register --dir <作品目录>
 upload-platform work preview <work-id>
-upload-platform work upload <work-id>
-upload-platform work upload <work-id> --at 2026-12-01T08:00:00+08:00
-upload-platform work status <work-id>
-upload-platform task status <task-id>
 ```
+
+首次提交时二选一。要立即上传，运行 `upload-platform work upload <work-id>`。要安排十分钟后上传，在 PowerShell 7 中将作品编号替换为登记返回的值，再运行下例。同一份投稿、同一目标已经有任务时，普通提交返回原任务。
+
+```powershell
+$workId = '<作品编号>'
+$scheduledAt = [DateTimeOffset]::Now.AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:sszzz')
+upload-platform work upload $workId --at $scheduledAt
+```
+
+用 `upload-platform work status <work-id>` 查看作品，用 `upload-platform task status <task-id>` 查看受理回执中的任务。
 
 `register --manifest <作品目录/upload.yaml>` 等价于 `--dir`。register 不创建任务；手动 upload 不要求 ready，周期选材要求 ready=true。prepare/register 不替准备方声明就绪。
 
@@ -92,13 +98,17 @@ upload-platform task attempts <task-id>
 upload-platform task events <task-id>
 upload-platform task events <task-id> --follow --after-sequence 0
 upload-platform task cancel <task-id>
-upload-platform task reupload <task-id>
-upload-platform task reschedule <task-id> --at 2026-12-02T08:00:00+08:00
 ```
 
 列表用 next_cursor 和 `--cursor` 续页；事件用任务内持久序号续接，SSE 至少一次投递，消费者按 event ID 去重。Event 是持久来源，Outbox 发布时间是投递进度，不决定重放资格。
 
-取消返回“已取消”“取消请求已记录”“已成功，取消未生效”或“结果不确定”等实际状态。reupload/reschedule 仅允许结果明确且仍为当前轮次的终态任务，保留旧任务/Attempt/回执；普通 upload 与周期触发关联当前轮次。
+取消返回“已取消”“取消请求已记录”“已成功，取消未生效”或“结果不确定”等实际状态。只有当前轮次的任务已经结束且结果明确，才能再次提交。要立即重新上传，运行 `upload-platform task reupload <当前任务编号>`。要改为十分钟后执行，在 PowerShell 7 中选用下例。两种操作都会创建新任务并保留旧任务、执行尝试及回执。下一次安排须取当时的当前任务编号。
+
+```powershell
+$currentTaskId = '<结果明确且已结束的当前任务编号>'
+$scheduledAt = [DateTimeOffset]::Now.AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:sszzz')
+upload-platform task reschedule $currentTaskId --at $scheduledAt
+```
 
 上传和重提支持 `--max-attempts`、`--retry-delays-seconds 30,120`；关闭自动重试用 `--max-attempts 1 --retry-delays-seconds ""`。间隔数须为总尝试数减一。定时操作另支持 `--max-lateness-seconds`，默认 86400；立即执行不能提供该参数。安全失败才等待重试，永久失败/不确定结果不自动重传。
 

@@ -89,9 +89,11 @@ CLI 显示维护操作 ID。终端或服务中断后使用 `upload-platform acco
 
 ## 界面扫码接口（Core / 引擎侧）
 
-新版本 Core 已提供托管扫码接口，要求引擎固定能力含 `login_interaction.version=1`、`terminal/machine` 模式和 `image/png`，对应新构建 `bue-0.2.0-dev1`。旧引擎仍可使用原终端登录，但能力查询会报告图形登录不可用。升级使用新的 EXE/能力版本目录和匹配的配置；不要覆盖活动版本或直接切换仍有旧版本维护/执行的部署。已有业务库不迁移；本轮未自动切换此前仓外运行目录的引擎配置。
+在独立 Dashboard 或 MuMu 内嵌面板打开「账号」发起扫码。两种入口都由面板自身来源调用 `/api/v1` 的管理接口。面板从 `GET /api/v1/dashboard/session` 取得令牌，创建、取消和恢复时发送 `X-Upload-Platform-CSRF`、UUID 幂等键及 JSON 正文。MuMu 父页只负责打开内嵌页面，扫码无需启动 Worker。[面板操作](dashboard.md#面板操作)
 
-接口均在 `/api/v1` 下，由同机受信任客户端调用，仍拒绝浏览器 Origin/Sec-Fetch 请求。现有 `cli-v1` 可用于联调；新增 `X-Upload-Platform-Client: gui-bridge-v1` 仅允许会话入口和 health/capabilities/accounts summary 只读入口。客户端标识不是认证，不据此开放远程访问。所有修改请求需要 UUID `Idempotency-Key` 和 `application/json`。
+本机 CLI 的程序调用使用 `X-Upload-Platform-Client: cli-v1`。旧版非浏览器桥接使用 `gui-bridge-v1`，只可调用扫码会话接口及健康、能力和账号摘要查询。带 `Origin` 或 `Sec-Fetch-*` 的浏览器请求不能使用这个桥接标识。两种本机标识均不提供远程认证。下表路径相对于 `/api/v1`，会话写入需要 `Idempotency-Key` 和 `application/json`。
+
+图形扫码要求引擎声明 `login_interaction.version=1`、`terminal/machine` 模式和 `image/png`。`bue-0.2.0-dev1` 是历史接入构建。能力查询会报告旧引擎的图形支持情况，旧终端登录可独立使用。更换引擎须使用匹配的 EXE、能力文件和配置，待活动维护与执行收尾后切换。
 
 | 操作 | 接口 |
 | --- | --- |
@@ -113,7 +115,7 @@ Core 重启后通过原操作恢复已发布的凭据版本。旧进程身份不
 
 ## B18 受控投稿入口
 
-普通部署沿用引擎的发布能力。B18 专用部署另用一份本机清单，指定一个 MID 和两份作品。单 P 占一个名额，两段合成一份稿件的多 P 占另一个。该入口已用本地模拟引擎验证，指定两份作品的真实试投已获授权。
+普通部署沿用引擎的发布能力。以下是 2026 年 11 月 B18 专用部署的受控操作记录。当时的清单限定一个 MID、一份单 P 和一份两段多 P，各限一个任务。首次多 P 传输失败，后续补测另有当次授权。原有试投及补测已收尾，新一轮真实投稿需按其账号、作品和次数另行授权。[B18 原始试投](../../archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#238-b18-公开试投记录) · [归档结论](../../archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#24-归档结论)
 
 1. **准备清单。** 在两个作品目录外的仓外专用目录保存一份[清单示例](b18-allowlist.example.json)。示例中的账号、编号和路径均为占位值。用本轮固定的 UUID 填 `run_id`，填入专用 Core 数据目录的实际绝对路径、固定引擎构建和目标 MID。对两份作品分别填写 `work prepare` 生成的作品编号、实际目录、上传单元编号、最终标题、简介、标签、封面相对路径及投稿选项。逐个填写视频编号、相对路径和分 P 标题，多 P 的数组顺序就是投稿顺序。文件按本地路径引用，验收期间应保留核对过的素材。
 2. **只在专用部署启用。** 在该部署的引擎配置 JSON 中增加一项 `"b18_allowlist_file": "D:/b18-example/private/allowlist.json"`，替换成实际清单绝对路径。Server 和 Worker 使用同一部署配置、数据目录和引擎私有状态根。Core 在处理新的登记、预览和提交时重新读取清单。若清单缺失、无效或核对不符，返回 `409 b18_not_permitted`。重放已完成的同一请求可取回原结果。受控 Worker 只领取 B18 任务，普通 Worker 只领取普通任务。

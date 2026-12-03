@@ -10,10 +10,14 @@ Bilibili 普通入口支持单 P 和多 P 的公开、仅自己可见和空间�
 
 ## 按任务查阅
 
-mumu 本机账号页已通过真实 B 站扫码登录验收，重开控制台还能找回同一次登录。B18 的公开单 P 和多 P 均已过审，并通过创作中心核对与播放验证。多 P 首次传输失败，已在受控补测中通过。私密单 P 已验证投稿账号可播放，未登录与其他账号无法观看。[公开试投记录](archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#238-b18-公开试投记录) · [多 P 补测](archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#2310-b18-多-p-补测) · [私密试投验收](archive/方案/20261119-B18仅自己可见验收.md) · [扫码验收记录](archive/方案/20261117-mumu界面扫码登录接入方案.md#14-本机真实扫码验收)
-
 | 需要处理的事情 | 当前入口 |
 | --- | --- |
+| 从源码启动 Core、Worker 或浏览器面板 | [Core 安装与启动](docs/operations/core-mvp.md#安装与启动) · [Dashboard 构建与启动](docs/operations/dashboard.md#从源码构建与启动) |
+| 用 MuMu 启动、退出后台或更换便携包 | [无窗口启停命令](docs/operations/mumu-control.md#调用) · [首次启动与换包](docs/operations/mumu-control.md#首次启动与换包) |
+| 在面板投稿，或让其他程序、网页交单并查回 | [面板操作](docs/operations/dashboard.md#面板操作) · [公开投稿和查询](docs/operations/dashboard.md#程序和网页投稿) |
+| 管理 B 站账号、指定合集、补办归集 | [扫码登录](docs/operations/bilibili.md#界面扫码接口core--引擎侧) · [合集和分 P](docs/operations/bilibili.md#指定合集和分-p-标题) |
+| 查 MuMu 配套包的交付版本和已验场景 | [各版交付记录](archive/README.md#已归档文档) · [第 9 版交单与换包验收](archive/方案/20261202-Windows验包与协作工作流改进方案.md#实施和验收结果) |
+| 查 2026 年 11 月 B18 真实试投、历次失败与补测 | [B18 归档结论](archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#24-归档结论) · [私密试投记录](archive/方案/20261119-B18仅自己可见验收.md) |
 | 协作、授权、工具和数据红线 | [AGENTS.md](AGENTS.md) |
 | 确认当前产品范围、业务规则与验收目标 | [需求说明](docs/需求说明.md) |
 | 理解模块职责、关键流程和设计边界 | [设计说明](docs/设计说明.md) |
@@ -31,7 +35,7 @@ mumu 本机账号页已通过真实 B 站扫码登录验收，重开控制台还
 
 仓库根目录为 `D:\Projects\litleTools\fileUploadPlatform`，远程为 [kachekakaka/fileUploadPlatform](https://github.com/kachekakaka/fileUploadPlatform)。不再嵌套一个同名项目目录。
 
-项目不配置 CI；检查由明确的本地验证入口执行。数据库仅支持本版本空库初始化，旧库不自动修改，升级迁移安排见[待办](docs/待办.md)。安装、配置和操作见[本机运行说明](docs/operations/core-mvp.md)，测试环境和命令统一维护在[测试运行入口](tests/README.md)，公开契约见 [schemas](schemas/README.md)。
+项目在本地执行检查。数据库支持空库初始化，也可重开版本与结构匹配的原库。百度日常交付的迁移范围和待确认起点见[待办](docs/待办.md)。安装、配置和操作见[本机运行说明](docs/operations/core-mvp.md)，测试环境和命令见[测试运行入口](tests/README.md)，公开契约见 [schemas](schemas/README.md)。项目不配置 CI。
 
 后续改动先依据现行需求和设计编写具体方案，再按用户明确的实施指令执行；完成实施、必要验证和文档同步后归档。
 

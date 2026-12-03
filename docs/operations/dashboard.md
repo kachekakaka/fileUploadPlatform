@@ -46,6 +46,8 @@ python -m upload_platform worker
 - 「定时规则」支持每日、每周和启停。创建时为本规则指定扫描目录。最近运行摘要报告作品发现、任务创建、跳过和失败；投稿是否成功见任务详情。
 - 「设置」可查看平台数据目录、Worker 心跳及引擎诊断。
 
+作品预览列出作品标题、合集名称（如有）、每个单元的视频、分 P 标题和目标账号。「查看完整投稿配置」可查单元覆盖值及 B 站发布设置。页面尚未按稿汇总最终标题、简介、标签、封面和发布选择。需要核对逐稿结果时，可对已登记作品运行 `upload-platform work preview <work-id>`。[Core 预览说明](core-mvp.md#准备登记与提交作品)
+
 ### MuMu 的 iframe 入口
 
 父页面来源为 `http://127.0.0.1:8000`。将以下地址中的占位符替换为当前 MuMu 工作区保存的部署编号，以及要打开的作品或任务编号。
@@ -58,7 +60,17 @@ python -m upload_platform worker
 
 完整入口显示上传平台自己的导航。打开详情、返回列表、浏览器前进后退及刷新都保留部署绑定。第 9 版可继续使用隐藏导航的 `/embed/accounts`、`/embed/works`、`/embed/tasks` 及其原有详情地址，携带同一个 `deployment` 参数。独立访问仍打开 `http://127.0.0.1:8765/`。
 
-两种嵌入入口使用同一个 `upload-platform-embed` 第 1 版协议。父页收到 `ready` 后可发送 `open-task` 或 `open-account`，账号和任务的状态变化仍使用 `account-updated` 和 `task-updated`。[消息格式](../../archive/方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#12-iframe-页面与消息协议)
+两种嵌入入口共用消息信封 `{ protocol: "upload-platform-embed", version: 1, type, payload }`。编号均为 UUID 字符串。父页等到 `ready` 后即可发送打开页面的消息。
+
+| 方向 | type | payload |
+| --- | --- | --- |
+| 面板 → MuMu | `ready` | `{}` |
+| MuMu → 面板 | `open-task` | `{ task_id }`，打开指定任务 |
+| MuMu → 面板 | `open-account` | `{ account_id }`，打开指定账号 |
+| 面板 → MuMu | `task-updated` | `{ id, status }`，任务编号及状态 |
+| 面板 → MuMu | `account-updated` | `{ id, status }`，账号编号及可用状态 |
+
+面板接收时核对发送窗口为 `window.parent`、来源为 `http://127.0.0.1:8000`，再检查协议、版本和编号。它只向这个父页来源发送通知。接入方发往面板时指定 iframe 的确切来源（默认 `http://127.0.0.1:8765`），收通知时核对该来源及 `iframe.contentWindow`。[消息实现](../../web/src/embed/protocol.ts) · [嵌入测试中的父页示例](../../tests/e2e/test_full_embed.py) · [原协议决定](../../archive/方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#12-iframe-页面与消息协议)
 
 ## 程序和网页投稿
 
@@ -70,7 +82,8 @@ python -m upload_platform worker
 2. 将正文通过 JSON 发送到 `POST /api/v1/submissions`，在头部传入 `Idempotency-Key`。
 3. 响应丢失时，用同一个头部请求 `GET /api/v1/submissions/result`。找到即用返回的原 Work 和 Task 编号。只读查回返回 404 时，根据当前投稿意图决定是否重放原正文。需要重放时继续用同一键。
 4. 首次受理前若版本冲突，重新预览或冻结新版本后，以新键提交。历史回执无需读取 YAML。
-5. 需要最新进度时，用同一组请求头调用 `GET /api/v1/submissions/status`。返回原单每个任务的投稿状态、可用的稿件编号和 `collection`。其中 `notice` 说明同名选择，`error` 说明失败或待核对原因。网页可以在关闭、重开后继续查，补办归集也沿用原键。[填写合集和分 P 标题](bilibili.md#指定合集和分-p-标题)
+5. 查最新进度时，以**原投稿键**调用 `GET /api/v1/submissions/status`。它返回原单每个任务的当前投稿状态、已有的 AID/BVID 和 `collection`。其中 `notice` 说明同名选择，`error` 说明失败或待核对原因。网页重开后仍可按原键查询。
+6. 稿件已受理而归集失败或待核对时，在面板打开原任务，按页面提示补办。面板调用管理接口 `POST /api/v1/tasks/{task_id}/collection/retry`，为这一次补办使用**独立的操作键**。同一次操作重发沿用该键及正文，另一次显式补办才新建操作键。外部网页随后仍用原投稿键查 `status`。`result` 始终返回最初受理的作品和任务编号。[填写合集和分 P 标题](bilibili.md#指定合集和分-p-标题)
 
 MuMu 先从 `GET /api/v1/system/health` 取得 `deployment_id`，随后在请求里携带 `X-Upload-Platform-Deployment`。同库重启沿用编号，新库生成新编号。该头可省略，传错则返回 409 `binding`，请求不会进入业务处理。已保存的投稿需要回到原部署查回。
 

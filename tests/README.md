@@ -1,12 +1,12 @@
 # 测试运行入口
 
-选测、阶段、隔离与证据规则见[测试规范](../docs/测试/README.md)，业务要求见[需求](../docs/需求说明.md)。原实施记录见[Core MVP 实施结果](../archive/方案/20261116-Core-MVP实施方案.md#产品实施结果)，最新补验见[审查修复结果](../archive/方案/20261116-Core-MVP审查修复.md#实际结果)。
+本页按功能列出环境、夹具、运行命令和跳过条件。如何选测及判定结果见[测试规范](../docs/测试/README.md)，业务预期见[需求](../docs/需求说明.md)。2026-11-16 的 Core MVP 验收与当日审查后的补验分别留档。[Core MVP 实施结果](../archive/方案/20261116-Core-MVP实施方案.md#产品实施结果) · [Core 审查修复结果](../archive/方案/20261116-Core-MVP审查修复.md#实际结果)
 
 ## 环境和安装
 
 Bilibili 本地验证分为三个独立层次：Core 的独立 Python 协议 Fixture、私有引擎仓库的真实 Rust + HTTP 服务测试，以及本仓库的跨仓库联调。各轮结果、历次失败与真实平台验收范围见[集成实施记录](../archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#23-产品实施记录2026-11-17)。
 
-本次环境为 Windows、PowerShell 7、Python 3.11.1。完整测试依赖 Windows Job Object、WMI、本机 SQLite、loopback HTTP 和创建 junction 的能力，不以跨平台 Mock 替代这些前提。依赖范围在 [pyproject.toml](../pyproject.toml)，精确版本在 [requirements-dev.lock](../requirements-dev.lock)。
+Core MVP 验收使用 Windows、PowerShell 7 和 Python 3.11.1。完整测试依赖 Windows Job Object、WMI、本机 SQLite、回环 HTTP 和创建 junction 的能力。项目依赖范围见 [pyproject.toml](../pyproject.toml)，复现版本见 [requirements-dev.lock](../requirements-dev.lock)。
 
 从仓库根目录运行，环境放仓外，安装见[运行说明](../docs/operations/core-mvp.md#安装与启动)。开发安装可用 `python -m pip install -e ".[test]"`；复用本次版本用锁文件安装后执行 `python -m pip install --no-deps -e .`。
 
@@ -144,14 +144,19 @@ python -m pytest tests/e2e/test_windows_portable.py -k 'not switch_database_form
 
 单独验证状态文件占用时，将上方单包命令的 `-k` 表达式换成 `"status_reader or role_record_contention"`。专项在隔离的第 12 版默认工作目录布局中，用真实读句柄分别占用 `server.json` 与 `worker.json`，验证短时恢复、持续失败时保留旧记录、错误传回控制命令，以及另一部署运行时的归属保护。
 
-按任务读取文件的端到端用例还需要同一版本的 MuMu 实际控制台、已构建前端、测试台账辅助代码与 FFmpeg。请留空本机 8000 和 8765 端口。若 MuMu 的交付目录没有 `tests/`，通过 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 指定单独保存的辅助文件目录。若在仓外构建了同一版本的控制台，可用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指定其 `dist` 目录。
+**按任务读取文件的成品验收。** 在测试 Python 环境中安装 Playwright 和对应 MuMu 的依赖，准备与包匹配的 MuMu 控制台、已构建的 `web/dist`、测试台账辅助代码、Chrome 和 FFmpeg。本机 8000、8765 端口须空闲。若辅助代码或前端单独存放，分别用 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 指向含 `test_session_deliveries.py` 的目录、用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指向匹配的 `dist` 目录。
 
 ```powershell
+$env:UPLOAD_PLATFORM_TEST_ZIP = '<本次验收的 Windows ZIP 绝对路径>'
+$env:UPLOAD_PLATFORM_TEST_MUMU = '<与包匹配的 MuMu 项目绝对路径>'
+$env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_FFMPEG = '<FFmpeg 可执行文件的绝对路径>'
-python -m pytest tests/integration/test_unified_submissions.py tests/e2e/test_windows_task_files.py -q -s
+python -m pytest tests/e2e/test_windows_task_files.py::test_task_files_reach_receiver_and_mumu_reads_original_slices -v -rs
 ```
 
-受控接收端完整接收两段可解码 MP4，按颜色区分手动和自动任务。用例跨 API 重启，在同一任务遇到一次 HTTP 503 后重试，同时用 Chrome 从两条 MuMu 切片打开原任务，并从新网页来源投稿。[按任务读取验收](../archive/方案/20261122-按任务读取投稿清单和素材.md#台式机成品验收)
+本用例从 `UPLOAD_PLATFORM_TEST_ZIP` 取包，前面的单包启停专项才读 `UPLOAD_PLATFORM_TEST_PORTABLE_ZIP`。输出须显示 `test_task_files_reach_receiver_and_mumu_reads_original_slices PASSED`。缺环境变量或 Playwright 而显示 `SKIPPED` 时，记录跳过原因并将该项列为未验。统一投稿的 API 集成用例可另跑 `python -m pytest tests/integration/test_unified_submissions.py`。
+
+成品用例用受控接收端核对两段可解码 MP4，以颜色区分手动和自动任务。跨 API 重启后核对同一任务遇到一次 HTTP 503 再重试，用 Chrome 从两条 MuMu 切片打开原任务，并从新网页来源投稿。[按任务读取验收](../archive/方案/20261122-按任务读取投稿清单和素材.md#台式机成品验收)
 
 ## 界面扫码接口验证
 

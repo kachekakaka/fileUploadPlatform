@@ -95,6 +95,10 @@ python -m pytest tests/e2e/test_full_embed.py -q
 
 浏览器用例启动独立 API 和 Worker，使用本机 Chrome、合成素材与 Fake 目标。保存概览和任务截图；浏览器未配置时显式跳过。原生目录验证需由交互式 Windows 会话启动 API，分别选择允许目录和取消，再检查页面是否回填、是否创建作品。真实 Bilibili 投稿仍走授权的独立验收流程。
 
+只验证作品页登记流程时，可运行 `python -m pytest tests/e2e/test_dashboard.py -k registers_a_draft`。用例先登记一个没有启用目标的作品，检查作品详情和零个任务，再启用目标、重新预览，检查同一作品下有一个任务。`test_unified_submissions.py` 另验空目标列表、全部取消勾选、登记重放、清单变更和预览过期，并核对公开预览和投稿均拒绝零目标清单。
+
+工作区切换可运行 `python -m pytest tests/e2e/test_dashboard.py -k restores_only_current_deployment`。同一个 Chrome 页面和地址从测试库 A 切到 B，再回到 A，分别检查独立页和完整嵌入页。设置下述 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 后，同一用例会改用解压包的 API 和网页。
+
 完整嵌入用例启动本机测试父页面，把测试 Chrome 中的 `127.0.0.1:8000` 映射到夹具端口。检查六栏导航、详情、消息、绑定与旧入口。要用同一用例验收成品，将 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 设为候选 ZIP 全新解压后的包根目录（内含 `runtime` 和 `dashboard`）。用例会运行包内 API 和面板，使用隔离数据库与合成账号、作品、任务。
 
 ### Windows 联调包验收

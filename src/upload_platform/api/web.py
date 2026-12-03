@@ -17,6 +17,7 @@ from upload_platform.application.submissions import (
     SubmissionPreview,
     SubmissionReceipt,
     SubmissionStatus,
+    WorkPreview,
     WorkRegistration,
     local_root,
 )
@@ -46,7 +47,8 @@ READ = re.compile(
     rf"|schedule-runs/{IDENTIFIER}|account-login-sessions(?:/{IDENTIFIER}(?:/qr)?)?)"
 )
 WRITE = re.compile(
-    rf"{PREFIX}/(?:dashboard/(?:pick-directory|works)|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
+    rf"{PREFIX}/(?:dashboard/(?:pick-directory|works(?:/preview)?)"
+    rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
     rf"|accounts/{IDENTIFIER}|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
     rf"|schedules(?:/{IDENTIFIER})?)"
 )
@@ -169,6 +171,17 @@ def attach_web(app, config, dashboard, submissions):
             raise Problem("forbidden_source", "目录选择必须从面板发起", 403)
         selected = picker.choose(Path.home())
         return {"directory": str(local_root(selected)) if selected is not None else None}
+
+    @app.post(
+        PREFIX + "/dashboard/works/preview",
+        response_model=WorkPreview,
+        response_model_exclude_unset=True,
+        include_in_schema=False,
+    )
+    def preview_work(body: SubmissionPaths, request: Request):
+        if not request.state.dashboard:
+            raise Problem("forbidden_source", "此作品预览入口只接收面板请求", 403)
+        return submissions.preview(body, for_registration=True)
 
     @app.post(
         PREFIX + "/dashboard/works",

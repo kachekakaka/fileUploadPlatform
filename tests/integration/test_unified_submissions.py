@@ -22,6 +22,8 @@ from upload_platform.infrastructure.directory_picker import DirectoryPicker
 SUBMIT = "/api/v1/submissions"
 PREVIEW = SUBMIT + "/preview"
 RESULT = SUBMIT + "/result"
+DASHBOARD_WORKS = "/api/v1/dashboard/works"
+DASHBOARD_PREVIEW = DASHBOARD_WORKS + "/preview"
 ORIGIN = "http://127.0.0.1:8765"
 OTHER_SITE = "http://127.0.0.1:8001"
 
@@ -68,6 +70,99 @@ def headers(origin=None, key=None):
     }
 
 
+def dashboard_headers(client):
+    browser = {**headers(ORIGIN), "Sec-Fetch-Site": "same-origin"}
+    session = client.get("/api/v1/dashboard/session", headers=browser)
+    return {**browser, "X-Upload-Platform-CSRF": session.json()["csrf_token"]}
+
+
+@pytest.mark.parametrize("empty_list", [True, False], ids=["empty", "all-unchecked"])
+def test_dashboard_registers_work_without_accepting_zero_target_submissions(setup, empty_list):
+    client, database, _, _, yaml_path, root, manifest = setup
+    targets = manifest["upload_units"][0]["targets"]
+    if empty_list:
+        targets.clear()
+    else:
+        targets[0]["enabled"] = False
+    yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    inputs = paths(yaml_path, root)
+    panel = dashboard_headers(client)
+    public = client.post(PREVIEW, json=inputs, headers=headers(OTHER_SITE))
+    assert (public.status_code, public.json()["code"]) == (422, "no_targets")
+    preview = client.post(DASHBOARD_PREVIEW, json=inputs, headers=panel)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["has_enabled_targets"] is False
+    assert counts(database) == [0, 0, 0]
+
+    manual = {"preview_id": preview.json()["preview_id"]}
+    saved = client.post(DASHBOARD_WORKS, json=manual, headers=panel)
+    assert saved.status_code == 201, saved.text
+    assert saved.json() == {
+        "work_id": manifest["work"]["id"],
+        "config_version": version(yaml_path.read_bytes()),
+    }
+    work = client.get("/api/v1/works/" + saved.json()["work_id"]).json()
+    assert Path(work["manifest_path"]) == yaml_path
+    assert Path(work["directory"]) == root
+    assert client.post(DASHBOARD_WORKS, json=manual, headers=panel).json() == saved.json()
+    for body in (manual, automatic(yaml_path, root)):
+        key = headers(OTHER_SITE)
+        rejected = client.post(SUBMIT, json=body, headers=key)
+        assert (rejected.status_code, rejected.json()["code"]) == (422, "no_targets")
+        assert client.get(RESULT, headers=key).status_code == 404
+    assert counts(database) == [1, 0, 1]
+
+
+def test_dashboard_draft_registration_keeps_preview_version_and_expiry(setup):
+    client, database, clock, _, yaml_path, root, manifest = setup
+    original = yaml_path.read_bytes()
+    manifest["upload_units"][0]["targets"][0]["enabled"] = False
+    yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    panel = dashboard_headers(client)
+    inputs = paths(yaml_path, root)
+    preview = client.post(DASHBOARD_PREVIEW, json=inputs, headers=panel)
+    assert preview.status_code == 200, preview.text
+    manual = {"preview_id": preview.json()["preview_id"]}
+    saved = client.post(DASHBOARD_WORKS, json=manual, headers=panel)
+    assert saved.status_code == 201
+
+    yaml_path.write_bytes(original)
+    new_key = {**panel, "Idempotency-Key": uid()}
+    stale = client.post(DASHBOARD_WORKS, json=manual, headers=new_key)
+    assert (stale.status_code, stale.json()["code"]) == (409, "version_conflict")
+    clock.value += PREVIEW_TTL + 1
+    expired = client.post(DASHBOARD_WORKS, json=manual, headers=new_key)
+    assert (expired.status_code, expired.json()["code"]) == (409, "preview_expired")
+    assert client.post(DASHBOARD_WORKS, json=manual, headers=panel).json() == saved.json()
+    assert counts(database) == [1, 0, 1]
+
+    fresh = client.post(DASHBOARD_PREVIEW, json=inputs, headers=panel).json()
+    assert fresh["has_enabled_targets"] is True
+    posted = client.post(SUBMIT, json={"preview_id": fresh["preview_id"]}, headers=headers())
+    assert posted.status_code == 201
+    assert posted.json()["work_id"] == saved.json()["work_id"]
+    assert counts(database) == [1, 1, 2]
+
+
+@pytest.mark.parametrize("missing", ["asset", "account"])
+def test_dashboard_preview_checks_files_and_account_even_with_no_enabled_targets(setup, missing):
+    client, database, _, _, yaml_path, root, manifest = setup
+    target = manifest["upload_units"][0]["targets"][0]
+    target["enabled"] = False
+    if missing == "asset":
+        manifest["assets"]["videos"][0]["path"] = "missing.mp4"
+        expected = "invalid_path"
+    else:
+        target["account"] = "missing-account"
+        expected = "invalid_account"
+    yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    reply = client.post(
+        DASHBOARD_PREVIEW, headers=dashboard_headers(client), json=paths(yaml_path, root)
+    )
+    assert (reply.status_code, reply.json()["code"]) == (422, expected)
+    assert counts(database) == [0, 0, 0]
+
+
 def test_preview_and_replay_after_yaml_removal_and_expiry(setup):
     client, database, clock, _, yaml_path, root, manifest = setup
     preflight = client.options(
@@ -84,6 +179,7 @@ def test_preview_and_replay_after_yaml_removal_and_expiry(setup):
     assert counts(database) == [0, 0, 0]
     preview = client.post(PREVIEW, json=paths(yaml_path, root), headers=headers(OTHER_SITE))
     assert preview.status_code == 200, preview.text
+    assert "has_enabled_targets" not in preview.json()
     assert preview.json()["config_version"] == version(yaml_path.read_bytes())
     assert counts(database) == [0, 0, 0]
     request = {"preview_id": preview.json()["preview_id"], "source": {"application": "test"}}
@@ -339,6 +435,8 @@ def test_web_entry_separates_posting_from_management(setup):
     cancel = "/api/v1/tasks/" + task_id + "/cancel"
     session = "/api/v1/dashboard/session"
     assert client.get(session, headers=cross).status_code == 403
+    external_preview = client.post(DASHBOARD_PREVIEW, json=paths(yaml_path, root), headers=cross)
+    assert external_preview.status_code == 403
     assert client.post(cancel, headers=cross, json={}).status_code == 403
     assert client.post(cancel, headers=same, json={}).status_code == 403
     assert client.get("/api/v1/accounts", headers=same).status_code == 403
@@ -400,9 +498,13 @@ def test_embedded_requests_keep_the_original_deployment(setup):
         for binding in ({}, {header: original}):
             reply = client.get("/api/v1" + path, headers={**browser, **binding})
             assert (reply.status_code, reply.json()["code"]) == (409, "binding")
-    for path in (PREVIEW, SUBMIT, "/api/v1/accounts/" + uid()):
-        reply = client.request("PATCH" if "/accounts/" in path else "POST", path,
-                               headers={**browser, header: original, "Origin": ORIGIN}, json={})
+    for path in (PREVIEW, SUBMIT, DASHBOARD_PREVIEW, DASHBOARD_WORKS, "/api/v1/accounts/" + uid()):
+        reply = client.request(
+            "PATCH" if "/accounts/" in path else "POST",
+            path,
+            headers={**browser, header: original, "Origin": ORIGIN},
+            json={},
+        )
         assert (reply.status_code, reply.json()["code"]) == (409, "binding")
     for segment in ("tasks/" + uid() + "/events/stream", "account-login-sessions/" + uid() + "/qr"):
         reply = client.get("/api/v1/" + segment, headers=browser, params={"deployment": original})

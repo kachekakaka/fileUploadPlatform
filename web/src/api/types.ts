@@ -35,6 +35,9 @@ export interface Preview {
   preview_id: string; work_id: string; config_version: string; expires_at: string
   manifest: Manifest; warnings: string[]
 }
+export interface WorkPreview extends Preview {
+  has_enabled_targets: boolean
+}
 export interface Receipt {
   work_id: string; task_ids: string[]; status: 'accepted'; config_version: string
 }

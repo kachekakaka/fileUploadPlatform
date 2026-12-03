@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { collectionCounts } from '../../shared/display'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { get, manage, previewSubmission, receipt, replaySubmission } from '../../api/client'
+import { get, manage, receipt, replaySubmission } from '../../api/client'
 import { embeddedDeployment, embedPrefix } from '../../embed/context'
-import type { Page, Preview, Receipt, Work } from '../../api/types'
+import type { Page, Receipt, Work, WorkPreview } from '../../api/types'
 import { detailPath } from '../../app/paths'
 import { platformName } from '../../platforms/registry'
 import { date, message, shortId } from '../../shared/display'
@@ -22,7 +22,7 @@ const loading = ref(true)
 const editing = ref(false)
 const directory = ref('')
 const manifestPath = ref('')
-const preview = ref<Preview>()
+const preview = ref<WorkPreview>()
 let previewDeployment: string | undefined
 const result = ref<Receipt>()
 const registered = ref<string>()
@@ -69,30 +69,46 @@ async function choose() {
   } catch (failure) { formError.value = message(failure) }
   finally { busy.value = false }
 }
+async function currentDeployment() {
+  const deployment = embedPrefix ? embeddedDeployment :
+    (await get<{ deployment_id: string }>('/system/health')).deployment_id
+  if (!deployment) throw new Error('上传平台没有返回可核对的部署编号')
+  return deployment
+}
+function restorePending(deployment: string) {
+  try {
+    pending.value = restoreSubmission(deployment)
+    if (pending.value) editing.value = true
+  } catch {
+    pending.value = undefined
+    formError.value = '浏览器无法读取本地待查请求'
+  }
+}
 async function prepare() {
+  if (busy.value || pending.value) return
   invalidate()
   busy.value = true
   try {
-    const deployment = embedPrefix ? embeddedDeployment :
-      (await get<{ deployment_id: string }>('/system/health')).deployment_id
-    if (!deployment) throw new Error('上传平台没有返回可核对的部署编号')
-    preview.value = await previewSubmission<Preview>({
+    const deployment = await currentDeployment()
+    restorePending(deployment)
+    if (pending.value) return
+    preview.value = await manage<WorkPreview>('/dashboard/works/preview', {
       asset_root: directory.value.trim(),
       manifest_path: manifestPath.value.trim() || directory.value.trim().replace(/[\\/]+$/, '') + '\\upload.yaml',
-    }, deployment)
+    }, 'POST', undefined, deployment)
     previewDeployment = deployment
   } catch (failure) { formError.value = message(failure) }
   finally { busy.value = false }
 }
 async function register() {
-  if (!preview.value) return
+  if (!preview.value || !previewDeployment) return
   busy.value = true
   formError.value = ''
   registerKey.value ??= crypto.randomUUID()
   try {
     const record = await manage<{ work_id: string }>('/dashboard/works', {
       preview_id: preview.value.preview_id, source: { application: 'dashboard', kind: 'local_import' },
-    }, 'POST', registerKey.value)
+    }, 'POST', registerKey.value, previewDeployment)
     registered.value = record.work_id
     await load()
   } catch (failure) { formError.value = message(failure) }
@@ -100,7 +116,8 @@ async function register() {
 }
 async function submit(lookup = false) {
   if (busy.value) return
-  if (!pending.value && preview.value && previewDeployment && !lookup) {
+  if (!pending.value && !lookup) {
+    if (!preview.value?.has_enabled_targets || !previewDeployment) return
     try {
       pending.value = saveSubmission(preview.value, previewDeployment)
     } catch {
@@ -119,27 +136,33 @@ async function submit(lookup = false) {
     if (!active) return
     result.value = value
     forgetSubmission(intent)
-    pending.value = restoreSubmission()
+    restorePending(intent.deployment)
     await load()
   } catch (failure) { formError.value = message(failure) }
   finally { busy.value = false }
 }
 
 function dismiss() {
-  if (!pending.value) return
+  const intent = pending.value
+  if (!intent) return
   try {
-    forgetSubmission(pending.value)
+    forgetSubmission(intent)
     invalidate()
-    pending.value = restoreSubmission()
+    restorePending(intent.deployment)
   } catch { formError.value = '浏览器无法移除本地记录' }
 }
 
-onMounted(() => {
-  try {
-    pending.value = restoreSubmission()
-    if (pending.value) editing.value = true
-  } catch { formError.value = '浏览器无法读取本地待查请求' }
+onMounted(async () => {
   void load()
+  busy.value = true
+  try {
+    const deployment = await currentDeployment()
+    if (active) restorePending(deployment)
+  } catch (failure) {
+    editing.value = true
+    formError.value = message(failure) + ' 请刷新作品页，重新核对待查投稿。'
+  }
+  finally { busy.value = false }
 })
 onUnmounted(() => { active = false })
 </script>
@@ -166,9 +189,10 @@ onUnmounted(() => { active = false })
       <hr /><ManifestView :manifest="preview.manifest" />
       <p class="break muted">配置版本 {{ preview.config_version }}</p>
       <p v-for="warning in preview.warnings" :key="warning" class="notice">{{ warning }}</p>
+      <p v-if="!preview.has_enabled_targets" class="notice" role="status">可先登记作品。在清单中启用投稿目标并重新预览后即可提交。</p>
       <div v-if="!result && !pending" class="row">
         <ElButton :disabled="busy || !!registered" @click="register">仅登记作品</ElButton>
-        <ElButton type="primary" :disabled="busy" @click="submit()">提交上传任务</ElButton>
+        <ElButton type="primary" :disabled="busy || !preview.has_enabled_targets" @click="submit()">提交上传任务</ElButton>
       </div>
     </template>
     <div v-if="pending && !busy" class="row">

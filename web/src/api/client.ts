@@ -53,7 +53,7 @@ function session() {
 }
 
 export async function manage<T>(
-  path: string, body: object, method = 'POST', key: string = crypto.randomUUID(),
+  path: string, body: object, method = 'POST', key: string = crypto.randomUUID(), deployment?: string,
 ) {
   for (let attempt = 0; ; attempt++) {
     const token = await session()
@@ -65,6 +65,7 @@ export async function manage<T>(
           'Content-Type': 'application/json',
           'Idempotency-Key': key,
           'X-Upload-Platform-CSRF': token,
+          ...(deployment ? { [deploymentHeader]: deployment } : {}),
         },
       })
     } catch (error) {
@@ -72,14 +73,6 @@ export async function manage<T>(
       csrf = undefined
     }
   }
-}
-
-export function previewSubmission<T>(body: object, deployment: string) {
-  return request<T>('/submissions/preview', {
-    method: 'POST',
-    body: JSON.stringify(body),
-    headers: { 'Content-Type': 'application/json', [deploymentHeader]: deployment },
-  })
 }
 
 export function replaySubmission<T>(body: string, key: string, deployment: string) {

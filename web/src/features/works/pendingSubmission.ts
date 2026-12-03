@@ -27,7 +27,8 @@ export function saveSubmission(preview: Preview, deployment: string): PendingSub
   return intent
 }
 
-export function restoreSubmission(): PendingSubmission | undefined {
+export function restoreSubmission(deployment: string): PendingSubmission | undefined {
+  if (!uuid.test(deployment)) return
   for (let index = 0; index < localStorage.length; index++) {
     const name = localStorage.key(index)
     if (!name?.startsWith(prefix)) continue
@@ -35,7 +36,7 @@ export function restoreSubmission(): PendingSubmission | undefined {
     if (!uuid.test(key)) continue
     try {
       const intent: PendingSubmission = JSON.parse(localStorage.getItem(name) ?? 'null')
-      if (intent?.key === key && uuid.test(intent.deployment) && uuid.test(intent.workId) &&
+      if (intent?.key === key && intent.deployment === deployment && uuid.test(intent.workId) &&
           revision.test(intent.configVersion) && typeof intent.body === 'string' &&
           uuid.test(JSON.parse(intent.body)?.preview_id)) return intent
     } catch { continue }

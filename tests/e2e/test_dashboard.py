@@ -1,3 +1,4 @@
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 import uvicorn
 
+from conftest import save_manifest
 from helpers.b18_cases import prepare_cases, write_json
 from test_cli_server_worker import Environment, wait_until
 
@@ -20,7 +22,8 @@ pytestmark = pytest.mark.skipif(
 DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
 
 
-def test_open_embed_keeps_deployment_after_port_takeover(tmp_path, work_factory):
+@pytest.mark.parametrize("action", ["仅登记作品", "提交上传任务"], ids=["register", "submit"])
+def test_open_embed_keeps_deployment_after_port_takeover(tmp_path, work_factory, action):
     playwright = pytest.importorskip("playwright.sync_api")
     directory, _ = work_factory()
     environment = Environment(tmp_path)
@@ -39,7 +42,9 @@ def test_open_embed_keeps_deployment_after_port_takeover(tmp_path, work_factory)
         deployment = wait_until(health)
         origin = environment.url
         with playwright.sync_playwright() as runner:
-            browser = runner.chromium.launch(executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"])
+            browser = runner.chromium.launch(
+                executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"]
+            )
             try:
                 page = browser.new_page()
                 page.goto(origin + "/embed/accounts")
@@ -55,13 +60,14 @@ def test_open_embed_keeps_deployment_after_port_takeover(tmp_path, work_factory)
                 environment.env["UPLOAD_PLATFORM_DATA_DIR"] = str(tmp_path / "other")
                 environment.start("server")
                 assert wait_until(lambda: health(deployment)) != deployment
-                page.get_by_role("button", name="提交上传任务").click()
+                page.get_by_role("button", name=action).click()
                 playwright.expect(page.get_by_role("alert")).to_contain_text("部署已切换")
                 for name in ("accounts", "tasks", "works"):
                     page.goto(f"{origin}/embed/{name}?deployment={deployment}")
                     playwright.expect(page.get_by_role("alert")).to_contain_text("部署已切换")
                     page.reload()
                     playwright.expect(page.get_by_role("alert")).to_contain_text("部署已切换")
+                assert environment.http.get("/works").json()["items"] == []
                 assert environment.http.get("/tasks").json()["items"] == []
             finally:
                 browser.close()
@@ -464,6 +470,70 @@ def test_dashboard_bilibili_601_keeps_the_original_task_uncertain(tmp_path, work
         environment.close()
 
 
+def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, work_factory):
+    playwright = pytest.importorskip("playwright.sync_api")
+    directory, manifest = work_factory()
+    work_id = manifest["work"]["id"]
+    target = manifest["upload_units"][0]["targets"][0]
+    target["enabled"] = False
+    save_manifest(directory, manifest)
+    env = Environment(tmp_path)
+    env.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    env.env["UPLOAD_PLATFORM_DASHBOARD_DIR"] = str(DIST)
+
+    with ExitStack() as stack:
+        stack.callback(env.close)
+        env.start("server")
+        deployment = wait_until(lambda: env.http.get("/system/health").json()["deployment_id"])
+        runner = stack.enter_context(playwright.sync_playwright())
+        browser = runner.chromium.launch(executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"])
+        stack.callback(browser.close)
+        page = browser.new_page()
+        expect = playwright.expect
+        preview = page.get_by_role("button", name="预览配置")
+        register = page.get_by_role("button", name="仅登记作品")
+        submit = page.get_by_role("button", name="提交上传任务")
+
+        def open_form():
+            page.goto(env.url + "/works")
+            page.get_by_role("button", name="登记本机作品").click()
+            page.get_by_label("素材根目录").fill(str(directory))
+
+        open_form()
+        with page.expect_response(lambda reply: reply.url.endswith("/preview")) as preview_reply:
+            preview.click()
+        assert preview_reply.value.status == 200, preview_reply.value.text()
+        assert preview_reply.value.url.endswith("/api/v1/dashboard/works/preview")
+        assert preview_reply.value.request.headers["x-upload-platform-deployment"] == deployment
+        expect(page.get_by_text("可先登记作品。", exact=False)).to_be_visible()
+        expect(register).to_be_enabled()
+        expect(submit).to_be_disabled()
+        assert env.http.get("/works").json()["items"] == []
+        with page.expect_response(lambda reply: reply.url.endswith("/dashboard/works")) as saved:
+            register.click()
+        assert saved.value.status == 201
+        assert saved.value.request.headers["x-upload-platform-deployment"] == deployment
+        page.get_by_role("link", name="查看作品", exact=True).click()
+        expect(page.get_by_role("heading", name="登记信息")).to_be_visible()
+        assert page.url.endswith("/works/" + work_id)
+        assert [row["id"] for row in env.http.get("/works").json()["items"]] == [work_id]
+        assert env.http.get("/tasks").json()["items"] == []
+        pending_keys = page.evaluate(
+            "Object.keys(localStorage).filter(key => key.startsWith('upload-platform.submission.v1.'))"
+        )
+        assert pending_keys == []
+
+        target["enabled"] = True
+        save_manifest(directory, manifest)
+        open_form()
+        preview.click()
+        expect(submit).to_be_enabled()
+        submit.click()
+        expect(page.get_by_text("已受理 1 个任务")).to_be_visible()
+        (task,) = env.http.get("/tasks").json()["items"]
+        assert task["work_id"] == work_id
+
+
 def test_works_recovers_dropped_receipt_after_reload_and_navigation(tmp_path, work_factory):
     playwright = pytest.importorskip("playwright.sync_api")
     assert (DIST / "index.html").is_file(), "build web/dist before running the browser test"
@@ -538,3 +608,96 @@ def test_works_recovers_dropped_receipt_after_reload_and_navigation(tmp_path, wo
             browser.close()
     finally:
         environment.close()
+
+
+@pytest.mark.parametrize("entry", ["/works", "/embed/app/works"], ids=["standalone", "embedded"])
+def test_works_restores_only_current_deployment(tmp_path, work_factory, entry):
+    from test_windows_package import launch
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+    env = Environment(tmp_path)
+    env.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    env.env["UPLOAD_PLATFORM_DASHBOARD_DIR"] = str(DIST)
+    bundle = os.getenv("UPLOAD_PLATFORM_TEST_EMBED_BUNDLE")
+    directory_a, manifest_a = work_factory()
+    directory_b, manifest_b = work_factory()
+
+    @contextmanager
+    def workspace(name):
+        data = tmp_path / name
+        with ExitStack() as server:
+            if bundle:
+                log = tmp_path / f"{name}-{uuid4().hex[:8]}.log"
+                server.enter_context(launch(Path(bundle), "server", env.env, log, data))
+            else:
+                env.env["UPLOAD_PLATFORM_DATA_DIR"] = str(data)
+                process = env.start("server")
+                server.callback(process.wait, timeout=10)
+                server.callback(process.terminate)
+            deployment = wait_until(lambda: env.http.get("/system/health").json()["deployment_id"])
+            query = "?deployment=" + deployment if entry.startswith("/embed/") else ""
+            yield env.url + entry + query
+
+    with ExitStack() as stack:
+        stack.callback(env.close)
+        runner = stack.enter_context(playwright.sync_playwright())
+        browser = runner.chromium.launch(executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"])
+        stack.callback(browser.close)
+        page = browser.new_page()
+        lookup = page.get_by_role("button", name="查回原请求")
+        directory = page.get_by_label("素材根目录")
+
+        def submit(path):
+            directory.fill(str(path))
+            page.get_by_role("button", name="预览配置").click()
+            page.get_by_role("button", name="提交上传任务").click()
+
+        def drop_receipt(route):
+            response = route.fetch()
+            assert response.status == 201
+            route.abort("connectionreset")
+
+        with workspace("a") as address:
+            page.goto(address)
+            page.get_by_role("button", name="登记本机作品").click()
+            page.route("**/api/v1/submissions", drop_receipt, times=1)
+            submit(directory_a)
+            expect(lookup).to_be_visible()
+            (original,) = env.http.get("/tasks").json()["items"]
+            assert original["work_id"] == manifest_a["work"]["id"]
+
+        with workspace("b") as address:
+            page.goto(address)
+            expect(page.get_by_text("还没有登记作品")).to_be_visible()
+            expect(lookup).to_have_count(0)
+            page.get_by_role("button", name="登记本机作品").click()
+            # Keep a second pending key without creating a task in B.
+            page.route("**/api/v1/submissions", lambda route: route.abort(), times=1)
+            submit(directory_b)
+            expect(lookup).to_be_visible()
+            page.reload()
+            expect(page.get_by_text("待核对作品 " + manifest_b["work"]["id"][:8])).to_be_visible()
+            page.get_by_role("button", name="结束本次操作").click()
+            expect(directory).to_be_enabled()
+            submit(directory_b)
+            expect(page.get_by_text("已受理 1 个任务")).to_be_visible()
+            expect(lookup).to_have_count(0)
+            (other,) = env.http.get("/tasks").json()["items"]
+            assert other["work_id"] == manifest_b["work"]["id"]
+
+        with workspace("a") as address:
+            if entry == "/works":
+                page.route("**/api/v1/system/health", lambda route: route.abort(), times=1)
+                page.goto(address)
+                expect(page.get_by_role("alert")).to_contain_text("请刷新作品页")
+                expect(lookup).to_have_count(0)
+            page.goto(address)
+            expect(page.get_by_text("待核对作品 " + manifest_a["work"]["id"][:8])).to_be_visible()
+            lookup.click()
+            expect(page.get_by_role("link", name="查看任务")).to_have_attribute(
+                "href", address.replace("/works", "/tasks/" + original["id"]).removeprefix(env.url)
+            )
+            expect(lookup).to_have_count(0)
+            (recovered,) = env.http.get("/tasks").json()["items"]
+            assert recovered["id"] == original["id"]

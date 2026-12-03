@@ -67,6 +67,10 @@ class SubmissionPreview(StrictModel):
     warnings: list[str]
 
 
+class WorkPreview(SubmissionPreview):
+    has_enabled_targets: bool
+
+
 class SubmissionReceipt(StrictModel):
     work_id: str
     task_ids: list[str]
@@ -139,10 +143,10 @@ class UnifiedSubmissions:
         self.lock = Lock()
         self.previews = OrderedDict()
 
-    def prepare(self, paths, expected=None):
+    def prepare(self, paths, expected=None, *, for_registration=False):
         manifest, root, revision = read_submission_manifest(paths, expected)
         prepared = self.service.prepare_work(root, manifest, fixed_root=True)
-        if not prepared["expanded"]:
+        if not for_registration and not prepared["expanded"]:
             raise Problem("no_targets", "没有启用的上传目标")
         return {
             **prepared,
@@ -150,8 +154,8 @@ class UnifiedSubmissions:
             "config_version": revision,
         }
 
-    def preview(self, paths):
-        prepared = self.prepare(paths)
+    def preview(self, paths, *, for_registration=False):
+        prepared = self.prepare(paths, for_registration=for_registration)
         identifier = uid()
         revision = prepared["config_version"]
         with self.lock:
@@ -159,7 +163,7 @@ class UnifiedSubmissions:
             self.previews[identifier] = Preview(paths, revision, expires)
             if len(self.previews) > PREVIEW_LIMIT:
                 self.previews.popitem(last=False)
-        return {
+        response = {
             "preview_id": identifier,
             "work_id": prepared["manifest"]["work"]["id"],
             "config_version": revision,
@@ -167,17 +171,20 @@ class UnifiedSubmissions:
             "warnings": [],
             "expires_at": utc(expires),
         }
+        if for_registration:
+            response["has_enabled_targets"] = bool(prepared["expanded"])
+        return response
 
-    def manual(self, request):
+    def manual(self, request, *, for_registration=False):
         with self.lock:
             preview = self.previews.get(str(request.preview_id))
         if preview is None or preview.expires <= self.service.clock():
             raise Problem("preview_expired", "预览已失效，请重新预览", 409)
-        return self.prepare(preview.paths, preview.version)
+        return self.prepare(preview.paths, preview.version, for_registration=for_registration)
 
     def register(self, key, request):
         def prepare():
-            value = self.manual(request)
+            value = self.manual(request, for_registration=True)
             value["source"] = (
                 request.source.model_dump() if request.source else {"application": "local_import"}
             )

@@ -132,7 +132,7 @@ upload-platform schedule run <run-id>
 
 ## 请求重放与人工处置
 
-修改命令先可靠保存 `requests/<request-id>.json`，再发送 HTTP。响应丢失时用 `upload-platform request resume <request-id>`，保持原 Key、路由和正文，不重新读取已修改/移走的 manifest；分别显示原操作响应和当前任务。日志保存失败不发送，服务不可达不退回直接写库。退出码 0 表示命令成功，2 表示校验/状态冲突或本地输入错误，3 表示服务/请求日志不可用。上传结果须看任务状态及回执。
+修改命令只有在可靠保存 `requests/<request-id>.json` 后才发送 HTTP，服务不可达时 CLI 会报错退出。发送中断或响应丢失时，运行 `upload-platform request resume <request-id>`，CLI 会用原键、原路由和原正文重发，显示原操作响应及当前任务。服务已受理时，即使清单移走也可查回。外置清单尚未受理时，服务会读取日志指定的文件并核对预览版本和登记位置。服务重启后仍可继续。收到 `version_conflict` 时，重新预览并确认新位置或新版本，再发起新请求。退出码 0 表示命令成功，2 表示校验、状态冲突或本地输入错误，3 表示服务或请求日志不可用。上传结果须看任务状态及回执。
 
 UNCERTAIN 先查详情、events、attempts。Fake 的 `observation.json` 是模拟观察记录；详情的 evidence_ref 为 `fake://<execution-id>/observation`。只有依据可查、身份/结论匹配且旧执行确认退出才可终结：
 

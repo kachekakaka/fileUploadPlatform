@@ -220,8 +220,11 @@ def test_no_targets_registered_but_not_submitted(service, work_factory, database
 
 
 @pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize(
+    "change", [{"status": "INACTIVE"}, {"enabled": False}], ids=["inactive", "manual"]
+)
 def test_account_deactivated_between_preparation_and_commit(
-    service, work_factory, database, selected
+    service, work_factory, database, selected, change
 ):
     directory, manifest = work_factory()
     backup_id = uid()
@@ -239,9 +242,7 @@ def test_account_deactivated_between_preparation_and_commit(
     manifest["upload_units"][0]["targets"].append({"account": "backup", "enabled": selected})
     prepared = service.prepare_work(str(directory), manifest)
     with database.transaction() as conn:
-        conn.execute(
-            update(db.accounts).where(db.accounts.c.id == backup_id).values(status="INACTIVE")
-        )
+        conn.execute(update(db.accounts).where(db.accounts.c.id == backup_id).values(**change))
     if selected:
         with pytest.raises(Problem, match="账号已停用"), database.transaction() as conn:
             service.submit_prepared(conn, prepared, Submission())

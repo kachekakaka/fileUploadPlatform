@@ -7146,11 +7146,50 @@
                 "type": "null"
               }
             ]
+          },
+          "manifest_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Path"
+          },
+          "asset_root": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Root"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "title": "Submission"
+        "title": "Submission",
+        "description": "管理提交可使用内联 manifest，或同时提供 manifest_path、asset_root 和 expected_version 核验已登记的文件。"
       },
       "SubmissionPaths": {
         "properties": {

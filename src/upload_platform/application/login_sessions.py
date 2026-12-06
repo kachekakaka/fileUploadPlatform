@@ -650,23 +650,24 @@ class LoginSessions:
             if operation["status"] != "WAITING":
                 self._recover(operation)
                 return
-            while operation["waiting_for_executions"]:
+            while True:
                 if (
                     self.stopping.is_set()
                     or operation["execution"]["login_session"]["cancel_requested"]
                 ):
-                    break
+                    self._unstarted(identifier, generation)
+                    self._finish(identifier, generation)
+                    return
+                if not operation["waiting_for_executions"]:
+                    try:
+                        _, started = self.accounts.start(identifier, uid())
+                        break
+                    except Problem as exc:
+                        if exc.code != "maintenance_waiting":
+                            raise
                 self._set(identifier, generation, phase="waiting_for_executions")
                 self.stopping.wait(0.2)
                 operation = self._operation(identifier)
-            if (
-                self.stopping.is_set()
-                or operation["execution"]["login_session"]["cancel_requested"]
-            ):
-                self._unstarted(identifier, generation)
-                self._finish(identifier, generation)
-                return
-            _, started = self.accounts.start(identifier, uid())
             owned = True
             self._set(identifier, generation, phase="starting", owner=self.owner, owner_active=True)
 

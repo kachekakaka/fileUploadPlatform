@@ -152,7 +152,9 @@ upload-platform task status <task-id>
 
 ## 日志和故障记录
 
-查询请求中断时，使用 CLI 返回的 `request_id` 执行 `request resume`，核验原查询进程退出并读取其持久结果；不要新开查询来掩盖未结束的查询占用。登录等待阶段通过只读状态查询等待，不每秒生成新的维护启动请求。
+查询请求中断时，API 或 Worker 重启会自动收尾已有退出证明的查询。同账号可在校验通过后继续领任务。结果文件缺失或无效时，查询记录显示 `query_invalid_or_unavailable`，保留上次可靠的审核结果。若尚无退出证明，可用 CLI 返回的 `request_id` 执行 `request resume`，核验原查询进程。登录维护可通过只读状态查询查看等待原因。
+
+任务显示 `engine_invalid_executable_format:193` 或 `engine_invalid_executable_format:216` 时，Windows 已拒绝创建本次上传引擎进程。任务和账号名额已经释放。更换为兼容的引擎并重启使用该配置的进程后，运行 `upload-platform task reupload <原任务编号>` 显式重投。新任务关联原任务，原失败记录可继续查询。
 
 Core 的执行目录、维护目录、查询目录分别保存结构化结果和进程身份。引擎原始 stderr 可能含第三方诊断，因此非交互运行只保存“收到 stderr”的有界标记并持续排空；具体错误取结构化错误码。终端模式二维码直接显示于用户终端；机器模式由专用 PNG 接口提供，不写入这些日志。保留失败现场，不以删除执行目录、旧凭据或旧库来恢复任务。
 

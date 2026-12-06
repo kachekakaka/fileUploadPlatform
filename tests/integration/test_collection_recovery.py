@@ -1,19 +1,26 @@
 import multiprocessing
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 
+import httpx
 import pytest
 from sqlalchemy import select, update
 
-from conftest import save_manifest
+from conftest import live_api, save_manifest
 from test_bilibili_real_engine import (
     real_bilibili as real_bilibili,
     bilibili_work as bilibili_work,
     ordinary_api as ordinary_api,
     post,
 )
-from upload_platform.application.contracts import ResolutionRequest, CollectionCandidate
+from upload_platform.application.contracts import (
+    ResolutionRequest,
+    CollectionCandidate,
+    Registration,
+    Submission,
+)
 from upload_platform.application.remote_queries import RemoteQueries
 from upload_platform.application.submissions import version
 from upload_platform.domain.core import uid
@@ -60,6 +67,121 @@ def run_until_stopped(config, stop):
         Worker(database, stop=stop).run()
     finally:
         database.close()
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["relogin", "add-same-mid"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["continue", "cancel"])
+def test_browser_login_waits_for_collection(
+    real_bilibili, bilibili_work, work_factory, known, cancel
+):
+    chrome = os.getenv("UPLOAD_PLATFORM_TEST_CHROME")
+    if not chrome:
+        pytest.skip("requires Chrome")
+    from playwright.sync_api import sync_playwright, expect
+
+    service, (_, remote, _) = real_bilibili
+    database = service.database
+    remote.update(seasons=[(7, "验收合集")], separate_archives=True)
+    entered, release = Event(), Event()
+
+    class PausedRead(EngineCollection):
+        def __call__(self, action, job, **kwargs):
+            if action == "find":
+                entered.set()
+                assert release.wait(60)
+            return super().__call__(action, job, **kwargs)
+
+    with (
+        live_api(service) as origin,
+        httpx.Client(
+            base_url=origin, trust_env=False, headers={"X-Upload-Platform-Client": "cli-v1"}
+        ) as api,
+        sync_playwright() as playwright,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        accepted, _, _ = enqueue(bilibili_work, api)
+        (task_id,) = accepted["task_ids"]
+        store = ExecutionStore(database)
+        store.register()
+        Supervisor(store).execute(store.claim())
+        original = service.task(task_id)
+        assert original["status"] == "SUCCEEDED"
+        account_id = original["account_id"]
+        with database.read() as conn:
+            before = db.get(conn, db.accounts, account_id)
+        browser = playwright.chromium.launch(executable_path=chrome)
+        page = browser.new_page()
+        collection = pool.submit(CollectionWorker(database, PausedRead).tick)
+        try:
+            assert entered.wait(15)
+            page.goto(origin + "/accounts")
+            page.get_by_role(
+                "button", name="重新登录" if known else "添加 Bilibili 账号", exact=True
+            ).click()
+            with page.expect_response(
+                lambda r: r.url.endswith("/account-login-sessions") and r.request.method == "POST"
+            ) as response:
+                page.get_by_role(
+                    "button", name="为选中账号开始扫码" if known else "开始扫码", exact=True
+                ).click()
+            assert response.value.status == 202
+            session = response.value.json()["session_id"]
+            expect(
+                page.get_by_text("等待正在执行的任务" if known else "等待账号可用", exact=True)
+            ).to_be_visible(timeout=20000)
+            with database.read() as conn:
+                assert db.get(conn, db.accounts, account_id) == before
+                assert conn.scalar(
+                    select(db.collection_jobs.c.owner).where(
+                        db.collection_jobs.c.task_id == task_id
+                    )
+                )
+                assert (
+                    conn.scalar(
+                        select(db.account_blocks.c.owner).where(
+                            db.account_blocks.c.account_id == account_id
+                        )
+                    )
+                    == session
+                )
+            directory, manifest = work_factory()
+            service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+            another = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"][0]
+            claimed = store.claim()
+            assert claimed["task_id"] == another["task_id"]
+            assert service.task(claimed["task_id"])["account_id"] != account_id
+            Supervisor(store).execute(claimed)
+            assert service.task(claimed["task_id"])["status"] == "SUCCEEDED"
+            if cancel:
+                page.get_by_role("button", name="取消扫码", exact=True).click()
+                expect(page.get_by_text("已取消", exact=True)).to_be_visible(timeout=20000)
+            release.set()
+            collection.result(timeout=20)
+            if not cancel:
+                expect(page.get_by_text("登录完成", exact=True)).to_be_visible(timeout=20000)
+            done = api.get("/api/v1/account-login-sessions/" + session).json()
+            assert done["outcome"] == ("cancelled" if cancel else "succeeded")
+            assert service.task(task_id)["collection"]["state"] == "joined"
+            with database.read() as conn:
+                after = db.get(conn, db.accounts, account_id)
+                assert after["version"] == before["version"] + (0 if cancel else 1)
+                assert (after["credential_reference"] == before["credential_reference"]) == cancel
+                assert (
+                    db.many(
+                        conn,
+                        select(db.account_blocks).where(
+                            db.account_blocks.c.account_id == account_id
+                        ),
+                    )
+                    == []
+                )
+                operations = db.many(conn, select(db.account_maintenance))
+                assert [op["id"] for op in operations if op["execution"].get("login_session")] == [
+                    session
+                ]
+        finally:
+            release.set()
+            browser.close()
 
 
 @pytest.mark.parametrize("lose_reply", [False, True])

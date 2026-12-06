@@ -5,6 +5,11 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from upload_platform.domain.core import timestamp, utc
+from upload_platform.infrastructure.files import lexical_root
+
+
+Version = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+LocalPath = Annotated[str, Field(min_length=1, max_length=32767)]
 
 
 class StrictModel(BaseModel):
@@ -232,12 +237,22 @@ class Registration(StrictModel):
 
 
 class Submission(StrictModel):
+    """管理提交可使用内联 manifest，或同时提供 manifest_path、asset_root 和 expected_version 核验已登记的文件。"""
+
     execution_type: Literal["immediate", "scheduled"] = "immediate"
     scheduled_at: str | None = None
     max_lateness_seconds: int = Field(default=86400, ge=0)
     retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
     directory: str | None = None
     manifest: Manifest | None = None
+    manifest_path: LocalPath | None = None
+    asset_root: LocalPath | None = None
+    expected_version: Version | None = None
+
+    @field_validator("manifest_path", "asset_root")
+    @classmethod
+    def normalize_path(cls, value):
+        return lexical_root(value) if value is not None else None
 
     @model_validator(mode="after")
     def execution(self):
@@ -252,6 +267,10 @@ class Submission(StrictModel):
             raise ValueError("立即任务不能提供定时时间或迟到配置")
         if self.directory is not None and self.manifest is None:
             raise ValueError("提供 directory 时必须同时提供 manifest")
+        binding = (self.manifest_path, self.asset_root, self.expected_version)
+        if any(value is not None for value in binding):
+            if None in binding or self.manifest is not None:
+                raise ValueError("清单路径、素材根及预期版本须一并提供，并与内联清单分开使用")
         return self
 
 

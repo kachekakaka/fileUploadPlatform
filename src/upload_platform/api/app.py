@@ -71,6 +71,7 @@ def create_app(config=None, database=None, service=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.deployment_id = database.initialize()
+        await asyncio.to_thread(remote_queries.recover_exited)
         accounts.recover_observers()
         login_sessions.start()
         try:
@@ -464,7 +465,7 @@ def create_app(config=None, database=None, service=None):
 
     @app.get(prefix + "/tasks/{task_id}/events/stream")
     async def stream(task_id: str, request: Request, after_sequence: int = Query(0, ge=0)):
-        service.task(task_id)
+        await asyncio.to_thread(service.task, task_id)
         try:
             after = int(request.headers.get("last-event-id", after_sequence))
             if after < 0:
@@ -472,24 +473,32 @@ def create_app(config=None, database=None, service=None):
         except ValueError as exc:
             raise Problem("invalid_cursor", "Last-Event-ID 必须为非负整数") from exc
 
+        def mark_published(delivered):
+            with database.transaction() as conn:
+                conn.execute(
+                    update(db.outbox)
+                    .where(db.outbox.c.event_id.in_(delivered), db.outbox.c.published_at.is_(None))
+                    .values(published_at=now())
+                )
+
         async def generate():
             nonlocal after
             stopping = getattr(app.state, "portable_stopping", None)
             while not (stopping and stopping.is_set()) and not await request.is_disconnected():
                 page = await asyncio.to_thread(service.event_page, task_id, after, 200)
-                for item in page["items"]:
-                    yield f"id: {item['sequence']}\nevent: task\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
-                    after = item["sequence"]
-                    # Replay always reads durable events; this marker is advisory delivery progress.
-                    with database.transaction() as conn:
-                        conn.execute(
-                            update(db.outbox)
-                            .where(db.outbox.c.event_id == item["id"])
-                            .values(published_at=now())
-                        )
                 if not page["items"]:
                     yield ": keepalive\n\n"
                     await asyncio.sleep(0.5)
+                    continue
+                delivered = []
+                try:
+                    for item in page["items"]:
+                        yield f"id: {item['sequence']}\nevent: task\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                        after = item["sequence"]
+                        delivered.append(item["id"])
+                finally:
+                    if delivered:
+                        await asyncio.to_thread(mark_published, delivered)
 
         return StreamingResponse(
             generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}

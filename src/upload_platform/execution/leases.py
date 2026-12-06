@@ -1,6 +1,6 @@
 import os
 
-from sqlalchemy import select, insert, update
+from sqlalchemy import func, insert, select, tuple_, update
 
 from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
@@ -53,26 +53,82 @@ class ExecutionStore:
             )
         return generation
 
+    def claim_candidates(self, conn, at):
+        t = db.tasks.c
+        order = (t.next_attempt_at, t.created_at, t.id)
+        batch_size = 64
+        b18 = func.json_type(t.snapshot, "$.b18_run_id")
+        scoped = (
+            self.config.bilibili is not None and self.config.bilibili.b18_allowlist_file is not None
+        )
+        query = (
+            select(
+                *order,
+                t.status,
+                t.version,
+                t.current_attempt_id,
+                t.account_id,
+                t.cancel_requested_at,
+                t.attempt_count,
+                t.execution_type,
+                t.scheduled_at,
+                t.max_lateness_seconds,
+                t.retry_policy["max_attempts"].as_integer().label("max_attempts"),
+            )
+            .where(
+                t.status.in_(["QUEUED", "RETRY_WAIT"]),
+                t.next_attempt_at <= at,
+                t.scheduled_at <= at,
+                b18.is_not(None) if scoped else b18.is_(None),
+            )
+            .order_by(*order)
+            .limit(batch_size)
+        )
+        page = query
+        while True:
+            rows = db.many(conn, page)
+            yield from rows
+            if len(rows) < batch_size:
+                return
+            last = rows[-1]
+            page = query.where(
+                tuple_(*order) > (last["next_attempt_at"], last["created_at"], last["id"])
+            )
+
+    @staticmethod
+    def available_account_slot(conn, account_id):
+        account = db.get(conn, db.accounts, account_id)
+        if account["status"] != "ACTIVE" or not account["enabled"]:
+            return None
+        if conn.scalar(
+            select(db.collection_jobs.c.id)
+            .where(
+                db.collection_jobs.c.account_id == account_id,
+                db.collection_jobs.c.owner.is_not(None),
+            )
+            .limit(1)
+        ) or conn.scalar(
+            select(db.account_blocks.c.id)
+            .where(db.account_blocks.c.account_id == account_id)
+            .limit(1)
+        ):
+            return None
+        occupied = set(
+            conn.scalars(
+                select(db.leases.c.slot).where(
+                    db.leases.c.scope == "account:" + account_id, db.leases.c.released_at.is_(None)
+                )
+            )
+        )
+        return next(
+            (slot for slot in range(account["concurrency_limit"]) if slot not in occupied), None
+        )
+
     def claim(self):
         with self.database.transaction() as conn:
             at = self.clock()
-            candidates = db.many(
-                conn,
-                select(db.tasks)
-                .where(
-                    db.tasks.c.status.in_(["QUEUED", "RETRY_WAIT"]),
-                    db.tasks.c.next_attempt_at <= at,
-                    db.tasks.c.scheduled_at <= at,
-                )
-                .order_by(db.tasks.c.next_attempt_at, db.tasks.c.created_at, db.tasks.c.id),
-            )
-            scoped_worker = (
-                self.config.bilibili is not None
-                and self.config.bilibili.b18_allowlist_file is not None
-            )
-            for task in candidates:
-                if scoped_worker != ("b18_run_id" in task["snapshot"]):
-                    continue
+            slots = {}
+            for task in self.claim_candidates(conn, at):
                 if task["cancel_requested_at"] is not None:
                     task_state(conn, task, "CANCELLED", at)
                     continue
@@ -84,41 +140,15 @@ class ExecutionStore:
                 ):
                     task_state(conn, task, "EXPIRED", at)
                     continue
-                if task["attempt_count"] >= task["retry_policy"]["max_attempts"]:
+                if task["attempt_count"] >= task["max_attempts"]:
                     continue
-                account = db.get(conn, db.accounts, task["account_id"])
-                if db.one(
-                    conn,
-                    select(db.collection_jobs.c.id).where(
-                        db.collection_jobs.c.account_id == account["id"],
-                        db.collection_jobs.c.owner.is_not(None),
-                    ),
-                ):
-                    continue
-                if (
-                    account["status"] != "ACTIVE"
-                    or not account["enabled"]
-                    or db.one(
-                        conn,
-                        select(db.account_blocks).where(
-                            db.account_blocks.c.account_id == account["id"]
-                        ),
-                    )
-                ):
-                    continue
-                account_scope, task_scope = "account:" + account["id"], "task:" + task["id"]
-                occupied = set(
-                    conn.execute(
-                        select(db.leases.c.slot).where(
-                            db.leases.c.scope == account_scope, db.leases.c.released_at.is_(None)
-                        )
-                    ).scalars()
-                )
-                slot = next(
-                    (s for s in range(account["concurrency_limit"]) if s not in occupied), None
-                )
+                account_id = task["account_id"]
+                if account_id not in slots:
+                    slots[account_id] = self.available_account_slot(conn, account_id)
+                slot = slots[account_id]
                 if slot is None:
                     continue
+                account_scope, task_scope = "account:" + account_id, "task:" + task["id"]
                 if db.one(
                     conn,
                     select(db.leases).where(
@@ -496,8 +526,22 @@ class ExecutionStore:
             task, attempt = self.owned(conn, original, recovery)
             bilibili = task["snapshot"]["target"]["platform"] == "bilibili"
             authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
+            evidence = {}
             if bilibili:
-                if attempt["execution"] and not attempt["exit_confirmed"]:
+                if proof == "create_process_rejected":
+                    if (
+                        recovery
+                        or attempt["phase"] != "execution_intent"
+                        or authorized is not None
+                        or attempt["execution"].get("pid") is not None
+                        or outcome != "permanent"
+                        or result is not None
+                    ):
+                        raise Problem("unsafe_outcome", "进程未创建的证据与当前尝试不符", 409)
+                    evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
+                    if task["cancel_requested_at"] is not None:
+                        outcome = "cancelled"
+                elif attempt["execution"] and not attempt["exit_confirmed"]:
                     raise Problem("exit_unconfirmed", "必须独立确认引擎进程树退出", 409)
                 if authorized is not None and (
                     outcome == "cancelled"
@@ -580,6 +624,7 @@ class ExecutionStore:
                     ended_at=at,
                     result=result,
                     error=error,
+                    **evidence,
                 )
             )
             conn.execute(

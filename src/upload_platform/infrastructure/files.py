@@ -181,7 +181,8 @@ def prepare(directory, *, ready=False):
         work = value.setdefault("work", {})
         if not isinstance(work, dict):
             raise Problem("invalid_manifest", "work 必须为对象")
-        if "id" in work:
+        needs_write = "id" not in work
+        if not needs_write:
             try:
                 UUID(work["id"])
             except (ValueError, TypeError, AttributeError) as exc:
@@ -191,9 +192,11 @@ def prepare(directory, *, ready=False):
         if ready:
             from upload_platform.application.manifest import validate_manifest
 
+            needs_write = needs_write or work.get("ready") is not True
             work["ready"] = True
             validate_manifest(str(directory), value)
-        atomic_write(path, yaml.safe_dump(value, allow_unicode=True, sort_keys=False))
+        if needs_write:
+            atomic_write(path, yaml.safe_dump(value, allow_unicode=True, sort_keys=False))
         return value
     finally:
         os.close(fd)

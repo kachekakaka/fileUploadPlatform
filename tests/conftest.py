@@ -1,6 +1,11 @@
 from copy import deepcopy
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 import os
+import socket
+from threading import Thread
+import time
 
 import pytest
 import yaml
@@ -135,6 +140,35 @@ def save_manifest(directory, manifest):
     (directory / "upload.yaml").write_text(
         yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+
+
+@contextmanager
+def live_api(service):
+    import uvicorn
+    from upload_platform.api.app import create_app
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        config = replace(
+            service.database.config,
+            api_url=origin,
+            dashboard_dir=Path(__file__).resolve().parents[1] / "web/dist",
+        )
+        app = create_app(config, service.database, service)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", proxy_headers=False))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.started
+            yield origin
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive()
 
 
 @pytest.fixture

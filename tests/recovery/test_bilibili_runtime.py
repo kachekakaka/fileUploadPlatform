@@ -11,13 +11,19 @@ from sqlalchemy import insert, select
 
 from conftest import save_manifest
 from upload_platform.adapters.bilibili.config import EngineConfig
-from upload_platform.application.accounts import Accounts, MaintenanceRequest
+from upload_platform.application.accounts import AccountEnabled, Accounts, MaintenanceRequest
 from upload_platform.application.contracts import Registration, Submission, Empty
 from upload_platform.application.service import Service
+from upload_platform.application.submissions import (
+    ManualSubmission,
+    SubmissionPaths,
+    UnifiedSubmissions,
+)
 from upload_platform.domain.core import Problem, uid
 from upload_platform.execution.leases import ExecutionStore
 from upload_platform.execution.runtime import Supervisor
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.files import read_manifest
 from test_process_crashes import wait_until
 
 
@@ -107,6 +113,49 @@ def test_bilibili_result_is_real_receipt_with_handoff(setup_bilibili):
         assert saved["exit_confirmed"]
         assert receipt["fake"] is False and receipt["evidence"]["aid"] == 123
         assert db.many(conn, select(db.leases).where(db.leases.c.released_at.is_(None))) == []
+
+
+@pytest.mark.parametrize("after_prepare", [False, True])
+def test_bound_submission_rechecks_disabled_account_before_acceptance(
+    setup_bilibili, tmp_path, monkeypatch, after_prepare
+):
+    database, service, _, task_id, _ = setup_bilibili
+    task = service.task(task_id)
+    root = Path(task["snapshot"]["directory"])
+    manifest = read_manifest(root)
+    work_id = manifest["work"]["id"] = uid()
+    config_dir = tmp_path / "external-config"
+    config_dir.mkdir()
+    save_manifest(config_dir, manifest)
+    paths = SubmissionPaths(asset_root=str(root), manifest_path=str(config_dir / "upload.yaml"))
+    panel = UnifiedSubmissions(service)
+    preview = panel.preview(paths, for_registration=True)
+    panel.register(uid(), ManualSubmission(preview_id=preview["preview_id"]))
+    body = Submission(
+        **paths.model_dump(), expected_version=service.preview(work_id)["config_version"]
+    )
+
+    def disable():
+        Accounts(service).enabled(task["account_id"], uid(), AccountEnabled(enabled=False))
+
+    if after_prepare:
+        prepare = service.current_description
+
+        def disable_after_read(*args):
+            result = prepare(*args)
+            disable()
+            return result
+
+        monkeypatch.setattr(service, "current_description", disable_after_read)
+    else:
+        disable()
+    key = uid()
+    with pytest.raises(Problem) as rejected:
+        service.submit(work_id, key, body)
+    assert (rejected.value.status, rejected.value.code) == (409, "invalid_account")
+    with database.read() as conn:
+        assert db.one(conn, select(db.tasks).where(db.tasks.c.work_id == work_id)) is None
+        assert db.one(conn, select(db.idempotency).where(db.idempotency.c.key == key)) is None
 
 
 def test_handoff_rejects_cancel_and_outlives_fake_timeout(setup_bilibili, tmp_path):

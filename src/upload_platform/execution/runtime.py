@@ -288,8 +288,11 @@ class Worker:
         self.database.initialize()
         self.store.register()
         from upload_platform.application.accounts import Accounts
+        from upload_platform.application.remote_queries import RemoteQueries
 
-        accounts = Accounts(Service(self.database))
+        service = Service(self.database)
+        RemoteQueries(service).recover_exited()
+        accounts = Accounts(service)
         accounts.startup_validate()
         accounts.recover_observers()
 

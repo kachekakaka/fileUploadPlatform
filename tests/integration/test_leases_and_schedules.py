@@ -1,7 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from copy import deepcopy
+from statistics import median
+from time import perf_counter_ns
 
 import pytest
-from sqlalchemy import select, insert, func
+from sqlalchemy import select, insert, func, update, event
 from sqlalchemy.exc import OperationalError, IntegrityError
 
 from conftest import save_manifest
@@ -13,6 +17,7 @@ from upload_platform.application.contracts import (
     SchedulePatch,
 )
 from upload_platform.domain.core import Problem, uid, utc
+from upload_platform.application.submissions import AutomaticSubmission, UnifiedSubmissions, version
 from upload_platform.execution.leases import ExecutionStore
 from upload_platform.infrastructure import database as db
 from upload_platform.scheduling.runtime import Scheduler, ScheduleService
@@ -194,6 +199,293 @@ def make_schedule(service, parent, **kw):
             parent_directory=str(parent), kind="daily", local_time="00:00:01", timezone="UTC", **kw
         ),
     )[1]
+
+
+def test_occupied_account_claim_cost(database, clock, service, submit_work):
+    (store,) = workers(database, clock, 1)
+
+    def sample():
+        times = []
+        assert store.claim() is None  # Warm the statement cache before sampling.
+        for _ in range(9):
+            started = perf_counter_ns()
+            result = store.claim()
+            times.append((perf_counter_ns() - started) / 1_000_000)
+            assert result is None
+        return times
+
+    empty = sample()
+    submit_work()
+    held = store.claim()
+    assert held is not None
+    for _ in range(50):
+        submit_work()
+    full = sample()
+    counts = Counter()
+
+    def count_reads(conn, cursor, statement, params, context, many):
+        words = statement.lower().split()
+        if words[0] == "select":
+            counts[words[words.index("from") + 1]] += 1
+
+    event.listen(database.engine, "before_cursor_execute", count_reads)
+    try:
+        assert store.claim() is None
+    finally:
+        event.remove(database.engine, "before_cursor_execute", count_reads)
+    print(
+        "CLAIM empty_ms",
+        empty,
+        "occupied_ms",
+        full,
+        "medians_ms",
+        median(empty),
+        median(full),
+        "SELECT",
+        dict(counts),
+    )
+    for table in (db.accounts, db.collection_jobs, db.account_blocks, db.leases):
+        assert counts[table.name] == 1
+    store.finish(held, "permanent", proof="no_execution_intent")
+    assert store.claim() is not None
+
+
+def test_claim_reaches_later_account_and_settles_blocked_queue(
+    database, clock, service, submit_work, work_factory
+):
+    (store,) = workers(database, clock, 1)
+    submit_work()
+    held = store.claim()
+    directory, manifest = work_factory()
+    unit = manifest["upload_units"][0]
+    manifest["upload_units"] = [{**unit, "id": f"unit-{i}"} for i in range(90)]
+    save_manifest(directory, manifest)
+    service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+    queued = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"]
+    cancel, expire = [item["task_id"] for item in queued[-2:]]
+    with database.transaction() as conn:
+        conn.execute(
+            update(db.tasks).where(db.tasks.c.id == cancel).values(cancel_requested_at=clock())
+        )
+        conn.execute(
+            update(db.tasks)
+            .where(db.tasks.c.id == expire)
+            .values(execution_type="scheduled", scheduled_at=clock() - 3, max_lateness_seconds=1)
+        )
+        conn.execute(
+            insert(db.accounts).values(
+                id=uid(),
+                reference="available",
+                platform="fake",
+                display_name="Available",
+                status="ACTIVE",
+                concurrency_limit=1,
+            )
+        )
+    clock.value += 1
+    directory, manifest = work_factory()
+    manifest["upload_units"][0]["targets"][0]["account"] = "available"
+    save_manifest(directory, manifest)
+    service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+    available = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"][0][
+        "task_id"
+    ]
+    assert store.claim()["task_id"] == available
+    assert service.task(cancel)["status"] == "CANCELLED"
+    assert service.task(expire)["status"] == "EXPIRED"
+    store.finish(held, "permanent", proof="no_execution_intent")
+    assert store.claim()["task_id"] in {item["task_id"] for item in queued}
+
+
+def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_factory, tmp_path):
+    parent = tmp_path / "parent"
+    directory, manifest = work_factory(directory=parent / "work")
+    make_schedule(service, parent)
+    scheduler = Scheduler(service, "dispatcher")
+    clock.value += 2
+
+    def counts(conn):
+        return [
+            conn.scalar(select(func.count()).select_from(t))
+            for t in (db.tasks, db.assets, db.units, db.targets, db.unit_assets)
+        ]
+
+    history = []
+    for day in range(3):
+        scheduler.tick()
+        with database.read() as conn:
+            history.append(counts(conn))
+            (task,) = db.many(conn, select(db.tasks))
+            if day == 0:
+                original = task
+            assert task == original
+            bindings = db.many(conn, select(db.run_tasks))
+            assert len(bindings) == day + 1 and all(b["task_id"] == task["id"] for b in bindings)
+            assert sum(b["created"] for b in bindings) == 1
+        clock.value += 86400
+    print("DAILY tasks/assets/units/targets/unit_assets", history)
+    assert history == [[1, 4, 1, 1, 2]] * 3
+    with database.transaction() as conn:
+        conn.execute(
+            insert(db.accounts).values(
+                id=uid(),
+                reference="new-target",
+                platform="fake",
+                display_name="New",
+                status="ACTIVE",
+                concurrency_limit=1,
+            )
+        )
+    manifest["upload_units"][0]["targets"].append({"platform": "fake", "account": "new-target"})
+    save_manifest(directory, manifest)
+    scheduler.tick()
+    with database.read() as conn:
+        old, new = db.many(conn, select(db.tasks).order_by(db.tasks.c.created_at))
+        assert old == original and new["snapshot"]["target"]["account"] == "new-target"
+        last = db.one(conn, select(db.runs).order_by(db.runs.c.planned_at.desc()))
+        assert {
+            r["task_id"]: r["created"]
+            for r in db.many(conn, select(db.run_tasks).where(db.run_tasks.c.run_id == last["id"]))
+        } == {old["id"]: False, new["id"]: True}
+        after_mixed = counts(conn)
+    manifest["work"]["title"] = "Updated after acceptance"
+    save_manifest(directory, manifest)
+
+    def fail(point):
+        if point == "dispatch_before_commit":
+            raise RuntimeError("injected rollback after reused dispatch")
+
+    service.fault = fail
+    clock.value += 86400
+    scheduler.tick()
+    with database.read() as conn:
+        assert counts(conn) == after_mixed
+        assert len(db.many(conn, select(db.run_tasks))) == 5
+        assert (
+            db.get(conn, db.works, old["work_id"])["manifest"]["work"]["title"]
+            != manifest["work"]["title"]
+        )
+        assert db.one(conn, select(db.run_works).where(db.run_works.c.status == "ERROR"))
+    clock.value += 86400
+    service.fault = lambda _: None
+    scheduler.tick()
+    with database.read() as conn:
+        assert counts(conn) == after_mixed
+        assert (
+            db.get(conn, db.works, old["work_id"])["manifest"]["work"]["title"]
+            == manifest["work"]["title"]
+        )
+        assert db.get(conn, db.tasks, old["id"]) == original
+
+
+@pytest.mark.parametrize(
+    "change", [{"status": "INACTIVE"}, {"enabled": False}], ids=["inactive", "manual"]
+)
+def test_reused_dispatch_preserves_file_source_rechecks_account_and_rolls_back_mixed(
+    database,
+    clock,
+    service,
+    work_factory,
+    tmp_path,
+    monkeypatch,
+    change,
+):
+    parent = tmp_path / "scheduled"
+    directory, manifest = work_factory(directory=parent / "media")
+    path = tmp_path / "external" / "upload.yaml"
+    path.parent.mkdir()
+    path.write_bytes((directory / "upload.yaml").read_bytes())
+    accepted = UnifiedSubmissions(service).submit(
+        uid(),
+        AutomaticSubmission(
+            manifest_path=str(path),
+            asset_root=str(directory),
+            expected_version=version(path.read_bytes()),
+            source={"application": "fixture-submitter"},
+        ),
+    )[1]
+    (task_id,) = accepted["task_ids"]
+    original = service.task(task_id)
+    work_id = accepted["work_id"]
+    with database.read() as conn:
+        before = db.get(conn, db.works, work_id)
+
+    def sizes(conn):
+        return [
+            conn.scalar(select(func.count()).select_from(table))
+            for table in (
+                db.tasks,
+                db.ledgers,
+                db.assets,
+                db.units,
+                db.targets,
+                db.unit_assets,
+                db.task_assets,
+            )
+        ]
+
+    make_schedule(service, parent)
+    scheduler = Scheduler(service, "dispatcher")
+    clock.value += 2
+    scheduler.tick()
+    with database.read() as conn:
+        (reused,) = db.many(conn, select(db.run_tasks))
+        assert reused["task_id"] == task_id and not reused["created"]
+        saved = db.get(conn, db.works, work_id)
+        assert all(
+            saved[k] == before[k] for k in ("manifest_path", "config_version", "source", "root_id")
+        )
+        assert original["snapshot"]["manifest_path"] == saved["manifest_path"]
+        assert original["snapshot"]["source"]["application"] == "fixture-submitter"
+        original_sizes = sizes(conn)
+
+    extra = deepcopy(manifest["upload_units"][0])
+    extra["id"] = "second-unit"
+    manifest["upload_units"].append(extra)
+    save_manifest(directory, manifest)
+
+    def fail(point):
+        if point == "dispatch_before_commit":
+            raise RuntimeError("injected after mixed task bindings")
+
+    monkeypatch.setattr(service, "fault", fail)
+    clock.value += 86400
+    scheduler.tick()
+    with database.read() as conn:
+        assert sizes(conn) == original_sizes
+        assert db.get(conn, db.works, work_id) == saved
+        assert db.many(conn, select(db.run_tasks)) == [reused]
+        assert (
+            db.one(conn, select(db.run_works).where(db.run_works.c.status == "ERROR"))["error"][
+                "code"
+            ]
+            == "RuntimeError"
+        )
+
+    manifest["upload_units"].pop()
+    save_manifest(directory, manifest)
+    original_prepare = service.prepare_work
+
+    def deactivate_after_prepare(*args, **kwargs):
+        prepared = original_prepare(*args, **kwargs)
+        with database.transaction() as conn:
+            conn.execute(
+                update(db.accounts)
+                .where(db.accounts.c.id == original["account_id"])
+                .values(**change)
+            )
+        return prepared
+
+    monkeypatch.setattr(service, "prepare_work", deactivate_after_prepare)
+    monkeypatch.setattr(service, "fault", lambda _: None)
+    clock.value += 86400
+    scheduler.tick()
+    with database.read() as conn:
+        errors = db.many(conn, select(db.run_works).where(db.run_works.c.status == "ERROR"))
+        assert {e["error"]["code"] for e in errors} == {"RuntimeError", "invalid_account"}
+        assert sizes(conn) == original_sizes and db.many(conn, select(db.run_tasks)) == [reused]
+        assert db.get(conn, db.works, work_id) == saved
+    assert service.task(task_id)["snapshot"] == original["snapshot"]
 
 
 def test_dispatch_multiple_accounts_isolation_new_only_and_restart(

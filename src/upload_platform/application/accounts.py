@@ -287,35 +287,42 @@ class Accounts:
                     )
                 )
 
+    @staticmethod
+    def waiting_reason(conn, account_id):
+        if account_id is None:
+            return None
+        if conn.scalar(
+            select(db.collection_jobs.c.id)
+            .where(
+                db.collection_jobs.c.account_id == account_id,
+                db.collection_jobs.c.owner.is_not(None),
+            )
+            .limit(1)
+        ):
+            return "正在等待该账号的归集操作退出"
+        if conn.scalar(
+            select(db.remote_queries.c.id)
+            .where(
+                db.remote_queries.c.account_id == account_id,
+                db.remote_queries.c.status != "FINISHED",
+            )
+            .limit(1)
+        ):
+            return "正在等待该账号的查询进程退出"
+        if conn.scalar(
+            select(db.leases.c.id)
+            .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
+            .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
+            .where(db.tasks.c.account_id == account_id, db.leases.c.released_at.is_(None))
+            .limit(1)
+        ):
+            return "正在等待该账号的已领取任务及进程退出"
+        return None
+
     def get(self, operation_id):
         with self.database.read() as conn:
             operation = db.get(conn, db.account_maintenance, operation_id)
-            account_id = operation["account_id"]
-            waiting = False
-            if account_id:
-                waiting = (
-                    db.one(
-                        conn,
-                        select(db.leases)
-                        .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
-                        .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
-                        .where(
-                            db.tasks.c.account_id == account_id, db.leases.c.released_at.is_(None)
-                        ),
-                    )
-                    is not None
-                )
-                waiting = (
-                    waiting
-                    or db.one(
-                        conn,
-                        select(db.remote_queries).where(
-                            db.remote_queries.c.account_id == account_id,
-                            db.remote_queries.c.status != "FINISHED",
-                        ),
-                    )
-                    is not None
-                )
+            waiting = self.waiting_reason(conn, operation["account_id"]) is not None
             return {**operation, "waiting_for_executions": waiting}
 
     def create(self, key, body, *, login_session=False):
@@ -426,37 +433,9 @@ class Accounts:
                 raise Problem("maintenance_already_started", "维护已启动；只能继续核验原操作", 409)
             if operation["execution"]["engine_build_id"] != engine.build_id:
                 raise Problem("engine_incompatible", "维护操作固定的引擎版本已不可用", 409)
-            if operation["account_id"]:
-                if db.one(
-                    conn,
-                    select(db.collection_jobs.c.id).where(
-                        db.collection_jobs.c.account_id == operation["account_id"],
-                        db.collection_jobs.c.owner.is_not(None),
-                    ),
-                ):
-                    raise Problem("maintenance_waiting", "正在等待该账号的归集操作退出", 409)
-                if db.one(
-                    conn,
-                    select(db.remote_queries).where(
-                        db.remote_queries.c.account_id == operation["account_id"],
-                        db.remote_queries.c.status != "FINISHED",
-                    ),
-                ):
-                    raise Problem("maintenance_waiting", "正在等待该账号的查询进程退出", 409)
-                leases = db.one(
-                    conn,
-                    select(db.leases)
-                    .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
-                    .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
-                    .where(
-                        db.tasks.c.account_id == operation["account_id"],
-                        db.leases.c.released_at.is_(None),
-                    ),
-                )
-                if leases:
-                    raise Problem(
-                        "maintenance_waiting", "正在等待该账号的已领取任务及进程退出", 409
-                    )
+            reason = self.waiting_reason(conn, operation["account_id"])
+            if reason:
+                raise Problem("maintenance_waiting", reason, 409)
             directory = self.database.config.data_dir / "maintenance" / operation_id
             directory.mkdir(parents=True, exist_ok=True)
             execution = {
@@ -596,23 +575,7 @@ class Accounts:
                             created_at=self.service.clock(),
                         )
                     )
-                active = db.one(
-                    conn,
-                    select(db.leases)
-                    .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
-                    .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
-                    .where(
-                        db.tasks.c.account_id == account["id"], db.leases.c.released_at.is_(None)
-                    ),
-                )
-                query = db.one(
-                    conn,
-                    select(db.remote_queries).where(
-                        db.remote_queries.c.account_id == account["id"],
-                        db.remote_queries.c.status != "FINISHED",
-                    ),
-                )
-                ready = active is None and query is None
+                ready = self.waiting_reason(conn, account["id"]) is None
                 conn.execute(
                     update(db.account_maintenance)
                     .where(db.account_maintenance.c.id == operation_id)
@@ -777,25 +740,17 @@ class Accounts:
                     .values(execution=execution, status="VERIFYING")
                 )
             operation["execution"] = execution
-            if operation["account_id"] and not execution.get("never_started"):
-                with self.database.read() as conn:
-                    active = db.one(
-                        conn,
-                        select(db.leases)
-                        .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
-                        .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
-                        .where(
-                            db.tasks.c.account_id == operation["account_id"],
-                            db.leases.c.released_at.is_(None),
-                        ),
-                    )
-                if active:
-                    raise Problem("maintenance_waiting", "正在等待原账号执行退出", 409)
             try:
                 result = self._evidence(operation)
             except (OSError, ValueError, KeyError):
                 result = {"outcome": "failed", "error": "maintenance_result_missing_or_invalid"}
             succeeded = result["outcome"] == "succeeded"
+            # A cancelled login keeps the old reference and can close while its readers finish.
+            if succeeded and operation["account_id"]:
+                with self.database.read() as conn:
+                    reason = self.waiting_reason(conn, operation["account_id"])
+                if reason:
+                    raise Problem("maintenance_waiting", reason, 409)
             mid = result["verified_mid"] if succeeded else operation["expected_mid"]
             reference = (
                 result["credential_reference"]
@@ -841,17 +796,7 @@ class Accounts:
                                 created_at=self.service.clock(),
                             )
                         )
-                        active = db.one(
-                            conn,
-                            select(db.leases)
-                            .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
-                            .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
-                            .where(
-                                db.tasks.c.account_id == account_id,
-                                db.leases.c.released_at.is_(None),
-                            ),
-                        )
-                        if active:
+                        if self.waiting_reason(conn, account_id):
                             conn.execute(
                                 update(db.account_maintenance)
                                 .where(db.account_maintenance.c.id == operation_id)

@@ -195,6 +195,12 @@ def show_preview(client, work_id, args):
         },
         stream=sys.stderr if args.json else sys.stdout,
     )
+    if preview.get("manifest_path"):
+        return {
+            "manifest_path": preview["manifest_path"],
+            "asset_root": preview["directory"],
+            "expected_version": preview["config_version"],
+        }
     return {"directory": preview["directory"], "manifest": preview["manifest"]}
 
 

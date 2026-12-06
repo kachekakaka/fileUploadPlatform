@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import time
 import threading
@@ -161,20 +162,24 @@ class RemoteQueries:
         )
         with self.database.read() as conn:
             operation = db.get(conn, db.remote_queries, reserved["query_id"])
+        execution = operation["execution"]
         if operation["status"] == "FINISHED":
             return 200, operation
-        recovering = bool(operation["execution"].get("launch_claimed"))
+        if execution.get("exit_confirmed") is True:
+            return self._finish_exited(operation["id"])
+        recovering = bool(execution.get("launch_claimed"))
         engine = self.database.config.bilibili
-        execution = operation["execution"]
         if engine is None or engine.build_id != execution["engine_build_id"]:
             raise Problem("engine_incompatible", "原查询引擎版本不可用", 409)
-        if recovering and not execution.get("exit_confirmed"):
+        if recovering:
             proof, _ = stop_verified(execution)
             if not proof:
                 raise Problem("query_exit_unconfirmed", "原查询进程树退出未确认", 409, reserved)
             execution = {**execution, "exit_confirmed": True}
         with self.database.transaction() as conn:
             current = db.get(conn, db.remote_queries, operation["id"])
+            if current["status"] == "FINISHED":
+                return 200, current
             if current["execution"].get("launch_claimed") and not recovering:
                 raise Problem("query_pending", "查询已被领取", 409)
             execution = {**execution, "launch_claimed": True}
@@ -191,12 +196,14 @@ class RemoteQueries:
             with self.database.transaction() as conn:
                 conn.execute(
                     update(db.remote_queries)
-                    .where(db.remote_queries.c.id == operation["id"])
+                    .where(
+                        db.remote_queries.c.id == operation["id"],
+                        db.remote_queries.c.status != "FINISHED",
+                    )
                     .values(execution=value, status="RUNNING")
                 )
 
         host = None
-        result, error = None, "query_failed"
         try:
             if not recovering:
                 host = JobHost(execution, persist, command=[*engine.command, "query"])
@@ -209,26 +216,59 @@ class RemoteQueries:
                         raise Problem("query_exit_unconfirmed", "查询进程树尚未退出", 409)
                 execution = {**host.execution, "exit_confirmed": True}
             persist(execution)
+        except (OSError, ValueError, KeyError) as exc:
+            raise Problem(
+                "query_exit_unconfirmed", "查询退出未确认，账号维护保持等待", 409
+            ) from exc
+        finally:
+            if host:
+                host.close()
+        self.service.fault("query_exit_confirmed")
+        return self._finish_exited(operation["id"])
+
+    def recover_exited(self):
+        with self.database.read() as conn:
+            identifiers = conn.scalars(
+                select(db.remote_queries.c.id)
+                .where(
+                    db.remote_queries.c.status != "FINISHED",
+                    db.remote_queries.c.execution["exit_confirmed"].as_boolean().is_(True),
+                )
+                .order_by(db.remote_queries.c.generation.desc())
+            ).all()
+        for identifier in identifiers:
+            self._finish_exited(identifier)
+
+    @staticmethod
+    def _read_result(operation):
+        execution = operation["execution"]
+        try:
             path = Path(execution["result_path"])
             if path.resolve() != path.absolute() or path.stat().st_size > 65536:
                 raise ValueError()
             candidate = json.loads(path.read_text(encoding="utf-8"))
             if (
-                type(candidate.get("protocol_version")) is not int
+                not isinstance(candidate, dict)
+                or type(candidate.get("protocol_version")) is not int
                 or candidate["protocol_version"] != 1
                 or candidate.get("operation_id") != operation["id"]
-                or candidate.get("engine_build_id") != engine.build_id
+                or candidate.get("engine_build_id") != execution["engine_build_id"]
             ):
                 raise ValueError()
             evidence = candidate.get("evidence")
             if candidate.get("outcome") == "matched":
                 if (
                     not isinstance(evidence, dict)
+                    or evidence.get("platform") != "bilibili"
                     or evidence.get("verified_mid") != execution["request"]["expected_mid"]
                     or evidence.get("video_keys") != execution["request"]["video_keys"]
                     or evidence.get("query_verified") is not True
                     or type(evidence.get("aid")) is not int
-                    or evidence["aid"] <= 0
+                    or not 0 < evidence["aid"] <= 2**63 - 1
+                    or type(evidence.get("queried_at")) not in (int, float)
+                    or not math.isfinite(evidence["queried_at"])
+                    or type(evidence.get("review_status")) not in (int, str, type(None))
+                    or not isinstance(evidence.get("bvid"), (str, type(None)))
                 ):
                     raise ValueError()
                 for field in ("aid", "bvid"):
@@ -249,22 +289,42 @@ class RemoteQueries:
                         "queried_at",
                     )
                 }
-                error = None
-            else:
-                error = "query_inconclusive"
-        except (OSError, ValueError, KeyError):
-            error = "query_invalid_or_unavailable"
-        finally:
-            if host:
-                host.close()
-        if not execution.get("exit_confirmed"):
+                return result, None
+            if not isinstance(candidate.get("outcome"), str):
+                raise ValueError()
+            return None, "query_inconclusive"
+        except (OSError, ValueError, KeyError, RecursionError, OverflowError):
+            return None, "query_invalid_or_unavailable"
+
+    def _finish_exited(self, identifier):
+        with self.database.read() as conn:
+            operation = db.get(conn, db.remote_queries, identifier)
+        if operation["status"] == "FINISHED":
+            return 200, operation
+        execution, task_id = operation["execution"], operation["task_id"]
+        if execution.get("exit_confirmed") is not True:
             raise Problem("query_exit_unconfirmed", "查询退出未确认，账号维护保持等待", 409)
+        result, error = self._read_result(operation)
         with self.database.transaction() as conn:
+            operation = db.get(conn, db.remote_queries, identifier)
+            if operation["status"] == "FINISHED":
+                return 200, operation
             task = db.get(conn, db.tasks, task_id)
             receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
             at = self.service.clock()
             accepted_for_collection = False
-            if receipt and receipt["query_generation"] < operation["generation"]:
+            same_version = task["version"] == execution["task_version"]
+            if (
+                receipt
+                and receipt["query_generation"] < operation["generation"]
+                and (
+                    same_version
+                    or (
+                        receipt["source"] == "bilibili-query"
+                        and task["version"] == execution["task_version"] + 1
+                    )
+                )
+            ):
                 values = {
                     "query_started_at": operation["started_at"],
                     "query_generation": operation["generation"],
@@ -276,11 +336,7 @@ class RemoteQueries:
                 conn.execute(
                     update(db.receipts).where(db.receipts.c.id == receipt["id"]).values(**values)
                 )
-            elif (
-                result
-                and task["status"] == "UNCERTAIN"
-                and task["version"] == execution["task_version"]
-            ):
+            elif result and task["status"] == "UNCERTAIN" and same_version:
                 attempt = db.get(conn, db.attempts, task["current_attempt_id"])
                 if attempt["exit_confirmed"]:
                     accepted_for_collection = True

@@ -1,15 +1,30 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
+from threading import Event, Thread, get_ident
+import asyncio
 import json
 import os
+from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 
 import httpx
 import pytest
+from sqlalchemy import event, select
+import uvicorn
+from starlette.requests import Request
 
 from conftest import save_manifest
+from upload_platform.api.app import create_app
+from upload_platform.application.contracts import Empty
+from upload_platform.infrastructure import database as db
+from upload_platform.application.submissions import PREVIEW_TTL, version
+from upload_platform.cli.main import main
+from upload_platform.domain.core import timestamp, uid
 
 
 def wait_until(fn, timeout=45):
@@ -52,10 +67,10 @@ class Environment:
         )
         self.commands = []
 
-    def start(self, role):
+    def start(self, role, *, python_args=None):
         stream = open(self.directory / f"{role}-{len(self.processes)}.log", "w", encoding="utf-8")
         process = subprocess.Popen(
-            [sys.executable, "-m", "upload_platform", role],
+            [sys.executable, *(python_args or ["-m", "upload_platform", role])],
             env=self.env,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -96,6 +111,320 @@ class Environment:
         (self.directory / "commands.json").write_text(
             json.dumps(self.commands, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+
+
+def test_sse_write_lock_leaves_api_responsive(database, config, service, submit_work):
+    _, _, tasks = submit_work()
+    task_id = tasks[0]["task_id"]
+    service.cancel(task_id, uid(), Empty())
+    items = service.event_page(task_id)["items"]
+    sequences = [e["sequence"] for e in items]
+    assert len(sequences) >= 2
+    ids = [e["id"] for e in items]
+    api_socket = socket.socket()
+    api_socket.bind(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{api_socket.getsockname()[1]}"
+    app = create_app(replace(config, api_url=url), database, service)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", proxy_headers=False))
+    server_thread = Thread(target=lambda: server.run(sockets=[api_socket]), daemon=True)
+    server_thread.start()
+    attempted, armed = Event(), Event()
+    writers, marker_updates = [], []
+
+    def trace(conn, cursor, sql, params, context, many):
+        if armed.is_set() and sql == "BEGIN IMMEDIATE":
+            writers.append(get_ident())
+            attempted.set()
+        if sql.startswith("UPDATE outbox_events"):
+            marker_updates.append(sql)
+
+    def marks():
+        with database.read() as conn:
+            return dict(
+                conn.execute(
+                    select(db.outbox.c.event_id, db.outbox.c.published_at).where(
+                        db.outbox.c.event_id.in_(ids)
+                    )
+                ).all()
+            )
+
+    event.listen(database.engine, "before_cursor_execute", trace)
+    try:
+        wait_until(lambda: server.started)
+        with (
+            httpx.Client(base_url=url + "/api/v1", trust_env=False, timeout=6) as client,
+            ThreadPoolExecutor() as pool,
+        ):
+
+            def observe(after):
+                received = []
+                with client.stream(
+                    "GET", f"/tasks/{task_id}/events/stream", headers={"Last-Event-ID": str(after)}
+                ) as stream:
+                    stream.raise_for_status()
+                    for line in stream.iter_lines():
+                        if line.startswith("data: "):
+                            received.append(json.loads(line[6:])["sequence"])
+                        elif line.startswith(": keepalive"):
+                            return received
+
+            def health():
+                start = time.perf_counter()
+                assert client.get("/system/health").status_code == 200
+                return time.perf_counter() - start
+
+            with sqlite3.connect(config.database) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                try:
+                    control = health()
+                    armed.set()
+                    stream = pool.submit(observe, 0)
+                    assert attempted.wait(timeout=5)
+                    check = pool.submit(health)
+                    before_release = bool(wait([check], timeout=0.6).done)
+                    # In both builds give the event loop the same 600 ms window with the lock held.
+                    if before_release:
+                        time.sleep(max(0, 0.6 - check.result()))
+                finally:
+                    writer.rollback()
+                elapsed = check.result(timeout=5)
+            assert stream.result(timeout=6) == sequences
+            first = marks()
+            assert all(first[i] is not None for i in ids)
+            updates = len(marker_updates)
+            assert observe(sequences[0]) == sequences[1:]
+            print(
+                "SSE health_control_s",
+                control,
+                "health_with_SSE_s",
+                elapsed,
+                "before_release",
+                before_release,
+                "event_loop_writer",
+                server_thread.ident in writers,
+                "events",
+                len(items),
+                "mark_updates",
+                updates,
+            )
+            assert before_release and server_thread.ident not in writers
+            assert updates == 1 and marks() == first
+    finally:
+        event.remove(database.engine, "before_cursor_execute", trace)
+        server.should_exit = True
+        server_thread.join(timeout=10)
+        api_socket.close()
+        assert not server_thread.is_alive()
+
+
+def test_cli_register_preserves_yaml_and_existing_public_preview(tmp_path, work_factory):
+    directory, manifest = work_factory()
+    path = directory / "upload.yaml"
+    original = "# 保留这个注释和原有换行\r\n".encode() + path.read_bytes()
+    path.write_bytes(original)
+    work_id = manifest["work"]["id"]
+    env = Environment(tmp_path)
+    try:
+        env.start("server")
+        wait_until(lambda: env.http.get("/system/health").status_code == 200)
+        preview = env.http.post(
+            "/submissions/preview", json={"manifest_path": str(path), "asset_root": str(directory)}
+        )
+        assert preview.status_code == 200, preview.text
+        registered = env.cli("work", "register", "--dir", str(directory))
+        assert registered["operation_result"]["work_id"] == work_id
+        assert path.read_bytes() == original
+        accepted = env.http.post(
+            "/submissions",
+            json={"preview_id": preview.json()["preview_id"]},
+            headers={"Idempotency-Key": uid()},
+        )
+        assert accepted.status_code == 201, accepted.text
+        result = accepted.json()
+        assert result["work_id"] == work_id
+        (task_id,) = result["task_ids"]
+        task = env.http.get("/tasks/" + task_id).json()
+        assert task["status"] == "QUEUED" and task["snapshot"]["config_version"] == version(
+            original
+        )
+        with sqlite3.connect(tmp_path / "data/core.sqlite3") as conn:
+            assert conn.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+    finally:
+        env.close()
+
+
+def test_sse_partial_page_marks_only_successfully_sent_events(
+    database, config, service, submit_work
+):
+    _, _, tasks = submit_work()
+    task_id = tasks[0]["task_id"]
+    service.cancel(task_id, uid(), Empty())
+    first, second = service.event_page(task_id)["items"]
+    app = create_app(config, database, service)
+    stream = app.url_path_for("stream", task_id=task_id)
+
+    async def interrupted_delivery():
+        route = next(r for r in app.routes if r.name == "stream")
+
+        async def receive():
+            return {"type": "http.request"}
+
+        request = Request({"type": "http", "path": stream, "headers": []}, receive)
+        response = await route.endpoint(task_id, request, after_sequence=0)
+        body = response.body_iterator
+        assert json.loads((await anext(body)).split("data: ", 1)[1])["id"] == first["id"]
+        # The sender finished the first write, but its connection closed during the second write.
+        assert json.loads((await anext(body)).split("data: ", 1)[1])["id"] == second["id"]
+        await body.aclose()
+
+    asyncio.run(interrupted_delivery())
+    with database.read() as conn:
+        published = dict(conn.execute(select(db.outbox.c.event_id, db.outbox.c.published_at)).all())
+        assert published[first["id"]] is not None and published[second["id"]] is None
+
+
+def test_cli_resumes_external_manifest_across_server_restarts(tmp_path, work_factory, monkeypatch):
+    media, manifest = work_factory()
+    work_id = manifest["work"]["id"]
+    config_dir = tmp_path / "external"
+    config_dir.mkdir()
+    path = config_dir / "upload.yaml"
+    (media / "upload.yaml").rename(path)
+    target = manifest["upload_units"][0]["targets"][0]
+    target["enabled"] = False
+    save_manifest(config_dir, manifest)
+    env = Environment(tmp_path)
+    route = f"/works/{work_id}/submit"
+
+    def interrupt_request(args, *, accepted):
+        # Interrupt only the submit at the transport boundary. The CLI must write its real journal.
+        request = httpx.Client.request
+
+        def interrupt(client, method, url, **kwargs):
+            if method == "POST" and url == route:
+                if accepted:
+                    response = request(client, method, url, **kwargs)
+                    assert response.status_code == 201, response.text
+                raise httpx.ReadError("interrupted submission")
+            return request(client, method, url, **kwargs)
+
+        with monkeypatch.context() as patch:
+            for name in ("UPLOAD_PLATFORM_DATA_DIR", "UPLOAD_PLATFORM_API_URL"):
+                patch.setenv(name, env.env[name])
+            patch.setattr(httpx.Client, "request", interrupt)
+            with pytest.raises(SystemExit) as exc:
+                main(["--json", *args])
+            assert exc.value.code == 3
+
+    def restart(server):
+        server.terminate()
+        server.wait(timeout=10)
+        # Advance just the restarted service's domain clock beyond the web preview deadline.
+        program = (
+            "import time, uvicorn\n"
+            "from upload_platform.api.app import create_app\n"
+            "from upload_platform.application.service import Service\n"
+            "from upload_platform.config import Config\n"
+            "from upload_platform.infrastructure.database import Database\n"
+            "config = Config.from_env()\n"
+            "database = Database(config)\n"
+            f"service = Service(database, clock=lambda: time.time() + {PREVIEW_TTL + 1})\n"
+            "uvicorn.run(create_app(config, database, service), host='127.0.0.1', "
+            "port=int(config.host.rsplit(':', 1)[1]), proxy_headers=False)"
+        )
+        process = env.start("server", python_args=["-c", program])
+        wait_until(lambda: env.http.get("/system/health").status_code == 200)
+        return process
+
+    try:
+        server = env.start("server")
+        wait_until(lambda: env.http.get("/system/health").status_code == 200)
+        with httpx.Client(base_url=env.url + "/api/v1", trust_env=False) as browser:
+            panel = {"Origin": env.url, "Sec-Fetch-Site": "same-origin"}
+            token = browser.get("/dashboard/session", headers=panel).json()["csrf_token"]
+            panel.update({"X-Upload-Platform-CSRF": token, "Idempotency-Key": uid()})
+            draft = browser.post(
+                "/dashboard/works/preview",
+                headers=panel,
+                json={
+                    "manifest_path": str(path),
+                    "asset_root": str(media),
+                },
+            ).json()
+            assert draft["has_enabled_targets"] is False
+            saved = browser.post(
+                "/dashboard/works", headers=panel, json={"preview_id": draft["preview_id"]}
+            )
+            assert saved.status_code == 201, saved.text
+        target["enabled"] = True
+        save_manifest(config_dir, manifest)
+        revision = version(path.read_bytes())
+        web_preview = env.http.post(
+            "/submissions/preview",
+            json={
+                "manifest_path": str(path),
+                "asset_root": str(media),
+            },
+        ).json()
+        interrupt_request(["work", "upload", work_id], accepted=False)
+        (journal,) = (tmp_path / "data/requests").glob("*.json")
+        pending = json.loads(journal.read_bytes())
+        assert pending["state"] == "pending" and pending["route"] == route
+        assert Path(pending["body"]["manifest_path"]) == path
+        assert Path(pending["body"]["asset_root"]) == media
+        assert pending["body"]["expected_version"] == revision
+        with sqlite3.connect(tmp_path / "data/core.sqlite3") as conn:
+            assert conn.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
+            assert conn.execute(
+                "SELECT count(*) FROM idempotency_keys WHERE key=?", (pending["key"],)
+            ).fetchone() == (0,)
+        server = restart(server)
+        expired = env.http.post(
+            "/submissions",
+            json={"preview_id": web_preview["preview_id"]},
+            headers={"Idempotency-Key": uid()},
+        )
+        assert (expired.status_code, expired.json()["code"]) == (409, "preview_expired")
+        args = ["request", "resume", pending["request_id"]]
+        interrupt_request(args, accepted=True)
+        assert json.loads(journal.read_bytes()) == pending
+        missing = path.with_suffix(".moved")
+        path.rename(missing)
+        restart(server)
+        result = env.cli(*args)
+        (original,) = result["current_tasks"]
+        assert original["status"] == "QUEUED"
+        assert original["created_at"] > timestamp(web_preview["expires_at"])
+        assert result["operation_result"]["tasks"][0]["task_id"] == original["id"]
+        assert len(env.http.get(f"/works/{work_id}/tasks").json()["items"]) == 1
+        missing.rename(path)
+        for record in (
+            env.cli("work", "preview", work_id),
+            env.cli("work", "show", work_id),
+            original["snapshot"],
+        ):
+            assert Path(record["manifest_path"]) == path and Path(record["directory"]) == media
+            assert record["config_version"] == revision
+            assert record["source"] == {"application": "local_import"}
+
+        previous = original
+        for action, options in (("reupload", []), ("reschedule", ["--at", "2099-01-01T00:00:00Z"])):
+            env.cli("task", "cancel", previous["id"])
+            path.write_bytes(path.read_bytes() + b"\n# new revision\n")
+            submitted = env.cli("task", action, previous["id"], *options)
+            record = json.loads((journal.parent / (submitted["request_id"] + ".json")).read_bytes())
+            assert record["route"] == f"/tasks/{previous['id']}/resubmit"
+            assert record["body"]["expected_version"] == version(path.read_bytes())
+            child_id = submitted["operation_result"]["tasks"][0]["task_id"]
+            child = env.cli("task", "status", child_id)
+            assert child["previous_task_id"] == previous["id"]
+            assert Path(child["snapshot"]["manifest_path"]) == path
+            assert Path(child["snapshot"]["directory"]) == media
+            assert child["snapshot"]["config_version"] == version(path.read_bytes())
+            previous = child
+        assert env.cli("task", "status", original["id"])["snapshot"] == original["snapshot"]
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize(

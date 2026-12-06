@@ -1,6 +1,7 @@
 """Windows-only process containment. No PID-only termination or POSIX fallback."""
 
 import ctypes
+from contextlib import ExitStack
 from ctypes import wintypes as w
 from functools import lru_cache
 import json
@@ -13,6 +14,10 @@ import threading
 import time
 
 from upload_platform.domain.core import Problem
+
+
+class BadExecutableFormat(OSError):
+    """CreateProcessW rejected the image before creating a process."""
 
 
 @lru_cache(maxsize=1)
@@ -138,6 +143,7 @@ class JobHost:
         kill_on_close=False,
     ):
         import msvcrt
+        import winerror
         import win32api
         import win32job
         import win32process
@@ -158,39 +164,40 @@ class JobHost:
             raise Problem("invalid_engine_command", "引擎需要可信绝对可执行路径和参数数组", 503)
         argv = list(argv)
         self.execution = execution
-        self.job = win32job.CreateJobObject(None, execution["job_name"])
         self.process = self.thread = None
         self.stdin = self.stdout = None
         self.messages = queue.Queue(maxsize=output_queue_size)
         self.protocol_overflow = False
         self.write_in_progress = False
-        limits = win32job.QueryInformationJobObject(
-            self.job, win32job.JobObjectExtendedLimitInformation
-        )
-        limits["BasicLimitInformation"]["LimitFlags"] = 0  # no breakaway; recovery owns termination
-        if kill_on_close:
-            limits["BasicLimitInformation"]["LimitFlags"] = (
-                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            )
-        win32job.SetInformationJobObject(
-            self.job, win32job.JobObjectExtendedLimitInformation, limits
-        )
         kernel = _kernel()
-        in_read, in_write = os.pipe()
-        out_read, out_write = os.pipe()
-        err_fd = (
-            os.dup(sys.stderr.fileno())
-            if terminal_stderr
-            else os.open(execution["stderr_path"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        )
-        owned_fds = {in_read, in_write, out_read, out_write, err_fd}
+        owned_fds = set()
         private_stderr = not terminal_stderr and "engine_build_id" in execution
-        if private_stderr:
-            log_fd = err_fd
-            err_read, err_fd = os.pipe()
-            owned_fds.update((err_read, err_fd))
         attribute_list = None
+        self.job = win32job.CreateJobObject(None, execution["job_name"])
         try:
+            limits = win32job.QueryInformationJobObject(
+                self.job, win32job.JobObjectExtendedLimitInformation
+            )
+            limits["BasicLimitInformation"]["LimitFlags"] = (
+                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE if kill_on_close else 0
+            )
+            win32job.SetInformationJobObject(
+                self.job, win32job.JobObjectExtendedLimitInformation, limits
+            )
+            in_read, in_write = os.pipe()
+            owned_fds.update((in_read, in_write))
+            out_read, out_write = os.pipe()
+            owned_fds.update((out_read, out_write))
+            err_fd = (
+                os.dup(sys.stderr.fileno())
+                if terminal_stderr
+                else os.open(execution["stderr_path"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            )
+            owned_fds.add(err_fd)
+            if private_stderr:
+                log_fd = err_fd
+                err_read, err_fd = os.pipe()
+                owned_fds.update((err_read, err_fd))
             child_handles = [msvcrt.get_osfhandle(fd) for fd in (in_read, out_write, err_fd)]
             if not kill_on_close:
                 child_handles.append(int(self.job))
@@ -199,10 +206,9 @@ class JobHost:
             size = ctypes.c_size_t()
             kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
             buffer = ctypes.create_string_buffer(size.value)
-            attribute_list = ctypes.cast(buffer, ctypes.c_void_p)
-            _check(
-                kernel.InitializeProcThreadAttributeList(attribute_list, 1, 0, ctypes.byref(size))
-            )
+            attributes = ctypes.cast(buffer, ctypes.c_void_p)
+            _check(kernel.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)))
+            attribute_list = attributes
             handles = (w.HANDLE * len(child_handles))(*child_handles)
             _check(
                 kernel.UpdateProcThreadAttribute(
@@ -227,20 +233,28 @@ class JobHost:
             startup.lpAttributeList = attribute_list
             info = PROCESS_INFORMATION()
             command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
-            _check(
-                kernel.CreateProcessW(
-                    argv[0],
-                    command_line,
-                    None,
-                    None,
-                    True,
-                    0x00000004 | 0x00080000 | 0x08000000,
-                    None,
-                    None,
-                    ctypes.byref(startup),
-                    ctypes.byref(info),
-                )
-            )
+            if not kernel.CreateProcessW(
+                argv[0],
+                command_line,
+                None,
+                None,
+                True,
+                0x00000004 | 0x00080000 | 0x08000000,
+                None,
+                None,
+                ctypes.byref(startup),
+                ctypes.byref(info),
+            ):
+                code = ctypes.get_last_error()
+                failure = ctypes.WinError(code)
+                if code in (
+                    winerror.ERROR_BAD_EXE_FORMAT,
+                    winerror.ERROR_EXE_MACHINE_TYPE_MISMATCH,
+                ):
+                    raise BadExecutableFormat(
+                        failure.errno, failure.strerror, argv[0], code
+                    ) from failure
+                raise failure
             self.process, self.thread = int(info.hProcess), int(info.hThread)
             self.pid = int(info.dwProcessId)
             fault("after_create")
@@ -262,68 +276,77 @@ class JobHost:
             self.stdout = os.fdopen(out_read, "r", encoding="utf-8")
             owned_fds.remove(out_read)
             if private_stderr:
-                source, destination = os.fdopen(err_read, "rb"), os.fdopen(log_fd, "wb")
-                owned_fds.remove(err_read)
-                owned_fds.remove(log_fd)
-
-                def drain_private_stderr():
-                    # Third-party diagnostics may contain cookies/URLs. Retain no raw bytes.
-                    # Structured, validated result codes are the operational error evidence.
-                    with source, destination:
-                        recorded = False
-                        while source.read(8192):
-                            if not recorded:
-                                destination.write(
-                                    b"Engine stderr received; consult structured result evidence.\n"
-                                )
-                                destination.flush()
-                                recorded = True
-
-                self.stderr_reader = threading.Thread(target=drain_private_stderr, daemon=True)
-                self.stderr_reader.start()
+                with ExitStack() as opening:
+                    source = opening.enter_context(os.fdopen(err_read, "rb"))
+                    owned_fds.remove(err_read)
+                    destination = opening.enter_context(os.fdopen(log_fd, "wb"))
+                    owned_fds.remove(log_fd)
+                    reader = threading.Thread(
+                        target=self._drain_private_stderr, args=(source, destination), daemon=True
+                    )
+                    reader.start()
+                    self.stderr_reader = reader
+                    opening.pop_all()  # The running reader now owns both streams.
+            if not kill_on_close:
+                win32api.SetHandleInformation(self.job, 1, 0)
             _check(kernel.ResumeThread(self.thread) != 0xFFFFFFFF)
             kernel.CloseHandle(self.thread)
             self.thread = None
+            reader = threading.Thread(target=self._read_output, args=(output_limit,), daemon=True)
+            reader.start()
+            self.reader = reader
         except BaseException:
-            # These live handles were created by this call; ownership is certain.
-            if self.process:
-                win32process.TerminateProcess(self.process, 75)
-            win32job.TerminateJobObject(self.job, 75)
-            self.close()
+            try:
+                if self.process:
+                    try:
+                        if not self.exited():
+                            win32process.TerminateProcess(self.process, 75)
+                    finally:
+                        win32job.TerminateJobObject(self.job, 75)
+            finally:
+                self.close()
             raise
         finally:
             if attribute_list:
                 kernel.DeleteProcThreadAttributeList(attribute_list)
             for fd in owned_fds:
                 os.close(fd)
-            if self.job:
-                win32api.SetHandleInformation(self.job, 1, 0)
 
-        def read_output():
-            try:
-                while True:
-                    line = self.stdout.readline(output_limit + 1)
-                    if not line:
-                        break
-                    if len(line.encode("utf-8")) > output_limit:
-                        self.protocol_overflow = True
-                        while line and not line.endswith("\n"):
-                            line = self.stdout.readline(65536)
-                        continue
-                    try:
-                        self.messages.put_nowait(line)
-                    except queue.Full:
-                        self.protocol_overflow = True
-            except (OSError, ValueError):
-                pass
-            finally:
+    @staticmethod
+    def _drain_private_stderr(source, destination):
+        # Third-party diagnostics may contain cookies/URLs. Retain no raw bytes.
+        with source, destination:
+            recorded = False
+            while source.read(8192):
+                if not recorded:
+                    destination.write(
+                        b"Engine stderr received; consult structured result evidence.\n"
+                    )
+                    destination.flush()
+                    recorded = True
+
+    def _read_output(self, output_limit):
+        try:
+            while True:
+                line = self.stdout.readline(output_limit + 1)
+                if not line:
+                    break
+                if len(line.encode("utf-8")) > output_limit:
+                    self.protocol_overflow = True
+                    while line and not line.endswith("\n"):
+                        line = self.stdout.readline(65536)
+                    continue
                 try:
-                    self.messages.put_nowait(None)
+                    self.messages.put_nowait(line)
                 except queue.Full:
                     self.protocol_overflow = True
-
-        self.reader = threading.Thread(target=read_output, daemon=True)
-        self.reader.start()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.messages.put_nowait(None)
+            except queue.Full:
+                self.protocol_overflow = True
 
     def send(self, message):
         self.write_in_progress = True
@@ -362,10 +385,13 @@ class JobHost:
             self.stdin.close()
             self.stdin = None
         # stdout may be blocked while an uncertain execution remains alive.
-        if self.process and self.exited() and hasattr(self, "reader"):
-            self.reader.join(timeout=1)
-            if not self.reader.is_alive():
-                self.stdout.close()
+        if self.stdout and not hasattr(self, "reader"):
+            self.stdout.close()
+        if self.process and self.exited():
+            if hasattr(self, "reader"):
+                self.reader.join(timeout=1)
+                if not self.reader.is_alive():
+                    self.stdout.close()
             if hasattr(self, "stderr_reader"):
                 self.stderr_reader.join(timeout=1)
         for name in ("process", "thread"):

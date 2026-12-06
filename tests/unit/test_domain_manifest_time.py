@@ -221,6 +221,26 @@ def test_prepare_does_not_replace_foreign_lock(work_factory):
     assert lock.read_text() == "other operation"
 
 
+def test_ready_revalidates_without_rewriting_ready_manifest(work_factory, monkeypatch):
+    directory, _ = work_factory(ready=False)
+    assert prepare(directory, ready=True)["work"]["ready"]
+    path = directory / "upload.yaml"
+    original = b"# preserve me\n" + path.read_bytes()
+    path.write_bytes(original)
+    import upload_platform.infrastructure.files as files
+
+    def unexpected_write(*args):
+        pytest.fail("already ready manifest was rewritten")
+
+    monkeypatch.setattr(files, "atomic_write", unexpected_write)
+    assert prepare(directory, ready=True)["work"]["ready"]
+    (directory / "first.mp4").rename(directory / "removed.mp4")
+    with pytest.raises(Problem):
+        prepare(directory, ready=True)
+    assert path.read_bytes() == original
+    assert not (directory / ".upload-platform-manifest.lock").exists()
+
+
 def test_template_not_ready(tmp_path):
     value = prepare(tmp_path)
     assert value["work"]["ready"] is False

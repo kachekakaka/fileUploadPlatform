@@ -9,9 +9,11 @@ from pydantic import Field, UUID4, field_validator
 
 from upload_platform.application.contracts import (
     CollectionSummary,
+    LocalPath,
     Manifest,
     StrictModel,
     Submission,
+    Version,
 )
 from upload_platform.domain.core import Problem, uid, utc
 from upload_platform.infrastructure.files import lexical_root, open_asset, parse_yaml, root_path
@@ -21,8 +23,6 @@ SCOPE = "POST:/submissions"
 YAML_LIMIT = 1024 * 1024
 PREVIEW_TTL = 600
 PREVIEW_LIMIT = 256
-Version = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-LocalPath = Annotated[str, Field(min_length=1, max_length=32767)]
 SourceLabel = Annotated[str, Field(min_length=1, max_length=80)]
 
 

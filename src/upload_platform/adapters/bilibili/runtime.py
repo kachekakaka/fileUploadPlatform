@@ -9,7 +9,7 @@ from upload_platform.adapters.bilibili.protocol import Message, identity, verify
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import asset_info
-from upload_platform.infrastructure.windows import JobHost, boot_id
+from upload_platform.infrastructure.windows import BadExecutableFormat, JobHost, boot_id
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +65,21 @@ def execute(supervisor, original):
             "--identity-json",
             json.dumps(identity({**attempt, "execution": execution})),
         ]
-        host = JobHost(
-            execution, lambda data: store.process_identity(original, data), fault, command=command
-        )
+        try:
+            host = JobHost(
+                execution,
+                lambda data: store.process_identity(original, data),
+                fault,
+                command=command,
+            )
+        except BadExecutableFormat as exc:
+            store.finish(
+                original,
+                "permanent",
+                proof="create_process_rejected",
+                error=f"engine_invalid_executable_format:{exc.winerror}",
+            )
+            return
         start = heartbeat = time.monotonic()
         handed_off = False
         sent = threading.Event()

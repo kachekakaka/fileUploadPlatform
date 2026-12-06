@@ -8,6 +8,7 @@ from upload_platform.adapters.bilibili.b18 import B18Allowlist, denied
 from upload_platform.application.contracts import (
     Registration,
     CollectionRetry,
+    Manifest,
     Submission,
     ResolutionRequest,
     SchedulePatch,
@@ -33,6 +34,10 @@ from upload_platform.infrastructure.files import lexical_root, read_manifest
 def normalized_request(model):
     # PATCH omission means retain; explicit null means clear (or fail validation).
     value = model.model_dump(mode="json")
+    if isinstance(model, Submission) and model.expected_version is None:
+        # Existing persisted inline requests predate the optional file binding.
+        for field in ("manifest_path", "asset_root", "expected_version"):
+            value.pop(field)
     if isinstance(model, CollectionRetry):
         return model.model_dump(mode="json", exclude_none=True)  # Preserve existing {} replay keys.
     if isinstance(model, SchedulePatch):
@@ -154,9 +159,9 @@ class Service:
                 if target["enabled"]:
                     seen.add(identity)
                 target["account_id"] = account["id"]
+                if target["enabled"] and not account["enabled"]:
+                    raise Problem("invalid_account", "目标账号已手动停用", 409)
                 if target["platform"] == "bilibili":
-                    if target["enabled"] and not account["enabled"]:
-                        raise Problem("invalid_account", "目标账号已手动停用", 409)
                     target["expected_mid"] = account["remote_user_id"]
         # Expanded targets refer to the same objects in the normalized manifest.
         from upload_platform.adapters.bilibili.mapping import validate_item
@@ -179,7 +184,7 @@ class Service:
                 target.pop("engine_build_id", None)
         return public
 
-    def save_work(self, conn, prepared):
+    def save_work(self, conn, prepared, *, preserve_file_registration=False, save_details=True):
         at, manifest = self.clock(), prepared["manifest"]
         work_id = manifest["work"]["id"]
         root = db.one(conn, select(db.roots).where(db.roots.c.directory == prepared["directory"]))
@@ -187,11 +192,21 @@ class Service:
             root = {"id": uid(), "directory": prepared["directory"]}
             conn.execute(insert(db.roots).values(**root))
         existing = db.one(conn, select(db.works).where(db.works.c.id == work_id))
+        if "registered_root_id" in prepared:
+            if (
+                not existing
+                or prepared["registered_root_id"] != root["id"]
+                or existing["root_id"] != root["id"]
+                or existing["manifest_path"] != prepared["manifest_path"]
+            ):
+                raise Problem("version_conflict", "作品登记位置已变化，请重新预览", 409)
+            prepared["source"] = existing["source"]
         # Internal account IDs belong to the snapshot, not the public manifest.
         public = self.public_manifest(manifest)
         metadata = ("manifest_path", "config_version", "source")
         if (
             existing
+            and not preserve_file_registration
             and prepared.get("config_version") is None
             and existing["root_id"] == root["id"]
             and existing["manifest"] == public
@@ -203,10 +218,29 @@ class Service:
             "updated_at": at,
             **{field: prepared.get(field) for field in metadata},
         }
-        if existing:
-            conn.execute(update(db.works).where(db.works.c.id == work_id).values(**values))
-        else:
+        # An independent inline description can create a task without replacing its file registration.
+        keep_registration = (
+            preserve_file_registration
+            and existing is not None
+            and existing["manifest_path"] is not None
+            and prepared.get("config_version") is None
+        )
+        if existing is None:
             conn.execute(insert(db.works).values(id=work_id, created_at=at, **values))
+        elif not keep_registration:
+            conn.execute(update(db.works).where(db.works.c.id == work_id).values(**values))
+        for unit in manifest["upload_units"]:
+            for target in unit["targets"]:
+                account = db.get(conn, db.accounts, target["account_id"])
+                bilibili = target["platform"] == "bilibili"
+                mid_changed = bilibili and target["expected_mid"] != account["remote_user_id"]
+                unavailable = account["status"] != "ACTIVE" or not account["enabled"]
+                if mid_changed or (target["enabled"] and unavailable):
+                    raise Problem("invalid_account", "目标账号已停用", 409)
+        if not keep_registration:
+            db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
+        if not save_details:
+            return
         asset_ids, unit_ids, target_ids = {}, {}, {}
         for logical, asset in prepared["assets"].items():
             asset_ids[logical] = uid()
@@ -240,26 +274,19 @@ class Service:
                     )
                 )
             for target in unit["targets"]:
-                account = db.get(conn, db.accounts, target["account_id"])
-                bilibili = target["platform"] == "bilibili"
-                mid_changed = bilibili and target["expected_mid"] != account["remote_user_id"]
-                unavailable = account["status"] != "ACTIVE" or (bilibili and not account["enabled"])
-                if mid_changed or (target["enabled"] and unavailable):
-                    raise Problem("invalid_account", "目标账号已停用", 409)
                 target_id = uid()
                 if target["enabled"]:
-                    target_ids[(unit["id"], target["platform"], account["id"])] = target_id
+                    target_ids[(unit["id"], target["platform"], target["account_id"])] = target_id
                 conn.execute(
                     insert(db.targets).values(
                         id=target_id,
                         unit_id=unit_id,
-                        account_id=account["id"],
+                        account_id=target["account_id"],
                         platform=target["platform"],
                         enabled=target["enabled"],
                         options=target["options"],
                     )
                 )
-        db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
         return {
             "root_id": root["id"],
             "asset_ids": asset_ids,
@@ -392,7 +419,7 @@ class Service:
             ]
             if len(items) != 1:
                 raise Problem("submission_removed", "原投稿的单元、模式、视频或目标已经移除或改变")
-        saved = self.save_work(conn, prepared)
+        saved = None
         response = []
         for item in items:
             identity = self.identity(work_id, item)
@@ -410,11 +437,20 @@ class Service:
                     }
                 )
                 continue
+            if saved is None:
+                saved = self.save_work(conn, prepared, preserve_file_registration=not from_schedule)
             if ledger is None:
                 ledger = {"id": uid(), **identity, "round": 0}
                 conn.execute(insert(db.ledgers).values(**ledger))
             response.append(
                 self.create_task(conn, item, ledger, prepared, saved, execution, previous, permit)
+            )
+        if saved is None:
+            self.save_work(
+                conn,
+                prepared,
+                preserve_file_registration=not from_schedule,
+                save_details=not from_schedule,
             )
         return {"work_id": work_id, "tasks": response}
 
@@ -432,6 +468,17 @@ class Service:
             201,
         )
 
+    @staticmethod
+    def matching_inline_source(paths, inline):
+        # An inline caller can supply its own description even when the registered file is gone.
+        try:
+            contents = read_submission_manifest(paths)
+            if Manifest.model_validate(contents[0]).normalized() == inline.normalized():
+                return contents
+        except (Problem, ValueError, OSError):
+            pass
+        return None
+
     def current_description(self, work_id, request=None):
         with self.database.read() as conn:
             work = db.get(conn, db.works, work_id)
@@ -439,17 +486,33 @@ class Service:
         directory = (
             request.directory if request and request.directory is not None else root["directory"]
         )
-        if request and request.manifest is not None:
-            prepared = self.prepare_work(directory, request.manifest)
-        elif work["manifest_path"]:
+        inline = request.manifest if request else None
+        expected = request.expected_version if request else None
+        if expected is not None and (
+            request.manifest_path != work["manifest_path"]
+            or request.asset_root != lexical_root(root["directory"])
+        ):
+            raise Problem("version_conflict", "作品登记位置已变化，请重新预览", 409)
+        contents = None
+        if work["manifest_path"] and lexical_root(directory) == lexical_root(root["directory"]):
             paths = SubmissionPaths(manifest_path=work["manifest_path"], asset_root=directory)
-            manifest, directory, revision = read_submission_manifest(paths)
+            contents = (
+                read_submission_manifest(paths, expected)
+                if inline is None
+                else self.matching_inline_source(paths, inline)
+            )
+        if contents is not None:
+            manifest, directory, revision = contents
             prepared = self.prepare_work(directory, manifest, fixed_root=True)
             prepared.update(
-                manifest_path=paths.manifest_path, config_version=revision, source=work["source"]
+                manifest_path=work["manifest_path"], config_version=revision, source=work["source"]
             )
+            if request is not None:
+                prepared["registered_root_id"] = work["root_id"]
         else:
-            prepared = self.prepare_work(directory, read_manifest(directory))
+            prepared = self.prepare_work(
+                directory, inline if inline is not None else read_manifest(directory)
+            )
         if prepared["manifest"]["work"]["id"] != work_id:
             raise Problem("work_id_mismatch", "manifest.work.id 必须与 URL 作品编号一致")
         return prepared
@@ -596,13 +659,14 @@ class Service:
                 attempt = db.get(conn, db.attempts, task["current_attempt_id"])
             if request.conclusion != "uncertain":
                 if task["snapshot"]["target"]["platform"] == "bilibili":
-                    if not attempt["exit_confirmed"] or not request.evidence_refs:
+                    refs = [ref.strip() for ref in request.evidence_refs if ref.strip()]
+                    if not attempt["exit_confirmed"] or not refs:
                         raise Problem(
                             "insufficient_evidence",
                             "人工处置需要旧执行树退出记录和明确核验依据",
                             409,
                         )
-                    return attempt["id"]
+                    return attempt["id"], refs
                 ref = f"fake://{attempt['execution_id']}/observation"
                 if not attempt["exit_confirmed"] or ref not in request.evidence_refs:
                     raise Problem(
@@ -620,9 +684,10 @@ class Service:
                     "outcome": request.conclusion,
                 }:
                     raise Problem("insufficient_evidence", "模拟观察依据不支持该结论", 409)
-            return attempt["id"]
+            return attempt["id"], request.evidence_refs
 
-        def action(conn, attempt_id):
+        def action(conn, prepared):
+            attempt_id, refs = prepared
             task = db.get(conn, db.tasks, task_id)
             attempt = db.get(conn, db.attempts, attempt_id)
             if (
@@ -643,7 +708,7 @@ class Service:
                     attempt_id=attempt_id,
                     conclusion=request.conclusion,
                     reason=request.reason,
-                    evidence_refs=request.evidence_refs,
+                    evidence_refs=refs,
                     source=source,
                     created_at=at,
                 )
@@ -664,7 +729,7 @@ class Service:
                             attempt_id=attempt_id,
                             source="manual",
                             fake=not bilibili,
-                            evidence=request.evidence_refs,
+                            evidence=refs,
                         )
                     )
                     collections.register_receipt(conn, task, None)

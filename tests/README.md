@@ -36,7 +36,28 @@ $LASTEXITCODE
 
 时间边界用可控 Clock 和真实 SQLite，不等待整天；进程/HTTP 用真实时间与子进程。媒体均为最小合成字节，Fake 不解析视频内容。新增账号只在测试库使用，不接触真实账号。
 
-投稿目标开关的回归入口为 `python -m pytest tests/integration/test_unified_submissions.py tests/integration/test_persistence_submission.py -k "unselected or deactivated_between"`。用例检查备用账号的登记、勾选停用账号时的拒绝，以及准备后账号停用时的事务结果。
+投稿目标开关的回归入口为 `python -m pytest -s tests/integration/test_unified_submissions.py tests/integration/test_persistence_submission.py -k "manually_disabled_fake or unselected or deactivated_between"`。用例通过本机 HTTP 停用 Fake 账号，检查公开预览、首次投稿、旧预览和已受理请求的重放。另验备用账号可保留，以及准备后、写事务前停用时整笔回滚。
+
+Windows 启动资源的回归入口为 `python -m pytest -s tests/recovery/test_engine_launch.py`。其中 `stderr_open_failure` 在独立进程预热后连续五次打开父目录缺失的错误日志，输出每次垃圾回收后的系统句柄数、创建进程数和正常协议回显结果。`partial_launch` 覆盖其他管道分配、终端复制和私有日志文件流接管中断。
+
+以下用例使用隔离的 SQLite 和 Windows 进程，可单独复验三种故障。
+
+| 场景 | 从仓库根目录运行 |
+| --- | --- |
+| CLI 保存请求后中断，API 重启，外置清单继续受理和重放 | `python -m pytest tests/e2e/test_cli_server_worker.py -k resumes_external_manifest` |
+| 查询退出证明已提交，协调进程中止，后继任务等待同一账号 | `python -m pytest tests/recovery/test_bilibili_queries.py` |
+| Windows 拒绝创建引擎、交接前取消，以及只有启动意图的崩溃对照 | `python -m pytest tests/recovery/test_bilibili_crashes.py tests/recovery/test_engine_launch.py` |
+
+六项 P2 的复现入口如下。性能对照须在同一台机器、同一测试环境串行运行，使用新的仓外测试目录，并加 `-s` 保留实测输出。
+
+| 场景 | 从仓库根目录运行 |
+| --- | --- |
+| 账号页重新登录、添加同一 MID，归集占用期间等待、取消及自动完成 | `python -m pytest tests/integration/test_collection_recovery.py -k browser_login_waits_for_collection`，需下节的 Rust 测试引擎、HTTP 夹具、本机 Chrome 和面板构建 |
+| 引擎崩溃后，用空白及混合证据经 HTTP 人工处置 | `python -m pytest tests/recovery/test_bilibili_queries.py -k rest_manual_resolution` |
+| 公开预览后用 CLI 登记同一 YAML，再用该预览实际投稿 | `python -m pytest tests/e2e/test_cli_server_worker.py -k register_preserves_yaml` |
+| 事件流等待 SQLite 写锁时，同一 API 上的健康请求能否先返回 | `python -m pytest -s tests/e2e/test_cli_server_worker.py -k sse_write_lock` |
+| 50 个同账号任务的查询分类、9 次领取耗时，以及跨页领取和取消、过期 | `python -m pytest -s tests/integration/test_leases_and_schedules.py -k "occupied_account_claim_cost or claim_reaches_later_account"` |
+| 每日复用三次的五张表行数、混合目标、外置来源、提交前停用与事务回滚 | `python -m pytest -s tests/integration/test_leases_and_schedules.py -k "daily_reuse or reused_dispatch"` |
 
 ## Bilibili 独立引擎与跨仓库检查
 

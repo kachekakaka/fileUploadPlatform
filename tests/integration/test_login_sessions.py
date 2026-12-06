@@ -16,7 +16,7 @@ from sqlalchemy import select, update
 from upload_platform.adapters.bilibili.config import EngineConfig
 from upload_platform.api.app import create_app
 from upload_platform.application.login_sessions import validate_png
-from upload_platform.domain.core import uid
+from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 
 
@@ -144,6 +144,25 @@ def test_cancel_and_explicit_new_challenge(gui):
     assert wait(client, another, lambda x: x["outcome"] is not None)["outcome"] == "succeeded"
 
 
+def test_retryable_start_contention_continues_original_session(gui, monkeypatch):
+    client, server, app, _ = gui
+    accounts = app.state.login_sessions.accounts
+    start = accounts.start
+    attempts = []
+
+    def contended(identifier, key):
+        attempts.append(identifier)
+        if len(attempts) == 1:
+            raise Problem("maintenance_waiting", "账号在启动事务内仍被占用", 409)
+        return start(identifier, key)
+
+    monkeypatch.setattr(accounts, "start", contended)
+    session = create(client)
+    done = wait(client, session, lambda x: x["outcome"] is not None)
+    assert done["outcome"] == "succeeded" and attempts == [session, session]
+    assert sum("auth_code" in path for path in server[1]["calls"]) == 1
+
+
 def test_relogin_same_mid_preserves_disabled_and_old_reference_on_failure(gui):
     client, server, app, _ = gui
     identifier = create(client)
@@ -252,7 +271,8 @@ def test_malformed_machine_messages_do_not_escape_into_storage(gui, monkeypatch,
             assert marker.encode() not in path.read_bytes()
 
 
-def test_cancel_while_waiting_for_upload_does_not_launch_or_stop_upload(gui, work_factory):
+@pytest.mark.parametrize("known", [True, False], ids=["relogin", "add-same-mid"])
+def test_cancel_while_waiting_for_upload_keeps_credentials_and_lease(gui, work_factory, known):
     from conftest import save_manifest
     from upload_platform.application.contracts import Registration, Submission
     from upload_platform.execution.leases import ExecutionStore
@@ -275,11 +295,15 @@ def test_cancel_while_waiting_for_upload_does_not_launch_or_stop_upload(gui, wor
     app.state.service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
     app.state.service.submit(manifest["work"]["id"], uid(), Submission())
     store = ExecutionStore(app.state.database)
+    store.config = replace(store.config, lease_seconds=60)
     store.register()
     attempt = store.claim()
     assert attempt
-    identifier = create(client, account_id=account)
-    value = wait(client, identifier, lambda x: x["phase"] == "waiting_for_executions")
+    with app.state.database.read() as conn:
+        before = db.get(conn, db.accounts, account)
+    identifier = create(client, account_id=account if known else None)
+    phase = "waiting_for_executions" if known else "waiting_for_account"
+    value = wait(client, identifier, lambda x: x["phase"] == phase and x["account_id"] == account)
     assert value["challenge"] is None
     conflict = client.post(
         "/api/v1/account-maintenance",
@@ -290,8 +314,9 @@ def test_cancel_while_waiting_for_upload_does_not_launch_or_stop_upload(gui, wor
     assert post(client, f"/{identifier}/cancel").status_code == 202
     done = wait(client, identifier, lambda x: x["outcome"] is not None)
     assert done["outcome"] == "cancelled"
-    assert len([x for x in server[1]["calls"] if "auth_code" in x]) == 1
+    assert len([x for x in server[1]["calls"] if "auth_code" in x]) == (1 if known else 2)
     with app.state.database.read() as conn:
+        assert db.get(conn, db.accounts, account) == before
         assert (
             db.one(conn, select(db.leases).where(db.leases.c.attempt_id == attempt["id"]))[
                 "released_at"

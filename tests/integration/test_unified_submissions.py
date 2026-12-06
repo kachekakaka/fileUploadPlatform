@@ -2,19 +2,23 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
+import httpx
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import func, select
 import yaml
 
+from conftest import live_api, save_manifest
 from upload_platform.adapters.bilibili.config import EngineConfig
 from upload_platform.api.app import create_app
 from upload_platform.application.service import Service
 from upload_platform.application.submissions import PREVIEW_TTL, version
 from upload_platform.domain.core import Problem, uid
+from upload_platform.execution.leases import ExecutionStore
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.directory_picker import DirectoryPicker
 
@@ -74,6 +78,96 @@ def dashboard_headers(client):
     browser = {**headers(ORIGIN), "Sec-Fetch-Site": "same-origin"}
     session = client.get("/api/v1/dashboard/session", headers=browser)
     return {**browser, "X-Upload-Platform-CSRF": session.json()["csrf_token"]}
+
+
+def test_public_submission_with_manually_disabled_fake_account(service, database, work_factory):
+    directory, manifest = work_factory()
+    path = directory / "upload.yaml"
+    with live_api(service) as origin, httpx.Client(base_url=origin, trust_env=False) as client:
+        accounts = client.get("/api/v1/accounts").json()["items"]
+        (default,) = [account for account in accounts if account["reference"] == "fake-default"]
+
+        def disable(identifier):
+            response = client.patch(
+                "/api/v1/accounts/" + identifier,
+                json={"enabled": False},
+                headers={**headers(), "X-Upload-Platform-Client": "cli-v1"},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "ACTIVE" and response.json()["enabled"] is False
+
+        inputs = paths(path, directory)
+        old = client.post(PREVIEW, json=inputs)
+        assert old.status_code == 200
+        disable(default["id"])
+        preview = client.post(PREVIEW, json=inputs)
+        key = headers(OTHER_SITE)
+        posted = client.post(SUBMIT, headers=key, json=automatic(path, directory))
+        manual = client.post(
+            SUBMIT, headers=headers(), json={"preview_id": old.json()["preview_id"]}
+        )
+        with database.read() as conn:
+            states = list(conn.scalars(select(db.tasks.c.status)))
+        store = ExecutionStore(database, clock=service.clock)
+        store.register()
+        claimed = store.claim()
+        print(
+            "disabled Fake, preview/submit/old preview:",
+            preview.status_code,
+            posted.status_code,
+            manual.status_code,
+            "task states:",
+            states,
+            "claimed:",
+            claimed,
+        )
+        for reply in (preview, posted, manual):
+            assert (reply.status_code, reply.json().get("code")) == (409, "invalid_account")
+        assert not states and claimed is None
+        assert client.get(RESULT, headers=key).status_code == 404
+        with database.read() as conn:
+            assert not conn.scalar(select(db.works.c.id)) and not conn.scalar(
+                select(db.ledgers.c.id)
+            )
+
+        other_id = uid()
+        with database.transaction() as conn:
+            conn.execute(
+                db.accounts.insert().values(
+                    id=other_id,
+                    platform="fake",
+                    reference="other",
+                    display_name="其他账号",
+                    status="ACTIVE",
+                    concurrency_limit=1,
+                )
+            )
+        targets = manifest["upload_units"][0]["targets"]
+        targets[0]["enabled"] = False
+        targets.append({"platform": "fake", "account": "other"})
+        save_manifest(directory, manifest)
+        preview = client.post(PREVIEW, json=inputs)
+        assert preview.status_code == 200
+        payload = {"preview_id": preview.json()["preview_id"]}
+        key = headers(OTHER_SITE)
+        accepted = client.post(SUBMIT, headers=key, json=payload)
+        assert accepted.status_code == 201, accepted.text
+        (task_id,) = accepted.json()["task_ids"]
+        assert store.claim()["task_id"] == task_id
+        disable(other_id)
+        replay = client.post(SUBMIT, headers=key, json=payload)
+        assert replay.status_code == 201 and replay.json() == accepted.json()
+        assert client.get(RESULT, headers=key).json() == accepted.json()
+        with database.read() as conn:
+            assert conn.execute(select(db.tasks.c.id, db.tasks.c.account_id)).all() == [
+                (task_id, other_id)
+            ]
+            assert dict(
+                conn.execute(select(db.targets.c.account_id, db.targets.c.enabled)).all()
+            ) == {
+                default["id"]: False,
+                other_id: True,
+            }
 
 
 @pytest.mark.parametrize("empty_list", [True, False], ids=["empty", "all-unchecked"])
@@ -142,6 +236,113 @@ def test_dashboard_draft_registration_keeps_preview_version_and_expiry(setup):
     assert posted.status_code == 201
     assert posted.json()["work_id"] == saved.json()["work_id"]
     assert counts(database) == [1, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "change", ["expired", "yaml-comment", "asset-root", "manifest-path", "during-prepare"]
+)
+def test_management_submission_binds_registered_file_and_root(setup, change, tmp_path, monkeypatch):
+    client, database, clock, service, yaml_path, root, manifest = setup
+    panel = dashboard_headers(client)
+    original = paths(yaml_path, root)
+
+    def register(inputs):
+        preview = client.post(DASHBOARD_PREVIEW, headers=panel, json=inputs).json()
+        response = client.post(
+            DASHBOARD_WORKS,
+            json={"preview_id": preview["preview_id"]},
+            headers={**panel, "Idempotency-Key": uid()},
+        )
+        assert response.status_code == 201, response.text
+        return preview["preview_id"]
+
+    old = register(original)
+    work_id = manifest["work"]["id"]
+    route = f"/api/v1/works/{work_id}/submit"
+    body = automatic(yaml_path, root)
+    management = {**headers(), "X-Upload-Platform-Client": "cli-v1"}
+    if change == "expired":
+        clock.value += PREVIEW_TTL + 1
+        assert (
+            client.post(SUBMIT, json={"preview_id": old}, headers=headers()).json()["code"]
+            == "preview_expired"
+        )
+    elif change == "yaml-comment":
+        yaml_path.write_bytes(yaml_path.read_bytes() + b"\n# same manifest, different bytes\n")
+    elif change == "manifest-path":
+        alternate = tmp_path / "alternate" / "upload.yaml"
+        alternate.parent.mkdir()
+        alternate.write_bytes(yaml_path.read_bytes())
+        register(paths(alternate, root))
+    else:
+        replacement = paths(yaml_path, shutil.copytree(root, tmp_path / "alternate"))
+        if change == "during-prepare":
+            prepare = service.current_description
+
+            def move_after_read(*args):
+                prepared = prepare(*args)
+                register(replacement)
+                return prepared
+
+            monkeypatch.setattr(service, "current_description", move_after_read)
+        else:
+            register(replacement)
+    before = counts(database)
+    response = client.post(route, json=body, headers=management)
+    if change == "expired":
+        assert response.status_code == 201, response.text
+        assert counts(database) == [1, 1, 2]
+    else:
+        assert (response.status_code, response.json()["code"]) == (409, "version_conflict")
+        assert counts(database)[1:] == [0, before[2] + (change == "during-prepare")]
+
+
+@pytest.mark.parametrize("same_file", [True, False])
+def test_legacy_inline_submission_uses_only_verified_file_metadata(setup, same_file):
+    client, database, _, _, path, root, manifest = setup
+    browser = dashboard_headers(client)
+    before = client.post(DASHBOARD_PREVIEW, json=paths(path, root), headers=browser).json()
+    assert (
+        client.post(
+            DASHBOARD_WORKS, json={"preview_id": before["preview_id"]}, headers=browser
+        ).status_code
+        == 201
+    )
+    path.write_bytes(path.read_bytes() + b"\n# new bytes\n")
+    if not same_file:
+        manifest["work"]["title"] = "inline title"
+    route = f"/api/v1/works/{manifest['work']['id']}"
+    management = {**headers(), "X-Upload-Platform-Client": "cli-v1"}
+    body = {"manifest": manifest, "directory": str(root)}
+    response = client.post(route + "/submit", json=body, headers=management)
+    assert response.status_code == 201, response.text
+    with database.read() as conn:
+        record = db.one(
+            conn,
+            select(db.idempotency).where(db.idempotency.c.key == management["Idempotency-Key"]),
+        )
+        assert set(json.loads(record["request"])) == {
+            "execution_type",
+            "scheduled_at",
+            "max_lateness_seconds",
+            "retry_policy",
+            "directory",
+            "manifest",
+        }
+    snapshot = response.json()["tasks"][0]["snapshot"]
+    registered = client.get(route).json()
+    assert Path(registered["manifest_path"]) == path
+    if same_file:
+        assert (
+            snapshot["config_version"] == registered["config_version"] == version(path.read_bytes())
+        )
+    else:
+        assert (
+            "config_version" not in snapshot
+            and registered["config_version"] == before["config_version"]
+        )
+    path.rename(path.with_suffix(".moved"))
+    assert client.post(route + "/submit", json=body, headers=management).json() == response.json()
 
 
 @pytest.mark.parametrize("missing", ["asset", "account"])

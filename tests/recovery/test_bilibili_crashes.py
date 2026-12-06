@@ -1,18 +1,168 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+import socket
 import subprocess
 import sys
+from threading import Event
 
+import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from upload_platform.domain.core import now
+from conftest import save_manifest
+from upload_platform.application.contracts import Empty, Submission
+from upload_platform.domain.core import now, uid
 from upload_platform.execution.leases import ExecutionStore
-from upload_platform.execution.runtime import Supervisor
+from upload_platform.execution.runtime import Supervisor, Worker
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import stop_verified
+from upload_platform.infrastructure.files import read_manifest
 from test_bilibili_runtime import setup_bilibili as setup_bilibili
 from test_process_crashes import env_for, wait_until, cleanup_test_launch
+
+
+def engine_environment(config, tmp_path):
+    deployment = config.bilibili
+    config_file = tmp_path / "deployment.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "executable": str(deployment.executable),
+                "build_id": deployment.build_id,
+                "state_root": str(deployment.state_root),
+                "capabilities_file": str(deployment.capabilities_file),
+                "allow_test_engine": True,
+                "test_arguments": list(deployment.test_arguments),
+            }
+        )
+    )
+    return {**env_for(config), "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file)}
+
+
+@pytest.mark.parametrize(
+    "contents,cancel",
+    [
+        (b"Fixture for a damaged executable", False),
+        (b"", False),
+        (b"Fixture for a damaged executable", True),
+    ],
+    ids=["original-image", "empty-image", "cancelled"],
+)
+def test_windows_rejects_invalid_engine_before_handoff(setup_bilibili, tmp_path, contents, cancel):
+    database, service, _, task_id, _ = setup_bilibili
+    original = service.task(task_id)
+    assert original["retry_policy"]["max_attempts"] >= 2
+    with database.transaction() as conn:
+        conn.execute(
+            update(db.accounts)
+            .where(db.accounts.c.id == original["account_id"])
+            .values(concurrency_limit=1)
+        )
+    image = tmp_path / "invalid.exe"
+    image.write_bytes(contents)
+    with pytest.raises(OSError) as rejected_image:
+        subprocess.run([str(image)], check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    assert rejected_image.value.winerror in (193, 216)
+    broken = db.Database(
+        replace(database.config, bilibili=replace(database.config.bilibili, executable=image))
+    )
+    try:
+        store = ExecutionStore(broken)
+        store.register()
+        attempt = store.claim()
+
+        def cancel_before_create(point):
+            if cancel and point == "after_intent":
+                service.cancel(task_id, uid(), Empty())
+
+        Supervisor(store, cancel_before_create).execute(attempt)
+    finally:
+        broken.close()
+    rejected = service.task(task_id)
+    assert rejected["status"] == ("CANCELLED" if cancel else "FAILED"), rejected
+    saved = rejected["attempt"]
+    assert saved["status"] == ("CANCELLED" if cancel else "PERMANENT_FAILURE")
+    assert saved["error"] == f"engine_invalid_executable_format:{rejected_image.value.winerror}"
+    assert saved["exit_confirmed"] and saved["execution"]["exit_proof"] == "create_process_rejected"
+    assert "pid" not in saved["execution"] and saved["handed_off_at"] is None
+    assert rejected["receipt"] is None
+    with database.read() as conn:
+        leases = db.many(conn, select(db.leases).where(db.leases.c.attempt_id == saved["id"]))
+        assert len(leases) == 2 and len({row["scope"] for row in leases}) == 2
+        assert all(row["released_at"] == saved["ended_at"] for row in leases)
+    events = service.event_page(task_id)["items"]
+    assert any(
+        event["payload"].get("exit_proof") == "create_process_rejected"
+        and event["payload"].get("error") == saved["error"]
+        for event in events
+    )
+    if cancel:
+        return
+
+    # Queue another submission for the same single slot, then restart with the working engine.
+    directory = Path(original["snapshot"]["directory"])
+    manifest = read_manifest(directory)
+    manifest["upload_units"].append({**manifest["upload_units"][0], "id": "other"})
+    save_manifest(directory, manifest)
+    tasks = service.submit(original["work_id"], uid(), Submission())[1]["tasks"]
+    (other,) = [item["task_id"] for item in tasks if item["created"]]
+    stop = Event()
+    worker_db = db.Database(database.config)
+    with ThreadPoolExecutor() as pool:
+        worker = pool.submit(Worker(worker_db, stop=stop).run)
+        try:
+            wait_until(lambda: service.task(other)["status"] == "SUCCEEDED")
+        finally:
+            stop.set()
+            worker.result(timeout=15)
+            worker_db.close()
+    future = now() + sum(original["retry_policy"]["retry_delays_seconds"]) + 1
+    observer = ExecutionStore(database, clock=lambda: future)
+    observer.register()
+    assert observer.recovery_claim() is None and observer.claim() is None
+    assert service.task(task_id)["attempt_count"] == 1
+
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{port.getsockname()[1]}"
+    env = {**engine_environment(database.config, tmp_path), "UPLOAD_PLATFORM_API_URL": url}
+    command = [sys.executable, "-m", "upload_platform"]
+    with (tmp_path / "reupload-api.log").open("w", encoding="utf-8") as log:
+        server = subprocess.Popen(
+            command + ["server"],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            with httpx.Client(base_url=url, trust_env=False) as client:
+
+                def healthy():
+                    try:
+                        return client.get("/api/v1/system/health").is_success
+                    except httpx.ConnectError:
+                        return False
+
+                wait_until(healthy)
+            result = subprocess.run(
+                command + ["--json", "task", "reupload", task_id],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=25,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            assert result.returncode == 0, result.stderr
+            (child,) = json.loads(result.stdout)["operation_result"]["tasks"]
+            assert child["created"] and child["previous_task_id"] == task_id
+            assert service.task(child["task_id"])["status"] == "QUEUED"
+            assert service.task(task_id)["attempt"] == saved
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
 
 
 @pytest.mark.parametrize(
@@ -32,27 +182,12 @@ def test_actual_worker_death_at_bilibili_boundaries(setup_bilibili, tmp_path, po
     import win32job
 
     database, service, _, task_id, control = setup_bilibili
-    deployment = database.config.bilibili
-    config_file = tmp_path / "deployment.json"
-    config_file.write_text(
-        json.dumps(
-            {
-                "executable": str(deployment.executable),
-                "build_id": deployment.build_id,
-                "state_root": str(deployment.state_root),
-                "capabilities_file": str(deployment.capabilities_file),
-                "allow_test_engine": True,
-                "test_arguments": list(deployment.test_arguments),
-            }
-        )
-    )
     marker, gate = tmp_path / "crash.json", tmp_path / "release-crash"
     if point in ("during_bilibili_send", "after_bilibili_send"):
         control.write_text(json.dumps({"gate": str(tmp_path / "hold-engine-before-submit")}))
     helper = Path(__file__).parents[1] / "helpers/worker_once.py"
     environment = {
-        **env_for(database.config),
-        "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file),
+        **engine_environment(database.config, tmp_path),
         "UPLOAD_PLATFORM_TEST_CRASH_GATE": str(gate),
         "BUE_FIXTURE_CONTROL": str(control),
     }
@@ -105,6 +240,8 @@ def test_actual_worker_death_at_bilibili_boundaries(setup_bilibili, tmp_path, po
                 leases = db.many(conn, select(db.leases).where(db.leases.c.released_at.is_(None)))
                 receipts = db.many(conn, select(db.receipts))
             assert bool(leases) == (expected == "RECOVERY_PENDING")
+            if expected == "RECOVERY_PENDING":
+                assert len(leases) == 2 and not task["attempt"]["exit_confirmed"]
             assert len(receipts) == (1 if expected == "SUCCEEDED" else 0)
             if expected == "SUCCEEDED":
                 assert len(service.event_page(task_id)["items"]) == len(

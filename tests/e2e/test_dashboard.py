@@ -525,7 +525,24 @@ def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, 
 
         target["enabled"] = True
         save_manifest(directory, manifest)
+        (account,) = env.http.get("/accounts").json()["items"]
+
+        def set_account_enabled(enabled):
+            changed = env.http.patch(
+                "/accounts/" + account["id"],
+                json={"enabled": enabled},
+                headers={"Idempotency-Key": str(uuid4())},
+            )
+            assert changed.status_code == 200 and changed.json()["status"] == "ACTIVE"
+
+        set_account_enabled(False)
         open_form()
+        with page.expect_response(lambda reply: reply.url.endswith("/preview")) as disabled:
+            preview.click()
+        assert disabled.value.status == 409
+        expect(page.get_by_role("alert")).to_contain_text("目标账号已手动停用")
+        assert env.http.get("/tasks").json()["items"] == []
+        set_account_enabled(True)
         preview.click()
         expect(submit).to_be_enabled()
         submit.click()

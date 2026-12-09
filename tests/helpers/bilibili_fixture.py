@@ -83,7 +83,7 @@ def main():
         req = json.loads(sys.stdin.readline())
         root = Path(req["state_root"])
         root.mkdir(parents=True, exist_ok=True)
-        mid = control.get("login_mid", req.get("expected_mid") or "42")
+        mid = req.get("expected_mid") or "42"
         failure = control.get("maintenance_failure") and args.operation != "validate"
         failure = failure or (args.operation == "validate" and control.get("invalid_credential"))
         result = {
@@ -212,7 +212,6 @@ def main():
     state = {
         "succeeded": "accepted",
         "retryable": "not_submitted",
-        "permanent": "not_submitted",
         "uncertain": "unknown",
     }[outcome]
     receipt = None

@@ -227,7 +227,7 @@ def test_transaction_failure_returns_503_not_success(api, service, work_factory)
     assert api.get("/api/v1/works").json()["items"] == []
 
 
-def test_client_log_before_network_and_resume(config, monkeypatch):
+def test_client_log_before_network_and_resume(config):
     client = Client(config)
     seen = []
 

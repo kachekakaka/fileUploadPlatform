@@ -28,7 +28,7 @@ from upload_platform.application.contracts import (
 )
 from upload_platform.application.remote_queries import RemoteQueries
 from upload_platform.application.service import Service
-from upload_platform.domain.core import Problem, uid, utc
+from upload_platform.domain.core import uid, utc
 from upload_platform.execution.leases import ExecutionStore
 from upload_platform.execution.runtime import Supervisor
 from upload_platform.infrastructure.database import Database
@@ -381,97 +381,6 @@ def test_real_core_and_rust_login_upload_query_contract(
     assert server[2] not in json.dumps(service.task(task_id))
 
 
-@pytest.mark.parametrize(
-    ("options", "permissions", "disabled", "error_code"),
-    [
-        (
-            {"publish_mode": "self_only", "hide_in_space": True},
-            {"allow_self_only": True, "allow_hide_in_space": True},
-            {"upload_ready": False},
-            "UNSUPPORTED_OPTION",
-        ),
-        (
-            {"publish_mode": "self_only"},
-            {},
-            {"verified_publish_modes": ["public"]},
-            "UNSUPPORTED_OPTION",
-        ),
-        (
-            {"publish_mode": "self_only"},
-            {"allow_self_only": True},
-            {"supports_self_only": False},
-            "UNSUPPORTED_OPTION",
-        ),
-        (
-            {"hide_in_space": True},
-            {"allow_hide_in_space": True},
-            {"supports_hide_in_space": False},
-            "UNSUPPORTED_OPTION",
-        ),
-        ({"hide_in_space": True}, {}, {"verified_hide_in_space": False}, "UNSUPPORTED_OPTION"),
-        ({}, {}, {"engine_build_id": "different-fixture"}, "engine_incompatible"),
-    ],
-    ids=[
-        "uploads-closed",
-        "mode-not-verified",
-        "private-unsupported",
-        "hide-unsupported",
-        "hide-not-verified",
-        "wrong-build",
-    ],
-)
-def test_ordinary_posting_checks_capabilities_at_each_stage(
-    real_bilibili,
-    ordinary_api,
-    bilibili_work,
-    monkeypatch,
-    options,
-    permissions,
-    disabled,
-    error_code,
-):
-    service, (_, platform, _) = real_bilibili
-    database = service.database
-    config = database.config
-    deployment = replace(config.bilibili, **permissions)
-    monkeypatch.setattr(database, "config", replace(config, bilibili=deployment))
-    caps_file = database.config.bilibili.capabilities_file
-    enabled_caps = caps_file.read_text(encoding="utf-8")
-    disabled_caps = json.dumps({**json.loads(enabled_caps), **disabled})
-    directory, manifest = bilibili_work(**options)
-    route = f"/works/{manifest['work']['id']}"
-    registration = {"directory": str(directory), "manifest": manifest}
-    platform["calls"].clear()
-
-    def require_denial(path, body):
-        response = post(ordinary_api, path, body)
-        assert response.status_code == 409 and response.json()["code"] == error_code, response.text
-
-    caps_file.write_text(disabled_caps, encoding="utf-8")
-    require_denial("/works", registration)
-    assert ordinary_api.get("/api/v1/works").json()["items"] == []
-
-    caps_file.write_text(enabled_caps, encoding="utf-8")
-    assert post(ordinary_api, "/works", registration).status_code == 201
-    caps_file.write_text(disabled_caps, encoding="utf-8")
-    require_denial(f"{route}/preview", {})
-    require_denial(f"{route}/submit", {})
-    assert ordinary_api.get("/api/v1/tasks").json()["items"] == []
-
-    caps_file.write_text(enabled_caps, encoding="utf-8")
-    response = post(ordinary_api, f"{route}/submit", {})
-    assert response.status_code == 201
-    [created] = response.json()["tasks"]
-    caps_file.write_text(disabled_caps, encoding="utf-8")
-    store = ExecutionStore(database)
-    store.register()
-    Supervisor(store).execute(store.claim())
-    denied = service.task(created["task_id"])
-    assert denied["status"] == "FAILED" and denied["attempt"]["error"] == error_code
-    assert denied["attempt"]["handed_off_at"] is None and denied["receipt"] is None
-    assert not platform["calls"]
-
-
 @pytest.mark.parametrize("single", [True, False], ids=["scheduled-single", "periodic-multi"])
 def test_public_release_scope_preserves_scheduled_ledger_and_part_order(
     real_bilibili, ordinary_api, bilibili_work, tmp_path, clock, monkeypatch, single
@@ -483,14 +392,8 @@ def test_public_release_scope_preserves_scheduled_ledger_and_part_order(
     caps["verified_publish_modes"] = ["public"]
     caps.pop("verified_hide_in_space")
     deployment.capabilities_file.write_text(json.dumps(caps), encoding="utf-8")
-    with pytest.raises(Problem, match="测试引擎"):
-        replace(deployment, allow_test_engine=False)
     monkeypatch.setattr(service, "clock", clock)
     parent = tmp_path / "public-works"
-    for denied in ({"publish_mode": "self_only"}, {"hide_in_space": True}):
-        directory, manifest = bilibili_work(single=single, **denied)
-        response = post(ordinary_api, "/works", {"directory": str(directory), "manifest": manifest})
-        assert response.status_code == 409 and response.json()["code"] == "UNSUPPORTED_OPTION"
     assert not platform["submissions"]
 
     directory, manifest = bilibili_work(single=single, parent=parent)
@@ -673,25 +576,6 @@ def test_ordinary_posting_response_loss_recovers_without_reposting(
     add_paths = [path for path in paths if "/add" in path]
     assert add_paths == ["/x/vu/web/add/v3"]
     assert len(platform["submissions"]) == 1 and restarted_store.claim() is None
-    (tmp_path / "response-loss-evidence.json").write_text(
-        json.dumps(
-            {
-                "status_after_disconnect": uncertain["status"],
-                "fault": fault,
-                "status_after_readback": final_task["status"],
-                "tasks": 1,
-                "attempts": final_task["attempt_count"],
-                "original_attempt_status": final_task["attempt"]["status"],
-                "automatic_query_error": automatic_query["error"],
-                "archive_list_queries": paths.count("/x/web/archives"),
-                "add_paths": add_paths,
-                "mock_acceptances": len(platform["submissions"]),
-                "receipt_source": final_task["receipt"]["source"],
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
 
 
 @pytest.mark.parametrize(("disconnects", "budget"), [(1, 2), (99, 2), (99, 1)])

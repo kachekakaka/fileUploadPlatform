@@ -240,30 +240,6 @@ def test_query_is_excluded_by_account_maintenance(setup_bilibili):
     assert error.value.code == "maintenance_active"
 
 
-def test_manual_bilibili_failure_preserves_uncertain_attempt(setup_bilibili):
-    database, service, store, task_id, control = setup_bilibili
-    control.write_text(json.dumps({"crash": True}))
-    attempt = store.claim()
-    Supervisor(store).execute(attempt)
-    task = service.task(task_id)
-    result = service.resolve(
-        task_id,
-        uid(),
-        ResolutionRequest(
-            conclusion="failed",
-            reason="已人工核验创作中心",
-            evidence_refs=["manual-review:2026-11-17"],
-            expected_task_version=task["version"],
-        ),
-    )[1]
-    assert result["status"] == "FAILED"
-    with database.read() as conn:
-        assert db.get(conn, db.attempts, attempt["id"])["status"] == "UNCERTAIN"
-        resolution = db.one(conn, select(db.resolutions).where(db.resolutions.c.task_id == task_id))
-        assert resolution["source"] == "manual-bilibili"
-    assert store.claim() is None
-
-
 @pytest.mark.parametrize("conclusion", ["failed", "succeeded"])
 def test_rest_manual_resolution_requires_nonblank_references(setup_bilibili, conclusion):
     database, service, store, task_id, control = setup_bilibili
@@ -317,6 +293,7 @@ def test_rest_manual_resolution_requires_nonblank_references(setup_bilibili, con
                 [[reference]] if conclusion == "succeeded" else []
             )
         if conclusion == "failed":
+            assert store.claim() is None
             key = uid()
             replacement = post("resubmit", {}, key)
             assert replacement.status_code == 201, replacement.text

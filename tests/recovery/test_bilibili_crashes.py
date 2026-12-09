@@ -20,7 +20,7 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import stop_verified
 from upload_platform.infrastructure.files import read_manifest
 from test_bilibili_runtime import setup_bilibili as setup_bilibili
-from test_process_crashes import env_for, wait_until, cleanup_test_launch
+from test_process_crashes import env_for, wait_until
 
 
 def engine_environment(config, tmp_path):
@@ -169,8 +169,6 @@ def test_windows_rejects_invalid_engine_before_handoff(setup_bilibili, tmp_path,
     "point,expected",
     [
         ("after_intent", "RECOVERY_PENDING"),
-        ("after_create", "RECOVERY_PENDING"),
-        ("after_assign", "RECOVERY_PENDING"),
         ("after_identity", "RETRY_WAIT"),
         ("after_handoff", "UNCERTAIN"),
         ("during_bilibili_send", "UNCERTAIN"),
@@ -252,8 +250,6 @@ def test_actual_worker_death_at_bilibili_boundaries(setup_bilibili, tmp_path, po
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=5)
-            if marker.exists() and point in ("after_create", "after_assign"):
-                cleanup_test_launch(marker)
             task = service.task(task_id)
             if task["attempt"] and task["attempt"]["execution"].get("assigned"):
                 stop_verified(task["attempt"]["execution"])

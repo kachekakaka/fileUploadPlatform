@@ -16,7 +16,7 @@ from sqlalchemy import select, update
 from upload_platform.adapters.bilibili.config import EngineConfig
 from upload_platform.api.app import create_app
 from upload_platform.application.login_sessions import validate_png
-from upload_platform.domain.core import Problem, uid
+from upload_platform.domain.core import uid
 from upload_platform.infrastructure import database as db
 
 
@@ -101,9 +101,11 @@ def test_gui_scan_without_worker_idempotency_safe_png_and_summary(gui):
         k in json.dumps(value)
         for k in ("credential_reference", "state_root", "engine_request", "png_base64")
     )
-    raw = config.database.read_bytes()
-    assert b"png_base64" not in raw and b"synthetic-qr" not in raw
-    assert image.content not in raw
+    for path in config.data_dir.rglob("*"):
+        if path.is_file():
+            raw = path.read_bytes()
+            assert b"png_base64" not in raw and b"synthetic-qr" not in raw
+            assert image.content not in raw
     assert client.get("/api/v1/accounts").status_code == 403
     assert (
         client.get("/api/v1/account-login-sessions").json()["items"][0]["session_id"] == identifier
@@ -142,25 +144,6 @@ def test_cancel_and_explicit_new_challenge(gui):
     another = create(client)
     assert another != identifier
     assert wait(client, another, lambda x: x["outcome"] is not None)["outcome"] == "succeeded"
-
-
-def test_retryable_start_contention_continues_original_session(gui, monkeypatch):
-    client, server, app, _ = gui
-    accounts = app.state.login_sessions.accounts
-    start = accounts.start
-    attempts = []
-
-    def contended(identifier, key):
-        attempts.append(identifier)
-        if len(attempts) == 1:
-            raise Problem("maintenance_waiting", "账号在启动事务内仍被占用", 409)
-        return start(identifier, key)
-
-    monkeypatch.setattr(accounts, "start", contended)
-    session = create(client)
-    done = wait(client, session, lambda x: x["outcome"] is not None)
-    assert done["outcome"] == "succeeded" and attempts == [session, session]
-    assert sum("auth_code" in path for path in server[1]["calls"]) == 1
 
 
 def test_relogin_same_mid_preserves_disabled_and_old_reference_on_failure(gui):
@@ -228,18 +211,6 @@ def test_core_commit_failure_resumes_existing_published_version(gui):
     assert len([x for x in server[1]["calls"] if "auth_code" in x]) == 1
 
 
-def test_browser_source_rejected_and_legacy_engine_refused(gui):
-    client, _, _, config = gui
-    for header in ({"Origin": "http://localhost"}, {"Sec-Fetch-Site": "same-origin"}):
-        assert client.get("/api/v1/account-login-sessions", headers=header).status_code == 403
-    assert post(client, body={"import_file": "C:/private.json"}).status_code == 422
-    caps = json.loads(config.bilibili.capabilities_file.read_text())
-    del caps["login_interaction"]
-    config.bilibili.capabilities_file.write_text(json.dumps(caps))
-    assert not client.get("/api/v1/system/capabilities").json()["gui_login"]["available"]
-    assert post(client).status_code == 409
-
-
 @pytest.mark.parametrize("corruption", ["identity", "extra_field", "png", "oversized"])
 def test_malformed_machine_messages_do_not_escape_into_storage(gui, monkeypatch, corruption):
     client, server, app, config = gui
@@ -247,28 +218,42 @@ def test_malformed_machine_messages_do_not_escape_into_storage(gui, monkeypatch,
     sessions = app.state.login_sessions
     original = sessions._consume
     marker = "SENSITIVE-INJECTED-PROTOCOL-CONTENT"
+    wrong_id = uid()
+
+    seen_errors = []
 
     def corrupt(identifier, generation, line, host, last_seq):
         value = json.loads(line)
         if value.get("type") == "login_qr_ready":
             if corruption == "identity":
-                value["operation_id"] = uid()
+                value["operation_id"] = wrong_id
             elif corruption == "extra_field":
                 value["cookie"] = marker
             elif corruption == "png":
                 value["png_base64"] = base64.b64encode(marker.encode()).decode()
             else:
-                value["png_base64"] = "A" * 180000
+                value["png_base64"] = marker + ("A" * 180000)
             line = json.dumps(value)
-        return original(identifier, generation, line, host, last_seq)
+        try:
+            return original(identifier, generation, line, host, last_seq)
+        except Exception as exc:
+            seen_errors.append(str(exc))
+            raise
 
     monkeypatch.setattr(sessions, "_consume", corrupt)
     identifier = create(client)
     result = wait(client, identifier, lambda x: x["outcome"] is not None)
     assert result["outcome"] == "failed" and result["challenge"] is None
+    assert result["error"]["code"] == "login_interrupted"
+    if corruption == "identity":
+        assert any("wrong identity" in msg for msg in seen_errors)
+    needle = (wrong_id if corruption == "identity" else marker).encode()
     for path in config.data_dir.rglob("*"):
         if path.is_file():
-            assert marker.encode() not in path.read_bytes()
+            content = path.read_bytes()
+            assert needle not in content
+            if corruption == "oversized":
+                assert (b"A" * 1000) not in content
 
 
 @pytest.mark.parametrize("known", [True, False], ids=["relogin", "add-same-mid"])

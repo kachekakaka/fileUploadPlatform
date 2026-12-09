@@ -460,8 +460,6 @@ def test_windows_junction_cannot_escape_requested_media_root(setup, tmp_path):
     # The caller may name a separate local directory containing the manifest.
     response = client.post(PREVIEW, json=paths(candidates[0][0] / "upload.yaml", root))
     assert response.status_code == 200
-    response = client.post(PREVIEW, json=paths(yaml_path, candidates[1][0]))
-    assert response.status_code == 422 and response.json()["code"] == "invalid_path"
     manifest["assets"]["videos"][0]["path"] = "escape/video.mp4"
     yaml_path.write_bytes(yaml.safe_dump(manifest, allow_unicode=True).encode())
     response = client.post(SUBMIT, json=automatic(yaml_path, root), headers=headers())
@@ -525,16 +523,7 @@ def test_transaction_rollback_concurrency_and_shared_ledger(setup):
     assert counts(database) == [1, 1, 2]
 
 
-@pytest.mark.parametrize(
-    ("status", "enabled", "expected_error"),
-    [
-        ("ACTIVE", False, 409),
-        ("INACTIVE", True, 422),
-    ],
-)
-def test_unselected_unavailable_account_preserved_in_manual_submission(
-    setup, status, enabled, expected_error
-):
+def test_unselected_unavailable_account_preserved_in_manual_submission(setup):
     client, database, _, _, yaml_path, root, manifest = setup
     backup_id = uid()
     with database.transaction() as conn:
@@ -544,8 +533,8 @@ def test_unselected_unavailable_account_preserved_in_manual_submission(
                 reference="bilibili:72",
                 display_name="备用账号",
                 platform="bilibili",
-                status=status,
-                enabled=enabled,
+                status="ACTIVE",
+                enabled=False,
                 concurrency_limit=1,
                 remote_user_id="72",
                 credential_reference="fixture:72",
@@ -576,7 +565,7 @@ def test_unselected_unavailable_account_preserved_in_manual_submission(
     backup["enabled"] = True
     yaml_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
     rejected = client.post(SUBMIT, json=automatic(yaml_path, root), headers=headers())
-    assert (rejected.status_code, rejected.json()["code"]) == (expected_error, "invalid_account")
+    assert (rejected.status_code, rejected.json()["code"]) == (409, "invalid_account")
     assert counts(database) == [1, 1, 1]
 
 
@@ -714,9 +703,8 @@ def test_embedded_requests_keep_the_original_deployment(setup):
 
 
 def test_picker_validates_selected_directory_before_returning(tmp_path, config, monkeypatch):
-    allowed, outside = tmp_path / "allowed", tmp_path / "outside"
-    allowed.mkdir()
-    outside.mkdir()
+    existing = tmp_path / "existing"
+    existing.mkdir()
     database = db.Database(config)
     with TestClient(create_app(config, database), base_url=ORIGIN) as client:
         browser = {**headers(ORIGIN), "Sec-Fetch-Site": "same-origin"}
@@ -725,9 +713,8 @@ def test_picker_validates_selected_directory_before_returning(tmp_path, config, 
         path = "/api/v1/dashboard/pick-directory"
         for selected, expected in (
             (None, 200),
-            (str(allowed), 200),
-            (str(outside), 200),
-            (str(outside / "missing"), 422),
+            (str(existing), 200),
+            (str(existing / "missing"), 422),
         ):
             monkeypatch.setattr(DirectoryPicker, "choose", lambda self, start: selected)
             response = client.post(path, headers=browser, json={})

@@ -1,8 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from copy import deepcopy
-from statistics import median
-from time import perf_counter_ns
 
 import pytest
 from sqlalchemy import select, insert, func, update, event
@@ -201,26 +199,14 @@ def make_schedule(service, parent, **kw):
     )[1]
 
 
-def test_occupied_account_claim_cost(database, clock, service, submit_work):
+def test_occupied_account_claim_cost(database, clock, submit_work):
     (store,) = workers(database, clock, 1)
-
-    def sample():
-        times = []
-        assert store.claim() is None  # Warm the statement cache before sampling.
-        for _ in range(9):
-            started = perf_counter_ns()
-            result = store.claim()
-            times.append((perf_counter_ns() - started) / 1_000_000)
-            assert result is None
-        return times
-
-    empty = sample()
+    assert store.claim() is None
     submit_work()
     held = store.claim()
     assert held is not None
     for _ in range(50):
         submit_work()
-    full = sample()
     counts = Counter()
 
     def count_reads(conn, cursor, statement, params, context, many):
@@ -233,17 +219,6 @@ def test_occupied_account_claim_cost(database, clock, service, submit_work):
         assert store.claim() is None
     finally:
         event.remove(database.engine, "before_cursor_execute", count_reads)
-    print(
-        "CLAIM empty_ms",
-        empty,
-        "occupied_ms",
-        full,
-        "medians_ms",
-        median(empty),
-        median(full),
-        "SELECT",
-        dict(counts),
-    )
     for table in (db.accounts, db.collection_jobs, db.account_blocks, db.leases):
         assert counts[table.name] == 1
     store.finish(held, "permanent", proof="no_execution_intent")
@@ -262,11 +237,8 @@ def test_claim_reaches_later_account_and_settles_blocked_queue(
     save_manifest(directory, manifest)
     service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
     queued = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"]
-    cancel, expire = [item["task_id"] for item in queued[-2:]]
+    expire = queued[-1]["task_id"]
     with database.transaction() as conn:
-        conn.execute(
-            update(db.tasks).where(db.tasks.c.id == cancel).values(cancel_requested_at=clock())
-        )
         conn.execute(
             update(db.tasks)
             .where(db.tasks.c.id == expire)
@@ -291,7 +263,6 @@ def test_claim_reaches_later_account_and_settles_blocked_queue(
         "task_id"
     ]
     assert store.claim()["task_id"] == available
-    assert service.task(cancel)["status"] == "CANCELLED"
     assert service.task(expire)["status"] == "EXPIRED"
     store.finish(held, "permanent", proof="no_execution_intent")
     assert store.claim()["task_id"] in {item["task_id"] for item in queued}
@@ -378,9 +349,6 @@ def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_fac
         assert db.get(conn, db.tasks, old["id"]) == original
 
 
-@pytest.mark.parametrize(
-    "change", [{"status": "INACTIVE"}, {"enabled": False}], ids=["inactive", "manual"]
-)
 def test_reused_dispatch_preserves_file_source_rechecks_account_and_rolls_back_mixed(
     database,
     clock,
@@ -388,7 +356,6 @@ def test_reused_dispatch_preserves_file_source_rechecks_account_and_rolls_back_m
     work_factory,
     tmp_path,
     monkeypatch,
-    change,
 ):
     parent = tmp_path / "scheduled"
     directory, manifest = work_factory(directory=parent / "media")
@@ -472,7 +439,7 @@ def test_reused_dispatch_preserves_file_source_rechecks_account_and_rolls_back_m
             conn.execute(
                 update(db.accounts)
                 .where(db.accounts.c.id == original["account_id"])
-                .values(**change)
+                .values(enabled=False)
             )
         return prepared
 

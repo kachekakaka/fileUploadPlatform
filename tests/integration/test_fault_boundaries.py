@@ -88,7 +88,7 @@ def test_process_concurrent_database_initialization(config):
     database.close()
 
 
-def test_busy_timeout_is_unavailable_and_does_not_cache_success(database, service, work_factory):
+def test_busy_timeout_is_unavailable_and_does_not_cache_success(database, work_factory):
     directory, manifest = work_factory()
     config = Config(database.config.data_dir, busy_timeout_ms=50)
     competitor = db.Database(config)

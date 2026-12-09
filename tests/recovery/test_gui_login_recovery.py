@@ -55,15 +55,8 @@ def test_cancel_racing_reliable_result_returns_success(gui, monkeypatch):
     original = sessions._finish
 
     def raced(identifier, generation):
-        # The engine has actually published a credential/result and exited.
-        with app.state.database.transaction() as conn:
-            current = db.get(conn, db.account_maintenance, identifier)
-            meta = {**current["execution"]["login_session"], "cancel_requested": True}
-            conn.execute(
-                update(db.account_maintenance)
-                .where(db.account_maintenance.c.id == identifier)
-                .values(execution={**current["execution"], "login_session": meta})
-            )
+        # The engine has actually published a credential/result and exited, while cancel arrives.
+        assert post(client, f"/{identifier}/cancel").status_code == 202
         return original(identifier, generation)
 
     monkeypatch.setattr(sessions, "_finish", raced)
@@ -114,7 +107,7 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
         "PYTHONUTF8": "1",
     }
     helper = Path(__file__).parents[1] / "helpers" / "gui_server.py"
-    processes, handles = [], []
+    processes = []
 
     def launch(crash=None):
         stream = (tmp_path / f"server-{len(processes)}.log").open("wb")
@@ -153,35 +146,23 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
         identifier = create(client)
         if point == "qr":
             first = wait(client, identifier, lambda x: x["challenge"] is not None)
-            # Keep independent real OS handles, so this case has verifiable exit evidence.
-            import win32api
-            import win32job
-            from upload_platform.config import Config
-            from upload_platform.infrastructure.database import Database
-
-            database = Database(Config(data))
-            with database.read() as conn:
-                record = db.get(conn, db.account_maintenance, identifier)
-            execution = record["execution"]
-            handles.extend(
-                [
-                    win32api.OpenProcess(0x1000 | 0x100000, False, execution["pid"]),
-                    win32job.OpenJobObject(0x0004, False, execution["job_name"]),
-                ]
-            )
-            database.close()
             process.terminate()
         process.wait(timeout=20)
         if point != "qr":
             assert process.returncode == 83 and (tmp_path / "crash-marker").exists()
         launch()
-        result = wait(client, identifier, lambda x: x["outcome"] is not None)
-        assert result["outcome"] == ("failed" if point == "qr" else "succeeded"), result
-        assert len([x for x in server[1]["calls"] if "auth_code" in x]) == 1
         if point == "qr":
+            # Without an external Job handle, API death destroys the named Job and leaves
+            # no exit proof, so restart recovery must stay conservatively in recovering.
+            result = wait(client, identifier, lambda x: x["phase"] == "recovering")
+            assert result["outcome"] is None and not result["can_retry"], result
+            assert result["error"]["code"] == "login_recovery_required"
             assert client.get(first["challenge"]["image_path"]).status_code == 410
         else:
+            result = wait(client, identifier, lambda x: x["outcome"] is not None)
+            assert result["outcome"] == "succeeded", result
             assert len(list((tmp_path / "crash-private" / "credentials").glob("*.json"))) == 1
+        assert len([x for x in server[1]["calls"] if "auth_code" in x]) == 1
     finally:
         client.close()
         for process, stream in processes:
@@ -189,8 +170,6 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
                 process.terminate()
                 process.wait(timeout=10)
             stream.close()
-        for handle in handles:
-            handle.Close()
         # Cleanup only this test's identified engine, including on an assertion failure.
         if data.exists():
             from upload_platform.config import Config

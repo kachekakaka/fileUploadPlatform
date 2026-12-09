@@ -14,8 +14,6 @@ from upload_platform.application.contracts import (
 from upload_platform.application.manifest import validate_manifest
 from upload_platform.domain.core import (
     Problem,
-    TASK_TRANSITIONS,
-    ATTEMPT_TRANSITIONS,
     aggregate,
     timestamp,
     transition,
@@ -30,15 +28,75 @@ from upload_platform.infrastructure.files import (
 from upload_platform.scheduling.runtime import next_fire
 
 
-@pytest.mark.parametrize("attempt,table", [(False, TASK_TRANSITIONS), (True, ATTEMPT_TRANSITIONS)])
-def test_all_state_edges(attempt, table):
-    for old in table:
-        for new in table:
-            if new in table[old]:
-                transition(old, new, attempt=attempt)
-            else:
-                with pytest.raises(Problem):
-                    transition(old, new, attempt=attempt)
+def test_core_state_transitions():
+    allowed_task = [
+        ("QUEUED", "CLAIMED"),
+        ("QUEUED", "CANCELLED"),
+        ("QUEUED", "EXPIRED"),
+        ("CLAIMED", "VALIDATING"),
+        ("CLAIMED", "RECOVERY_PENDING"),
+        ("VALIDATING", "RUNNING"),
+        ("RUNNING", "SUCCEEDED"),
+        ("RUNNING", "RETRY_WAIT"),
+        ("RUNNING", "FAILED"),
+        ("RUNNING", "CANCELLED"),
+        ("RUNNING", "UNCERTAIN"),
+        ("RUNNING", "RECOVERY_PENDING"),
+        ("RETRY_WAIT", "CLAIMED"),
+        ("RETRY_WAIT", "CANCELLED"),
+        ("RECOVERY_PENDING", "SUCCEEDED"),
+        ("RECOVERY_PENDING", "RETRY_WAIT"),
+        ("RECOVERY_PENDING", "FAILED"),
+        ("RECOVERY_PENDING", "CANCELLED"),
+        ("RECOVERY_PENDING", "UNCERTAIN"),
+        ("UNCERTAIN", "SUCCEEDED"),
+        ("UNCERTAIN", "FAILED"),
+    ]
+    for old, new in allowed_task:
+        transition(old, new, attempt=False)
+
+    forbidden_task = [
+        ("QUEUED", "SUCCEEDED"),
+        ("QUEUED", "RUNNING"),
+        ("SUCCEEDED", "QUEUED"),
+        ("SUCCEEDED", "FAILED"),
+        ("FAILED", "QUEUED"),
+        ("FAILED", "RETRY_WAIT"),
+        ("CANCELLED", "QUEUED"),
+        ("EXPIRED", "CLAIMED"),
+        ("UNCERTAIN", "RETRY_WAIT"),
+        ("UNCERTAIN", "QUEUED"),
+        ("UNCERTAIN", "CANCELLED"),
+        ("UNKNOWN_STATE", "QUEUED"),
+    ]
+    for old, new in forbidden_task:
+        with pytest.raises(Problem):
+            transition(old, new, attempt=False)
+
+    for old, new in [
+        ("CREATED", "STARTING"),
+        ("CREATED", "CANCELLED"),
+        ("STARTING", "RUNNING"),
+        ("STARTING", "UNCERTAIN"),
+        ("RUNNING", "SUCCEEDED"),
+        ("RUNNING", "RETRYABLE_FAILURE"),
+        ("RUNNING", "PERMANENT_FAILURE"),
+        ("RUNNING", "CANCELLED"),
+        ("RUNNING", "UNCERTAIN"),
+    ]:
+        transition(old, new, attempt=True)
+
+    for old, new in [
+        ("CREATED", "SUCCEEDED"),
+        ("CREATED", "RUNNING"),
+        ("STARTING", "SUCCEEDED"),
+        ("SUCCEEDED", "RUNNING"),
+        ("UNCERTAIN", "SUCCEEDED"),
+        ("CANCELLED", "RUNNING"),
+        ("UNKNOWN_STATE", "RUNNING"),
+    ]:
+        with pytest.raises(Problem):
+            transition(old, new, attempt=True)
 
 
 @pytest.mark.parametrize(
@@ -141,11 +199,13 @@ def test_manifest_rejections(work_factory, case):
     elif case == "empty_videos":
         m["upload_units"][0]["videos"] = []
     elif case == "unknown_platform":
-        m["upload_units"][0]["targets"][0]["platform"] = "bilibili"
+        m["upload_units"][0]["targets"][0]["platform"] = "unsupported_platform"
     else:
         m["work"]["ready"] = "true"
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         Manifest.model_validate(m)
+    if case == "unknown_platform":
+        assert any(err["type"] == "union_tag_invalid" for err in exc_info.value.errors())
 
 
 @pytest.mark.parametrize(

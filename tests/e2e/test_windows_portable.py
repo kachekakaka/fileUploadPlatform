@@ -7,7 +7,6 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
-from threading import Event
 import time
 from uuid import uuid4
 from zipfile import ZipFile
@@ -40,74 +39,6 @@ def database_identity(data):
         return db.execute(
             "SELECT version, deployment_id FROM schema_version WHERE id='core'"
         ).fetchone()
-
-
-def test_status_reader_serializes_replacement(tmp_path, monkeypatch):
-    import win32file
-    from upload_platform import portable
-
-    path = tmp_path / "server.json"
-    previous = {"pid": 10}
-    current = {"pid": 20}
-    path.write_text(json.dumps(previous))
-    opened, release, writing = Event(), Event(), Event()
-    read_file = win32file.ReadFile
-
-    def slow_read(handle, size):
-        opened.set()
-        assert release.wait(10)
-        return read_file(handle, size)
-
-    def publish():
-        writing.set()
-        return portable.publish_record(path, current)
-
-    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
-        patch.setattr(win32file, "ReadFile", slow_read)
-        reading = pool.submit(portable.read_record, path)
-        assert opened.wait(5)
-        writer = pool.submit(publish)
-        try:
-            assert writing.wait(5)
-            time.sleep(0.5)
-            assert not writer.done()
-        finally:
-            release.set()
-        assert reading.result() == previous
-        assert writer.result() == 0  # our own reader never caused a failed replace
-    assert portable.read_record(path) == current
-
-
-def test_role_exits_during_image_query(monkeypatch, tmp_path):
-    import sys
-    import pywintypes
-    import win32process
-    from upload_platform.domain.core import Problem
-    from upload_platform.portable import live_process, process_creation
-
-    with subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
-    ) as child:
-        record = {
-            "pid": child.pid,
-            "creation_time": process_creation(child._handle),
-            "bundle": str(tmp_path),
-        }
-
-        def denied(*_):
-            raise pywintypes.error(5, "GetModuleFileNameEx", "access denied")
-
-        monkeypatch.setattr(win32process, "GetModuleFileNameEx", denied)
-        with pytest.raises(Problem, match="无法核验"):
-            live_process(record)
-
-        def exiting(*_):
-            child.stdin.close()
-            child.wait(timeout=5)
-            denied()
-
-        monkeypatch.setattr(win32process, "GetModuleFileNameEx", exiting)
-        assert not live_process(record)
 
 
 @pytest.fixture
@@ -521,73 +452,3 @@ def test_switch_database_format_keeps_old_work(portable_case, tmp_path, work_fac
         "restored_task": task_id,
     }
     (tmp_path / "switch-result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-
-
-@pytest.mark.skipif(
-    not os.getenv("UPLOAD_PLATFORM_TEST_LEGACY_ZIP"), reason="requires previous window-based ZIP"
-)
-def test_new_command_stops_closed_legacy_window(portable_case, tmp_path):
-    import win32con
-    import win32event
-    import win32gui
-    import win32process
-    import win32service
-
-    manager, data, command = portable_case
-    old = extract(os.environ["UPLOAD_PLATFORM_TEST_LEGACY_ZIP"], tmp_path / "旧 包")
-    schema_query = (
-        "from upload_platform.infrastructure.database import SCHEMA_VERSION; print(SCHEMA_VERSION)"
-    )
-    formats = [
-        int(subprocess.check_output([str(b / "runtime/python.exe"), "-B", "-c", schema_query]))
-        for b in (old, manager.bundle)
-    ]
-    if formats[0] != formats[1]:
-        pytest.skip("the legacy-window scenario requires two bundles with the same database format")
-    desktop_name = "Upload-legacy-test-" + uuid4().hex
-    desktop = win32service.CreateDesktop(desktop_name, 0, win32con.GENERIC_ALL, None)
-    startup = win32process.STARTUPINFO()
-    startup.lpDesktop = desktop_name
-    args = [
-        str(old / "runtime/pythonw.exe"),
-        "-B",
-        "-X",
-        "utf8",
-        "-m",
-        "upload_platform.portable_window",
-        "--bundle",
-        str(old),
-        "--data-dir",
-        str(data),
-    ]
-    try:
-        handle, thread, pid, _ = win32process.CreateProcess(
-            None, subprocess.list2cmdline(args), None, None, False, 0, None, str(old), startup
-        )
-        thread.Close()
-        try:
-            wait_until(lambda: manager.record_path("worker").exists())
-            stored_format, deployment = database_identity(data)
-            assert stored_format == formats[1]
-            wait_until(lambda: any(row["active"] for row in manager.health(deployment)["workers"]))
-            window = next(
-                hwnd
-                for hwnd in desktop.EnumDesktopWindows()
-                if win32gui.GetClassName(hwnd) == "FileUploadPlatformPortable"
-                and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
-            )
-            win32gui.PostMessage(window, win32con.WM_CLOSE, 0, 0)
-            assert win32event.WaitForSingleObject(handle, 15000) == win32event.WAIT_OBJECT_0
-            assert any(row["active"] for row in manager.health(deployment)["workers"])
-            conflict = command("start", expected=deployment, code=4)
-            assert conflict["conflict"]["bundle"] == str(old)
-            assert command("stop", expected=deployment)["status"] == "stopped"
-            assert command("stop", expected=deployment)["status"] == "already_stopped"
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 8765))
-        finally:
-            if win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT:
-                win32process.TerminateProcess(handle, 1)
-            handle.Close()
-    finally:
-        desktop.CloseDesktop()

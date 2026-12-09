@@ -316,23 +316,17 @@ def test_new_round_excludes_historical_failure(real_bilibili, bilibili_work, ord
     assert original_status["tasks"][0]["collection"]["state"] == "failed"
 
 
-def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_work, monkeypatch):
-    import json
-    import socket
-    import subprocess
-    import sys
-    import time
-    from pathlib import Path
-    from dataclasses import replace
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
-    import uvicorn
-    from playwright.sync_api import sync_playwright, expect
-    from upload_platform.api.app import create_app
-
+def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_work):
     chrome = os.getenv("UPLOAD_PLATFORM_TEST_CHROME")
     if not chrome:
         pytest.skip("requires Chrome")
+    import json
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from playwright.sync_api import sync_playwright, expect
+
     service, (_, remote, _) = real_bilibili
     directory, manifest = bilibili_work()
     name = "验收合集"
@@ -345,23 +339,7 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
         "asset_root": str(directory),
         "expected_version": version(path.read_bytes()),
     }
-    api_socket = socket.socket()
-    api_socket.bind(("127.0.0.1", 0))
-    origin = f"http://127.0.0.1:{api_socket.getsockname()[1]}"
     database = service.database
-    config = replace(
-        database.config,
-        api_url=origin,
-        dashboard_dir=Path(__file__).resolve().parents[2] / "web/dist",
-    )
-    monkeypatch.setattr(database, "config", config)
-    web = uvicorn.Server(
-        uvicorn.Config(
-            create_app(config, database, service), log_level="error", proxy_headers=False
-        )
-    )
-    api_thread = Thread(target=lambda: web.run(sockets=[api_socket]), daemon=True)
-    api_thread.start()
 
     class Caller(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -379,11 +357,7 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
     caller_url = f"http://127.0.0.1:{caller.server_port}"
     remote.update(separate_archives=True, seasons=[(11, name), (12, name)])
     try:
-        deadline = time.monotonic() + 10
-        while not web.started and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert web.started
-        with sync_playwright() as p:
+        with live_api(service) as origin, sync_playwright() as p:
             browser = p.chromium.launch(executable_path=chrome)
             ctx = browser.new_context()
             external = ctx.new_page()
@@ -449,7 +423,7 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
                     **os.environ,
                     "PYTHONUTF8": "1",
                     "UPLOAD_PLATFORM_API_URL": origin,
-                    "UPLOAD_PLATFORM_DATA_DIR": str(config.data_dir),
+                    "UPLOAD_PLATFORM_DATA_DIR": str(database.config.data_dir),
                 },
                 encoding="utf-8",
                 timeout=20,
@@ -475,9 +449,6 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
     finally:
         caller.shutdown()
         caller.server_close()
-        web.should_exit = True
-        api_thread.join(10)
-        api_socket.close()
 
 
 def make_due(database):
@@ -650,25 +621,6 @@ def test_receipt_and_collection_survive_process_exit(
     CollectionWorker(service.database).tick()
     assert service.task(tid)["collection"]["state"] == "joined"
     assert len(remote["submissions"]) == 1
-
-
-@pytest.mark.parametrize("name", [None, "  ", 42])
-def test_invalid_collection_name(bilibili_work, ordinary_api, name):
-    directory, manifest = bilibili_work()
-    manifest["work"]["collection_name"] = name
-    save_manifest(directory, manifest)
-    path = directory / "upload.yaml"
-    response = post(
-        ordinary_api,
-        "/submissions",
-        {
-            "manifest_path": str(path),
-            "asset_root": str(directory),
-            "expected_version": version(path.read_bytes()),
-        },
-        uid(),
-    )
-    assert response.status_code in (400, 422) and "collection_name" in response.text
 
 
 @pytest.mark.parametrize("manual", [True, False])

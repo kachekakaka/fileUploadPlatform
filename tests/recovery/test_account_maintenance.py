@@ -127,6 +127,31 @@ def test_process_identity_cannot_be_replaced_and_start_is_idempotent(setup_bilib
         accounts.complete(operation["id"], uid())
     assert error.value.code == "maintenance_exit_unconfirmed"
 
+    recorded = {}
+
+    def persist(execution):
+        identity = ProcessIdentity(
+            **{k: execution[k] for k in ("pid", "creation_time", "assigned")}
+        )
+        process_key = uid()
+        first = accounts.process(operation["id"], process_key, identity)[1]
+        assert accounts.process(operation["id"], process_key, identity)[1] == first
+        recorded["identity"] = identity
+
+    host = JobHost(started["execution"], persist, command=started["command"])
+    try:
+        with pytest.raises(Problem) as fenced:
+            accounts.process(operation["id"], uid(), recorded["identity"])
+        assert fenced.value.code == "maintenance_fenced"
+        host.send(started["engine_request"])
+        deadline = time.monotonic() + 15
+        while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert host.exited() and host.active_count() == 0
+    finally:
+        host.close()
+    assert accounts.complete(operation["id"], uid())[1]["status"] == "SUCCEEDED"
+
 
 @pytest.mark.parametrize("observed", [False, True])
 def test_credential_publication_survives_core_commit_failure_without_relogin(

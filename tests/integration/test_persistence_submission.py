@@ -219,9 +219,15 @@ def test_no_targets_registered_but_not_submitted(service, work_factory, database
     assert count(database, db.tasks) == 0
 
 
-@pytest.mark.parametrize("selected", [False, True])
 @pytest.mark.parametrize(
-    "change", [{"status": "INACTIVE"}, {"enabled": False}], ids=["inactive", "manual"]
+    ("selected", "change"),
+    [
+        (False, {"enabled": False}),
+        (True, {"enabled": False}),
+        # Defensive check for the legacy accounts.status column until schema cleanup.
+        (True, {"status": "INACTIVE"}),
+    ],
+    ids=["unselected-manual", "selected-manual", "selected-legacy-inactive"],
 )
 def test_account_deactivated_between_preparation_and_commit(
     service, work_factory, database, selected, change

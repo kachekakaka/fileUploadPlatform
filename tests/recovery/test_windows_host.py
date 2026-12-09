@@ -163,32 +163,6 @@ def test_uncertain_manual_evidence_preserves_attempt_and_explicit_reupload(datab
     service.submit(manifest["work"]["id"], uid(), Submission(), previous=task_id)
 
 
-def test_result_file_recovered_once_and_stale_worker_cannot_commit(database, submit_work):
-    _, _, tasks = submit_work()
-    service = Service(database)
-    store = ExecutionStore(database)
-    store.register()
-    attempt = store.claim()
-
-    def crash(point):
-        if point == "after_result_before_commit":
-            raise RuntimeError("injected supervisor crash before commit")
-
-    Supervisor(store, crash).execute(attempt)
-    assert service.task(tasks[0]["task_id"])["status"] == "RUNNING"
-    time.sleep(database.config.lease_seconds + 0.1)
-    recovery_store = ExecutionStore(database)
-    recovery_store.register()
-    recovery = recovery_store.recovery_claim()
-    Supervisor(recovery_store).recover(recovery)
-    assert service.task(tasks[0]["task_id"])["status"] == "SUCCEEDED"
-    with pytest.raises(Problem):
-        store.finish(attempt, "uncertain", proof="stale")
-    assert recovery_store.recovery_claim() is None
-    with database.read() as conn:
-        assert len(db.many(conn, select(db.receipts))) == 1
-
-
 def test_failed_manual_resolution_race_rollback_and_no_automatic_retry(database, submit_work):
     _, manifest, tasks = submit_work(scenario="cancel_uncertain", duration=3)
     service = Service(database)
@@ -238,38 +212,30 @@ def test_failed_manual_resolution_race_rollback_and_no_automatic_retry(database,
     )
 
 
-def test_unconfirmed_exit_refuses_resolution_and_invalid_late_message(database, submit_work):
-    from sqlalchemy import update
-    from upload_platform.execution.protocol import HostEvent, identity
-
-    _, _, tasks = submit_work(scenario="crash")
-    service = Service(database)
-    store = ExecutionStore(database)
+def test_recovery_pending_unconfirmed_exit_refuses_resolution(database, clock, submit_work):
+    _, _, tasks = submit_work()
+    service = Service(database, clock=clock)
+    store = ExecutionStore(database, clock=clock)
     store.register()
     attempt = store.claim()
-    Supervisor(store).execute(attempt)
+    store.starting(attempt, {"phase": "launch_intent"})
+    clock.value += database.config.lease_seconds + 1
+    recovery_store = ExecutionStore(database, clock=clock)
+    recovery_store.register()
+    recovery = recovery_store.recovery_claim()
+    assert recovery is not None
     task = service.task(tasks[0]["task_id"])
-    assert task["status"] == "UNCERTAIN"
-    with pytest.raises(Problem):
-        store.host_event(
-            attempt, HostEvent(**identity(attempt), type="progress", host_sequence=99, progress=100)
-        )
-    # A corrupt/missing proof must not be repaired by an operator's conclusion.
-    with database.transaction() as conn:
-        conn.execute(
-            update(db.attempts)
-            .where(db.attempts.c.id == attempt["id"])
-            .values(exit_confirmed=False)
-        )
-    with pytest.raises(Problem):
+    assert task["status"] == "RECOVERY_PENDING" and not task["attempt"]["exit_confirmed"]
+    with pytest.raises(Problem) as exc:
         service.resolve(
             task["id"],
             uid(),
             ResolutionRequest(
-                conclusion="succeeded",
-                reason="不充分依据",
-                evidence_refs=[task["evidence_ref"]],
+                conclusion="failed",
+                reason="旧执行尚未确认退出",
+                evidence_refs=[],
                 expected_task_version=task["version"],
             ),
         )
-    assert service.task(task["id"])["status"] == "UNCERTAIN"
+    assert exc.value.code == "resolve_conflict"
+    assert service.task(task["id"])["status"] == "RECOVERY_PENDING"

@@ -1,4 +1,4 @@
-from contextlib import closing, contextmanager
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
@@ -9,36 +9,21 @@ import sqlite3
 import subprocess
 import time
 from uuid import uuid4
-from zipfile import ZipFile
 
 import httpx
 import pytest
 
-from test_cli_server_worker import wait_until
+from helpers.browser_e2e import launch_chrome
+from helpers.windows_package import extract_bundle, wait_until
 from upload_platform.application.submissions import version
 from upload_platform.portable import ADDRESS, Portable, existing_deployment
+
+SCHEMA_V1_SQL = Path(__file__).resolve().parents[1] / "fixtures" / "schema-v1.sql"
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" or not os.getenv("UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"),
     reason="requires the final portable Windows ZIP",
 )
-
-
-def extract(zip_path, destination):
-    with ZipFile(zip_path) as archive:
-        assert archive.testzip() is None
-        assert not any(n.lower().endswith((".mp4", ".sqlite3", ".log")) for n in archive.namelist())
-        archive.extractall(destination)
-    (bundle,) = destination.iterdir()
-    return bundle
-
-
-def database_identity(data):
-    uri = (data / "core/core.sqlite3").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        return db.execute(
-            "SELECT version, deployment_id FROM schema_version WHERE id='core'"
-        ).fetchone()
 
 
 @pytest.fixture
@@ -48,7 +33,7 @@ def portable_case(tmp_path, monkeypatch):
             probe.bind(("127.0.0.1", 8765))
         except OSError:
             pytest.skip("existing service owns port 8765")
-    bundle = extract(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "新 包")
+    bundle = extract_bundle(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "新 包")
     assert not list(bundle.glob("*.cmd")) and not (bundle / "Start.ps1").exists()
     assert not list(bundle.rglob("portable_window.*"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "用户设置"))
@@ -112,7 +97,8 @@ def portable_case(tmp_path, monkeypatch):
 def test_headless_lifecycle(portable_case, tmp_path, work_factory):
     import win32gui
     import win32process
-    from playwright.sync_api import sync_playwright
+
+    playwright = pytest.importorskip("playwright.sync_api")
 
     manager, data, command = portable_case
     other = tmp_path / "另一个工作区"
@@ -168,16 +154,12 @@ def test_headless_lifecycle(portable_case, tmp_path, work_factory):
         def status(task):
             return client.get("/tasks/" + task).json()["status"]
 
-        with sync_playwright() as runner:
-            browser = runner.chromium.launch(
-                executable_path=os.environ["UPLOAD_PLATFORM_TEST_CHROME"]
-            )
+        with launch_chrome(playwright) as browser:
             page = browser.new_page()
             page.goto(ADDRESS + "/embed/app/overview?deployment=" + deployment)
             page.get_by_role("heading", name="概览").wait_for()
             original = submit(6)
             wait_until(lambda: status(original) == "RUNNING")
-            browser.close()
         wait_until(lambda: status(original) == "SUCCEEDED")
         draining = submit(10)
         wait_until(lambda: status(draining) == "RUNNING")
@@ -205,7 +187,7 @@ def test_role_record_contention(portable_case, tmp_path):
     import win32file
 
     manager, _, run = portable_case
-    # Match the v12 launcher's default workspace layout beside the extracted distribution.
+    # 模拟 MuMu 默认工作区目录布局。
     data = tmp_path / "mumu_lbcut_tool_dev" / "upload-platform"
     command = partial(run, path=data)
     first = command("start")
@@ -362,11 +344,19 @@ def test_startup_faults_preserve_data_and_port_owner(portable_case):
         caps.write_bytes(original)
     database.parent.mkdir(parents=True)
     with closing(sqlite3.connect(database)) as conn, conn:
-        conn.execute("CREATE TABLE schema_version (id, version, deployment_id)")
-        conn.execute("INSERT INTO schema_version VALUES ('core', 1, NULL)")
+        conn.executescript(SCHEMA_V1_SQL.read_text(encoding="utf-8"))
+        conn.execute("INSERT INTO schema_version(id, version) VALUES ('core', 1)")
+        conn.execute("INSERT INTO source_roots(id, directory) VALUES ('r1', 'D:/legacy-work')")
+        conn.execute(
+            "INSERT INTO upload_works(id, root_id, manifest, created_at, updated_at) "
+            "VALUES ('legacy-work-1', 'r1', '{}', 1.0, 1.0)"
+        )
     original_db = database.read_bytes()
     assert command("start", code=1)["code"] == "portable_database"
     assert database.read_bytes() == original_db
+    assert not Path(str(database) + "-wal").exists() and not Path(str(database) + "-shm").exists()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+        assert conn.execute("SELECT id FROM upload_works").fetchall() == [("legacy-work-1",)]
     database.rename(data.parent / "old.sqlite3")
     database.parent.rmdir()
     worker_log = data / "logs/worker.log"
@@ -383,72 +373,3 @@ def test_startup_faults_preserve_data_and_port_owner(portable_case):
     database.rename(database.with_suffix(".saved"))
     assert "原数据库丢失" in command("start", expected=deployment, code=1)["message"]
     assert not database.exists()
-
-
-@pytest.mark.skipif(
-    not os.getenv("UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP"),
-    reason="requires the previous headless ZIP with an incompatible database format",
-)
-def test_switch_database_format_keeps_old_work(portable_case, tmp_path, work_factory):
-    manager, new_data, command = portable_case
-    old = extract(os.environ["UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP"], tmp_path / "旧 包")
-    old_data = tmp_path / "旧 数据"
-
-    @contextmanager
-    def running(bundle, data, expected=None):
-        started = command("start", data, expected, from_bundle=bundle)
-        deployment = started["deployment_id"]
-        try:
-            assert started["status"] == "started"
-            schema, stored = database_identity(data)
-            assert deployment == stored
-            headers = {
-                "X-Upload-Platform-Client": "cli-v1",
-                "X-Upload-Platform-Deployment": deployment,
-            }
-            with httpx.Client(
-                base_url=ADDRESS + "/api/v1", headers=headers, trust_env=False
-            ) as api:
-                yield deployment, schema, api
-        finally:
-            assert command("stop", data, deployment, from_bundle=bundle)["status"] == "stopped"
-
-    with running(old, old_data) as (old_id, old_schema, api):
-        directory, _ = work_factory()
-        manifest = directory / "upload.yaml"
-        response = api.post(
-            "/submissions",
-            headers={"Idempotency-Key": str(uuid4())},
-            json={
-                "manifest_path": str(manifest),
-                "asset_root": str(directory),
-                "expected_version": version(manifest.read_bytes()),
-            },
-        )
-        response.raise_for_status()
-        (task_id,) = response.json()["task_ids"]
-        wait_until(lambda: api.get(f"/tasks/{task_id}").json()["status"] == "SUCCEEDED")
-
-    refused = command("start", old_data, expected=old_id, code=1)
-    assert refused["code"] == "portable_database"
-    with running(manager.bundle, new_data) as (new_id, new_schema, api):
-        assert new_schema != old_schema
-        assert new_id != old_id
-        assert api.get(f"/tasks/{task_id}").status_code == 404
-    with running(old, old_data, old_id) as (restored_id, restored_schema, api):
-        assert (restored_id, restored_schema) == (old_id, old_schema)
-        detail = api.get(f"/tasks/{task_id}")
-        detail.raise_for_status()
-        assert detail.json()["status"] == "SUCCEEDED" and detail.json()["attempt_count"] == 1
-
-    evidence = {
-        "old_bundle": old.name,
-        "new_bundle": manager.bundle.name,
-        "old_schema": old_schema,
-        "new_schema": new_schema,
-        "old_deployment": restored_id,
-        "new_deployment": new_id,
-        "refusal": refused["code"],
-        "restored_task": task_id,
-    }
-    (tmp_path / "switch-result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

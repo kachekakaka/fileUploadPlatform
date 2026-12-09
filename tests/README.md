@@ -37,7 +37,7 @@ $LASTEXITCODE
 
 ## Bilibili 独立引擎与跨仓库检查
 
-仓库内置的 `tests/helpers/bilibili_fixture.py` 是独立子进程协议夹具，不访问真实 B 站，供默认集成、恢复与 CLI E2E 使用；`tests/helpers/worker_once.py` 与 `tests/helpers/gui_server.py` 仅用于故障注入。
+仓库内置的 `tests/helpers/bilibili_fixture.py` 是独立子进程协议夹具，不访问真实 B 站，供默认集成、恢复与 CLI E2E 使用；`tests/helpers/bilibili_cases.py` 提供通用 B 站测试夹具与模拟引擎配置构造器；`tests/helpers/windows_package.py` 与 `tests/helpers/browser_e2e.py` 分别承载 Windows 成品包解包/版本核验/Job 托管与 Chrome/Playwright 浏览器公共辅助；`tests/helpers/worker_once.py` 与 `tests/helpers/gui_server.py` 仅用于故障注入。
 
 跨仓测试文件（`tests/integration/test_bilibili_real_engine.py`、`tests/integration/test_collection_recovery.py`、`tests/integration/test_login_sessions.py`、`tests/recovery/test_gui_login_recovery.py`）连接真实 Rust 测试构建与本地 HTTP 模拟服务（不访问真实 B 站）。须先在独立引擎仓库构建 `cargo build --locked -p bilibili-upload-engine --features protocol-fixture`，然后设置环境变量运行：
 
@@ -63,48 +63,41 @@ python tools/export_contracts.py
 
 ## Dashboard 与统一投稿
 
-浏览器 E2E 覆盖独立面板、作品登记与丢回执恢复、跨工作区隔离、B 站 601 提示、扫码 UI，以及完整嵌入 `/embed/app/*` 与旧单页 `/embed/*` 协议（未设置 `UPLOAD_PLATFORM_TEST_CHROME` 或未安装 Playwright 时显式跳过）：
+浏览器 E2E 拆分为 4 份职责清晰的套件，分别覆盖独立面板核心流程与跨源投稿（`test_dashboard.py`）、作品草稿与丢回执/跨工作区恢复（`test_dashboard_works.py`）、B 站扫码 UI 与 601 提示（`test_dashboard_bilibili.py`），以及完整嵌入 `/embed/app/*`、旧单页 `/embed/*` 协议与端口接管拦截（`test_full_embed.py`）（未设置 `UPLOAD_PLATFORM_TEST_CHROME` 或未安装 Playwright 时显式跳过）：
 
 ```powershell
 npm --prefix web ci
 npm --prefix web run build
 python -m pip install playwright
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路径>'
-python -m pytest tests/e2e/test_dashboard.py tests/e2e/test_full_embed.py -q
+python -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_full_embed.py -q
 ```
 
-如需用成品解压目录验证完整嵌入和工作区切换，另设 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 指向解压后的包根目录（内含 `runtime` 与 `dashboard`）。原生目录选择器需在交互式 Windows 会话中人工核对选择目录与取消。
+如需用成品解压目录验证完整嵌入、端口接管防误写和跨工作区切换，另设 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 指向解压后的包根目录（内含 `runtime` 与 `dashboard`），运行 `python -m pytest tests/e2e/test_full_embed.py tests/e2e/test_dashboard_works.py::test_works_restores_only_current_deployment -q`。原生目录选择器需在交互式 Windows 会话中人工核对选择目录与取消。
 
 ### Windows 联调包验收
 
-需提供已构建的候选 ZIP、匹配的 MuMu 客户端目录（含 `release.json` 中的 `mumu_revision` 校验）、本机 Chrome 及空闲 8765 端口：
+`tests/e2e/test_windows_package.py` 包含两项联调包验收用例：
+
+1. **基础联调与丢回执恢复（`test_unpacked_zip_with_real_mumu_client`）**：需提供已构建的候选 ZIP、匹配的 MuMu 客户端目录（含 `release.json` 中的 `platform_version`、`python_version` 与 `mumu_revision` 动态校验）、本机 Chrome 及空闲 8765 端口（不要求 FFmpeg）。
+2. **任务原片直传与 MuMu 控制台嵌入（`test_task_files_reach_receiver_and_mumu_reads_original_slices`）**：在上述前提外，另需设置 `UPLOAD_PLATFORM_TEST_FFMPEG`、空闲 8000 端口及已构建的 MuMu 前端（可选 `UPLOAD_PLATFORM_TEST_MUMU_WEB`），通过 MuMu 生产调度生成录制样本并验证 `/embed/app/tasks/{task}` 嵌入。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_ZIP = '<Windows ZIP 的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_MUMU = '<MuMu 仓库的绝对路径>'
-python -m pytest tests/e2e/test_windows_package.py -q -s
+$env:UPLOAD_PLATFORM_TEST_FFMPEG = '<FFmpeg 可执行文件的绝对路径>' # 仅第二项原片直传用例需要
+python -m pytest tests/e2e/test_windows_package.py -q -rs
 ```
 
 ### MuMu 便携版验收
 
-需要空闲的本机 8765 端口、本机 Chrome 与较短的仓外临时目录：
+需要空闲的本机 8765 端口、本机 Chrome 与较短的仓外临时目录（旧格式数据库拒开保护已直接复用仓内 `tests/fixtures/schema-v1.sql` 自包含校验，无需外部历史 ZIP）：
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<Windows 便携 ZIP 的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 的绝对路径>'
-python -m pytest tests/e2e/test_windows_portable.py -k 'not switch_database_format' -q -s --basetemp '<较短的新仓外目录>'
-```
-
-- **跨数据库格式换包专项**：另设 `UPLOAD_PLATFORM_TEST_PREVIOUS_SCHEMA_ZIP` 指向旧格式无窗口便携包，运行 `python -m pytest tests/e2e/test_windows_portable.py::test_switch_database_format_keeps_old_work -q --basetemp '<新仓外目录>'`。
-- **按任务读取文件与 MuMu 控制台成品验收**：需空闲 8000 与 8765 端口、Playwright、匹配 MuMu 依赖/前端、Chrome 与 FFmpeg（可选 `UPLOAD_PLATFORM_TEST_MUMU_HELPERS` 与 `UPLOAD_PLATFORM_TEST_MUMU_WEB`）：
-
-```powershell
-$env:UPLOAD_PLATFORM_TEST_ZIP = '<本次验收的 Windows ZIP 绝对路径>'
-$env:UPLOAD_PLATFORM_TEST_MUMU = '<与包匹配的 MuMu 项目绝对路径>'
-$env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'
-$env:UPLOAD_PLATFORM_TEST_FFMPEG = '<FFmpeg 可执行文件的绝对路径>'
-python -m pytest tests/e2e/test_windows_task_files.py::test_task_files_reach_receiver_and_mumu_reads_original_slices -v -rs
+python -m pytest tests/e2e/test_windows_portable.py -q -rs --basetemp '<较短的新仓外目录>'
 ```
 
 上述外部包或浏览器用例因缺环境变量而显示 `SKIPPED` 时，须在交付记录中明确记为未验证项。

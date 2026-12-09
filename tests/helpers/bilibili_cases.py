@@ -9,6 +9,49 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
+def write_fixture_engine_config(
+    tmp_path,
+    *,
+    executable=None,
+    build_id="core-protocol-v1-fixture",
+    state_dir_name="private",
+    capabilities_extra=None,
+    allow_self_only=False,
+    control_payload=None,
+):
+    """统一写出模拟 B 站引擎的 capabilities.json、engine.json 与 control.json。"""
+    capabilities = tmp_path / "capabilities.json"
+    config = tmp_path / "engine.json"
+    control = tmp_path / "control.json"
+    caps_data = {
+        "protocol_version": 1,
+        "engine_build_id": build_id,
+        "submit_api": "web",
+        "login_interaction": {
+            "version": 1,
+            "modes": ["terminal", "machine"],
+            "image_type": "image/png",
+        },
+    }
+    if capabilities_extra:
+        caps_data.update(capabilities_extra)
+    write_json(capabilities, caps_data)
+
+    engine_data = {
+        "executable": str(executable or sys.executable),
+        "build_id": build_id,
+        "state_root": str(tmp_path / state_dir_name),
+        "capabilities_file": str(capabilities),
+        "allow_test_engine": True,
+        "test_arguments": [str(Path(__file__).with_name("bilibili_fixture.py"))],
+    }
+    if allow_self_only:
+        engine_data["allow_self_only"] = True
+    write_json(config, engine_data)
+    write_json(control, control_payload or {})
+    return config, control
+
+
 def prepare_bilibili_fixture_cases(tmp_path, work_factory):
     """准备单 P 与多 P 两个普通 B 站测试作品及本地 Fixture 引擎配置。"""
     build = "core-protocol-v1-fixture"

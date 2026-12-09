@@ -133,12 +133,7 @@ def execute(supervisor, original):
                 if handed_off:
                     raise Problem("invalid_handshake", "交接后出现重复握手", 409)
                 store.bilibili_hello(original, message)
-                try:
-                    allowed = store.handoff(original)
-                except Problem as exc:
-                    if exc.code != "b18_not_permitted":
-                        raise
-                    error, allowed = exc.code, False
+                allowed = store.handoff(original)
                 if not allowed:
                     host.stdin.close()
                     host.stdin = None

@@ -119,6 +119,29 @@ def test_engine_config_rejects_test_engine_when_disallowed(tmp_path):
         replace(engine, allow_test_engine=False)
 
 
+@pytest.mark.parametrize("raw_value", ["C:/legacy/allowlist.json", None], ids=["path", "null"])
+def test_engine_config_rejects_retired_b18_allowlist_file(tmp_path, raw_value):
+    _, caps_file, _ = make_fixture_engine(tmp_path)
+    config_file = tmp_path / "engine.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "executable": sys.executable,
+                "build_id": BUILD,
+                "state_root": str(tmp_path / "private-engine"),
+                "capabilities_file": str(caps_file),
+                "allow_test_engine": True,
+                "test_arguments": [str(Path(__file__).parents[1] / "helpers/bilibili_fixture.py")],
+                "b18_allowlist_file": raw_value,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(Problem, match="b18_allowlist_file.*已退役") as exc:
+        EngineConfig.load(config_file)
+    assert exc.value.code == "configuration"
+
+
 @pytest.mark.parametrize(
     ("options", "permissions", "disabled", "error_code"),
     [

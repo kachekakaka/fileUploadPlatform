@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from helpers.b18_cases import write_json
+from helpers.bilibili_cases import write_json
 from test_cli_server_worker import Environment, wait_until
 from test_windows_package import launch
 

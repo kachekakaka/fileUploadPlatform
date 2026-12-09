@@ -1,6 +1,6 @@
 import os
 
-from sqlalchemy import func, insert, select, tuple_, update
+from sqlalchemy import insert, select, tuple_, update
 
 from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
@@ -57,10 +57,6 @@ class ExecutionStore:
         t = db.tasks.c
         order = (t.next_attempt_at, t.created_at, t.id)
         batch_size = 64
-        b18 = func.json_type(t.snapshot, "$.b18_run_id")
-        scoped = (
-            self.config.bilibili is not None and self.config.bilibili.b18_allowlist_file is not None
-        )
         query = (
             select(
                 *order,
@@ -79,7 +75,6 @@ class ExecutionStore:
                 t.status.in_(["QUEUED", "RETRY_WAIT"]),
                 t.next_attempt_at <= at,
                 t.scheduled_at <= at,
-                b18.is_not(None) if scoped else b18.is_(None),
             )
             .order_by(*order)
             .limit(batch_size)
@@ -351,21 +346,10 @@ class ExecutionStore:
             )
 
     def handoff(self, original):
-        from upload_platform.adapters.bilibili.b18 import B18Allowlist, denied
-
         with self.database.transaction() as conn:
             task, attempt = self.owned(conn, original)
             if task["cancel_requested_at"] is not None:
                 return False
-            permit = B18Allowlist.load(self.config)
-            if permit:
-                permit.check_task(task, executing=True)
-                if attempt["attempt_number"] != 1:
-                    raise denied("本轮 B18 仅允许首次执行")
-                if task["snapshot"]["mode"] == "multipart":
-                    permit.check_handoff(conn, task)
-            elif "b18_run_id" in task["snapshot"]:
-                raise denied("当前 Worker 未配置本轮 B18 清单")
             if (
                 not attempt["execution"].get("hello_received")
                 or attempt["handed_off_at"] is not None

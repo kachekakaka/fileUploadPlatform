@@ -4,7 +4,6 @@ from uuid import UUID
 
 from sqlalchemy import select, insert, update
 
-from upload_platform.adapters.bilibili.b18 import B18Allowlist, denied
 from upload_platform.application.contracts import (
     Registration,
     CollectionRetry,
@@ -166,12 +165,9 @@ class Service:
         # Expanded targets refer to the same objects in the normalized manifest.
         from upload_platform.adapters.bilibili.mapping import validate_item
 
-        permit = B18Allowlist.load(self.database.config)
-        if permit:
-            permit.check_prepared(prepared)
         for item in prepared["expanded"]:
             if item["target"]["platform"] == "bilibili":
-                validate_item(item, self.database.config.bilibili, b18=permit)
+                validate_item(item, self.database.config.bilibili)
         return prepared
 
     @staticmethod
@@ -310,7 +306,7 @@ class Service:
             conn, select(db.ledgers).where(*[db.ledgers.c[k] == v for k, v in identity.items()])
         )
 
-    def create_task(self, conn, item, ledger, prepared, saved, execution, previous=None, b18=None):
+    def create_task(self, conn, item, ledger, prepared, saved, execution, previous=None):
         at, task_id = self.clock(), uid()
         planned = (
             timestamp(execution.scheduled_at) if execution.execution_type == "scheduled" else at
@@ -323,8 +319,6 @@ class Service:
                 config_version=prepared["config_version"],
                 source=prepared.get("source"),
             )
-        if b18:
-            snapshot["b18_run_id"] = b18.run_id
         snapshot["assets"] = [
             {**ref, "relative_path": prepared["assets"][ref["asset_id"]]["relative_path"]}
             for ref in item["assets"]
@@ -394,16 +388,9 @@ class Service:
             raise Problem("no_targets", "没有启用的上传目标")
         work_id = prepared["manifest"]["work"]["id"]
         items = prepared["expanded"]
-        permit = B18Allowlist.load(self.database.config)
-        if permit:
-            permit.check_slot(
-                conn, prepared, execution, previous=previous, from_schedule=from_schedule
-            )
         old = None
         if previous:
             old = db.get(conn, db.tasks, previous)
-            if "b18_run_id" in old["snapshot"] and not (permit and permit.supplement):
-                raise denied("B18 名额已使用，不能重新投稿或安排")
             ledger = db.get(conn, db.ledgers, old["ledger_id"])
             if old["status"] not in DEFINITE or ledger["current_task_id"] != previous:
                 raise Problem(
@@ -443,7 +430,7 @@ class Service:
                 ledger = {"id": uid(), **identity, "round": 0}
                 conn.execute(insert(db.ledgers).values(**ledger))
             response.append(
-                self.create_task(conn, item, ledger, prepared, saved, execution, previous, permit)
+                self.create_task(conn, item, ledger, prepared, saved, execution, previous)
             )
         if saved is None:
             self.save_work(
@@ -589,10 +576,6 @@ class Service:
         resubmit_reason = None
         if task["status"] not in DEFINITE or ledger["current_task_id"] != task["id"]:
             resubmit_reason = "只可重提结果明确的当前任务"
-        elif "b18_run_id" in task["snapshot"]:
-            permit = B18Allowlist.load(self.database.config)
-            if not (permit and permit.supplement):
-                resubmit_reason = "受控投稿名额已使用"
         cancel_reason = None
         if task["status"] in TERMINAL:
             cancel_reason = "任务已经结束或需要核验"

@@ -13,7 +13,6 @@ class EngineConfig:
     capabilities_file: Path
     allow_test_engine: bool = False
     test_arguments: tuple[str, ...] = ()
-    b18_allowlist_file: Path | None = None
     allow_self_only: bool = False
     allow_hide_in_space: bool = False
 
@@ -37,12 +36,6 @@ class EngineConfig:
             not self.allow_test_engine or not self.build_id.endswith("-fixture")
         ):
             raise Problem("configuration", "额外启动参数仅用于独立测试 Fixture")
-        if self.b18_allowlist_file is not None:
-            from upload_platform.infrastructure.files import lexical_root
-
-            if not isinstance(self.b18_allowlist_file, Path):
-                raise Problem("configuration", "B18 清单必须使用本机绝对路径")
-            lexical_root(str(self.b18_allowlist_file))
         if not isinstance(self.test_arguments, tuple) or any(
             not isinstance(x, str) or "\x00" in x for x in self.test_arguments
         ):
@@ -56,10 +49,13 @@ class EngineConfig:
     def load(cls, path):
         try:
             value = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(value, dict) and "b18_allowlist_file" in value:
+                raise Problem(
+                    "configuration",
+                    "B18 受控清单配置项 b18_allowlist_file 已退役，请从部署配置中移除",
+                )
             for key in ("executable", "state_root", "capabilities_file"):
                 value[key] = Path(value[key])
-            if value.get("b18_allowlist_file") is not None:
-                value["b18_allowlist_file"] = Path(value["b18_allowlist_file"])
             if "test_arguments" in value:
                 value["test_arguments"] = tuple(value["test_arguments"])
             return cls(**value)

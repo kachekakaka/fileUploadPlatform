@@ -52,14 +52,6 @@ python -m pytest tests/integration/test_bilibili_real_engine.py tests/integratio
 
 独立引擎仓库自身测试：`cargo test --locked -p biliup -p bilibili-upload-engine`（保持 `NO_PROXY=127.0.0.1,localhost`，真实网络线路测试维持 ignored 状态），以及在引擎仓库运行 `python -m pytest tests -q --basetemp=<本轮唯一仓外目录>`。生产构建禁止启用 `protocol-fixture`。
 
-## B18 受控入口本地模拟
-
-2026-11 B18 受控入口已正式退役，源码与测试拆除跟踪见[待办 B18-RETIRE-CODE](../docs/待办.md)。在代码移除前，如需回归检查该隔离门禁，可运行：
-
-```powershell
-python -m pytest tests/integration/test_b18_admission.py tests/e2e/test_b18.py -q
-```
-
 ## 契约再生成
 
 ```powershell

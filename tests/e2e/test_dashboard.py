@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse
 import uvicorn
 
 from conftest import save_manifest
-from helpers.b18_cases import prepare_cases, write_json
+from helpers.bilibili_cases import prepare_bilibili_fixture_cases, write_json
 from test_cli_server_worker import Environment, wait_until
 
 
@@ -399,14 +399,8 @@ def test_dashboard_browser_login_fixture(tmp_path):
 def test_dashboard_bilibili_601_keeps_the_original_task_uncertain(tmp_path, work_factory):
     playwright = pytest.importorskip("playwright.sync_api")
     assert (DIST / "index.html").is_file(), "build web/dist before running the browser test"
-    cases = prepare_cases(tmp_path, work_factory)
+    cases = prepare_bilibili_fixture_cases(tmp_path, work_factory)
     config = tmp_path / "engine.json"
-    engine = json.loads(config.read_text(encoding="utf-8"))
-    engine.pop("b18_allowlist_file")
-    write_json(config, engine)
-    caps = tmp_path / "capabilities.json"
-    capabilities = json.loads(caps.read_text(encoding="utf-8"))
-    write_json(caps, {**capabilities, "upload_ready": True, "verified_publish_modes": ["public"]})
     control = tmp_path / "control.json"
     environment = Environment(tmp_path)
     environment.env.update(

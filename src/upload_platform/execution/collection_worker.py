@@ -137,7 +137,7 @@ class CollectionWorker:
         import win32api
 
         engine = self.database.config.bilibili
-        if not engine or engine.b18_allowlist_file:
+        if not engine:
             return
         with self.database.read() as conn:
             candidates = db.many(

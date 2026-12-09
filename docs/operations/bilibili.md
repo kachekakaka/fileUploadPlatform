@@ -87,10 +87,6 @@ upload-platform account resume <operation-id>
 
 扫码无需 Worker 在线，关闭页面不取消会话、重开可找回；客户端不得落盘或缓存 PNG 与扫码 URL，180 秒为本机超时而非平台撤销保证。低层维护端点不允许推进托管扫码会话；服务重启后可经原操作恢复已发布凭据，身份不明时保守停在 `recovering`。
 
-## B18 受控投稿入口
-
-B18 受控清单入口是 2026 年 11 月首次 B 站真机试投及补测使用的历史一次性安全门禁，现已收尾并正式退役。日常投稿请直接使用普通入口（支持单 P、多 P、公开、仅自己可见与空间列表隐藏）。历史操作清单与各轮实测结论见[B18 归档结论](../../archive/方案/20261116-Bilibili集成与自维护方案-v1.2.md#24-归档结论)，源码与测试拆除跟踪见[待办 B18-RETIRE-CODE](../待办.md)。
-
 ## 投稿配置与查询
 
 Bilibili Target 须显式填写 `platform: bilibili`、`account: bilibili:<MID>` 及 `category_id`、`copyright`、`publish_mode`（`public` 或 `self_only`）；转载稿（`copyright=2`）须填写非空 `source`，自制稿留空；`options.hide_in_space: true` 控制个人空间投稿列表隐藏（默认关闭，与 `publish_mode` 独立）。Core 拒绝字幕引用、未知选项和超限字段。

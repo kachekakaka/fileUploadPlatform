@@ -440,7 +440,6 @@ def test_public_release_scope_preserves_scheduled_ledger_and_part_order(
     [reused] = response.json()["tasks"]
     assert reused["task_id"] == scheduled["id"] and not reused["created"]
     assert reused["snapshot"]["target"] == preview["target"]
-    assert "b18_run_id" not in reused["snapshot"]
     Supervisor(store).execute(store.claim())
     result = service.task(reused["task_id"])
     assert result["status"] == "SUCCEEDED" and result["receipt"]["evidence"]["query_verified"]
@@ -480,7 +479,7 @@ def test_ordinary_posting_response_loss_recovers_without_reposting(
     response = post(ordinary_api, f"{route}/submit", request, first_key)
     assert response.status_code == 201
     [created] = response.json()["tasks"]
-    assert created["created"] and "b18_run_id" not in created["snapshot"]
+    assert created["created"]
     assert created["snapshot"]["target"] == preview["target"]
     task_id = created["task_id"]
 

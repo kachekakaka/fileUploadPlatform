@@ -6,6 +6,7 @@
 
 | 类型 | 文档 | 归档含义 |
 | --- | --- | --- |
+| 方案 | [手动单片统一提交实机补验](方案/20261210-手动单片统一提交实机补验方案.md#归档结论) | 独立隔离环境经真实 Chrome `/works` 页完成手动单片统一提交（`POST /api/v1/submissions`）、原键实时与跨重启查回、单次 B 站私密实投（`BV1ubCLzDEnJ`）、页面主动远端查询（`review_status: -50`）、未登录访客 `62012` 核查及创作中心人工复核，关闭待办 `DASHBOARD-BILI-POSTING-MODES` |
 | 方案 | [跨仓扫码测试切向面板 CSRF 主路径](方案/20261210-跨仓扫码测试切向面板CSRF主路径实施方案.md#归档结论) | 抽离公共 `tests/helpers/login_sessions.py` 解除跨目录测试互导，将 `test_login_sessions.py` 与 `test_gui_login_recovery.py` 联调主体切换为现行网页面板同源 + CSRF 主路径（含 API 崩溃重启 CSRF 轮换校验），保留独立 `gui-bridge-v1` 兼容契约用例；实跑本机与跨仓模拟引擎全绿，关闭待办 `LOGIN-CROSSREPO-CSRF` |
 | 方案 | [重型 E2E 测试整合](方案/20261209-重型E2E测试整合实施方案.md#归档结论) | 抽取 Windows 成品包与浏览器公共测试辅助、合并 `test_windows_task_files.py` 至 `test_windows_package.py` 并去除 MuMu 私有模块/裸 SQL/废弃白名单/硬编码版本、跟进 `/embed/app/*` 断言、拆分 `test_dashboard.py` 并收口 iframe 协议至 `test_full_embed.py`、移除旧格式 ZIP 换包用例并强化自包含 `schema-v1.sql` 旧库拒开校验；完成全套浏览器、联调包、便携包与默认回归实跑验收，关闭待办 `E2E-SUITE-CONSOLIDATION` |
 | 方案 | [B18 试投门禁拆除](方案/20261209-B18试投门禁拆除实施方案.md#归档结论) | 安全移除已退役的 B18 源码、6 处业务钩子、旧测试与示例配置，保留旧 `b18_allowlist_file` 拒启提示，修复 3 份归档历史链接，并通过默认、跨仓真实引擎及 Chrome E2E 回归，关闭待办 `B18-RETIRE-CODE` |

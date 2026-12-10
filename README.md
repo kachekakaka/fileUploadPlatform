@@ -2,7 +2,7 @@
 
 目标是独立运行的上传应用，提供 REST API、Python SDK、CLI 和 Web Dashboard，首批支持 Bilibili 与百度网盘。
 
-当前已落地 Windows 本机 Core、Dashboard 六页面、统一投稿 API 与 MuMu 无窗口配套启停。Bilibili 普通入口支持单 P 与多 P 的公开、仅自己可见和空间列表隐藏设置，以及扫码登录、主动审核查询和按名称归入合集（真实账号合集创建待验证）；Fake 回执为模拟结果。百度网盘、Python SDK、网页文件接收、Cron 与远程认证部署仍在后续范围。各阶段验收记录见[归档入口](archive/README.md)。
+当前已落地 Windows 本机 Core、Dashboard 六页面、统一投稿 API 与 MuMu 无窗口配套启停，并已交付 0.2.0 Windows x64 便携正式包（见[0.2.0 正式版归档](archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)与[便携版说明](docs/operations/dashboard.md#windows-便携版)）。Bilibili 普通入口支持单 P 与多 P 的公开、仅自己可见和空间列表隐藏设置，以及扫码登录、主动审核查询和按名称归入合集（真实账号合集创建待验证）；Fake 回执为模拟结果。百度网盘、Python SDK、网页文件接收、Cron 与远程认证部署仍在后续范围。各阶段验收记录见[归档入口](archive/README.md)。
 
 ## 按任务查阅
 

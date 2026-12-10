@@ -8,11 +8,11 @@ Windows x64 联调 ZIP 内置后端、嵌入式 Python、已构建的 Dashboard 
 
 从源码构建联调包（在仓库根目录用 PowerShell 7 执行）：`pwsh -NoProfile -File tools/build_windows_zip.ps1 -OutputDirectory <仓外输出目录>`。验包命令见[测试运行入口](../../tests/README.md#windows-联调包验收)。
 
-### MuMu 便携版候选
+### Windows 便携版
 
-含 `release.json` 的 MuMu 配套 ZIP 一并打包正式 B 站引擎；Windows 默认路径长度限制下，请解压到较短的新目录。日常由 MuMu 无窗口启停命令管理后台并在 MuMu 网页内嵌打开，命令与返回约定见 [MuMu 后台启停](mumu-control.md)。
+含 `release.json` 的 Windows x64 便携版 ZIP（0.2.0 正式版见[归档记录](../../archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)）一并打包正式 B 站引擎；Windows 默认路径长度限制下，请解压到较短的新目录。日常由 MuMu 无窗口启停命令管理后台并在 MuMu 网页内嵌打开，命令与返回约定见 [MuMu 后台启停](mumu-control.md)。
 
-构建便携候选包时，在同一打包脚本追加 `-EngineDirectory`、`-EngineNoticesDirectory`、`-EngineBuildId`、`-EngineSourceRevision` 和 `-MuMuSourceRevision`（两个源码版本参数传完整 40 位提交号）。[便携验包入口](../../tests/README.md#mumu-便携版验收)
+构建便携版 ZIP 时，在同一打包脚本追加 `-EngineDirectory`、`-EngineNoticesDirectory`、`-EngineBuildId`、`-EngineSourceRevision`、`-MuMuSourceRevision`（两个源码版本参数传完整 40 位提交号）及可选 `-PortableRevision`（如 `portable`）。[便携验包入口](../../tests/README.md#mumu-便携版验收)
 
 内嵌页面沿用 MuMu 传入的部署编号，获取会话或刷新后继续核对，错配返回 `409 binding`。
 

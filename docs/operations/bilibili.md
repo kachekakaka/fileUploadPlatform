@@ -6,7 +6,7 @@
 
 独立上传引擎源码维护在私有仓库 [bilibili-upload-engine](https://github.com/kachekakaka/bilibili-upload-engine)。生产构建使用 `cargo build --locked -p bilibili-upload-engine`（不含 `protocol-fixture` feature，测试构建不得用于真实账号），固定版本目录存放可执行文件与其 `capabilities` 原始输出。运行中不要覆盖在用目录，升级请使用新版本目录并核对排队任务兼容性。
 
-含正式引擎的 MuMu 便携包由启动器自动生成部署配置（见[便携版说明](dashboard.md#mumu-便携版候选)）。从源码分角色手动运行时，沿用[Core 安装说明](core-mvp.md#安装与启动)并设置 `UPLOAD_PLATFORM_BILIBILI_CONFIG` 指向仓外 JSON（以下路径和构建号请替换为本机实际值）：
+含正式引擎的 Windows 便携包由启动器自动生成部署配置（见[便携版说明](dashboard.md#windows-便携版)）。从源码分角色手动运行时，沿用[Core 安装说明](core-mvp.md#安装与启动)并设置 `UPLOAD_PLATFORM_BILIBILI_CONFIG` 指向仓外 JSON（以下路径和构建号请替换为本机实际值）：
 
 ```json
 {

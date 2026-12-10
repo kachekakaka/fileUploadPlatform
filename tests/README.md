@@ -37,9 +37,9 @@ $LASTEXITCODE
 
 ## Bilibili 独立引擎与跨仓库检查
 
-仓库内置的 `tests/helpers/bilibili_fixture.py` 是独立子进程协议夹具，不访问真实 B 站，供默认集成、恢复与 CLI E2E 使用；`tests/helpers/bilibili_cases.py` 提供通用 B 站测试夹具与模拟引擎配置构造器；`tests/helpers/windows_package.py` 与 `tests/helpers/browser_e2e.py` 分别承载 Windows 成品包解包/版本核验/Job 托管与 Chrome/Playwright 浏览器公共辅助；`tests/helpers/worker_once.py` 与 `tests/helpers/gui_server.py` 仅用于故障注入。
+仓库内置的 `tests/helpers/bilibili_fixture.py` 是独立子进程协议夹具，不访问真实 B 站，供默认集成、恢复与 CLI E2E 使用；`tests/helpers/bilibili_cases.py` 提供通用 B 站测试夹具与模拟引擎配置构造器；`tests/helpers/login_sessions.py` 提供网页面板同源 + CSRF 扫码客户端与跨仓 Rust 模拟引擎夹具；`tests/helpers/windows_package.py` 与 `tests/helpers/browser_e2e.py` 分别承载 Windows 成品包解包/版本核验/Job 托管与 Chrome/Playwright 浏览器公共辅助；`tests/helpers/worker_once.py` 与 `tests/helpers/gui_server.py` 仅用于故障注入。
 
-跨仓测试文件（`tests/integration/test_bilibili_real_engine.py`、`tests/integration/test_collection_recovery.py`、`tests/integration/test_login_sessions.py`、`tests/recovery/test_gui_login_recovery.py`）连接真实 Rust 测试构建与本地 HTTP 模拟服务（不访问真实 B 站）。须先在独立引擎仓库构建 `cargo build --locked -p bilibili-upload-engine --features protocol-fixture`，然后设置环境变量运行：
+跨仓测试文件（`tests/integration/test_bilibili_real_engine.py`、`tests/integration/test_collection_recovery.py`、`tests/integration/test_login_sessions.py`、`tests/recovery/test_gui_login_recovery.py`）连接真实 Rust 测试构建与本地 HTTP 模拟服务（不访问真实 B 站；其中 `test_login_sessions.py` 与 `test_gui_login_recovery.py` 主体走现行网页面板同源 + CSRF 入口，另保留独立 `gui-bridge-v1` 兼容契约用例）。须先在独立引擎仓库构建 `cargo build --locked -p bilibili-upload-engine --features protocol-fixture`，然后设置环境变量运行：
 
 ```powershell
 $env:NO_PROXY = '127.0.0.1,localhost'

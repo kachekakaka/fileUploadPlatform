@@ -1,4 +1,4 @@
-"""GUI maintenance cancellation and actual API-process death windows."""
+"""跨仓扫码登录取消竞争、本地超时与真实 API 进程崩溃恢复测试（走现行面板同源 + CSRF 主路径）。"""
 
 import json
 import os
@@ -12,27 +12,42 @@ import httpx
 import pytest
 from sqlalchemy import select, update
 
+from helpers.login_sessions import (
+    BUE_REAL_ENGINE_SKIP,
+    DashboardLoginClient,
+    open_real_rust_login_env,
+)
+from upload_platform.config import Config
 from upload_platform.domain.core import uid
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.database import Database
 from upload_platform.infrastructure.windows import stop_verified
 
-# Reuse actual-engine setup, not a protocol mock.
-from integration.test_login_sessions import gui as gui, create, wait, post, pytestmark as pytestmark
+pytestmark = BUE_REAL_ENGINE_SKIP
 
 
-def test_unstarted_cancel_wins_and_missing_identity_stays_recovering(gui, monkeypatch):
-    client, _, app, _ = gui
+@pytest.fixture
+def dashboard_rust(config, tmp_path, monkeypatch):
+    with open_real_rust_login_env(config, tmp_path, monkeypatch) as env:
+        yield env
+
+
+def test_unstarted_cancel_wins_and_missing_identity_stays_recovering(dashboard_rust, monkeypatch):
+    dash, _, app, _ = dashboard_rust
     sessions = app.state.login_sessions
     kick = sessions.kick
     monkeypatch.setattr(sessions, "kick", lambda _: None)
-    identifier = create(client)
-    assert post(client, f"/{identifier}/cancel").status_code == 202
+    identifier = dash.create_session()
+    assert dash.post_session(f"/{identifier}/cancel").status_code == 202
     monkeypatch.setattr(sessions, "kick", kick)
     kick(identifier)
-    assert wait(client, identifier, lambda x: x["outcome"] is not None)["outcome"] == "cancelled"
+    assert (
+        dash.wait_session(identifier, lambda x: x["outcome"] is not None)["outcome"] == "cancelled"
+    )
     assert "pid" not in sessions.accounts.get(identifier)["execution"]
+
     monkeypatch.setattr(sessions, "kick", lambda _: None)
-    unknown = create(client)
+    unknown = dash.create_session()
     sessions.accounts.start(unknown, uid())
     with app.state.database.transaction() as conn:
         current = db.get(conn, db.account_maintenance, unknown)
@@ -44,41 +59,43 @@ def test_unstarted_cancel_wins_and_missing_identity_stays_recovering(gui, monkey
         )
     monkeypatch.setattr(sessions, "kick", kick)
     kick(unknown)
-    value = wait(client, unknown, lambda x: x["phase"] == "recovering")
+    value = dash.wait_session(unknown, lambda x: x["phase"] == "recovering")
     assert value["outcome"] is None and not value["can_retry"]
-    assert post(client).status_code == 409
+    assert dash.post_session().status_code == 409
 
 
-def test_cancel_racing_reliable_result_returns_success(gui, monkeypatch):
-    client, _, app, _ = gui
+def test_cancel_racing_reliable_result_returns_success(dashboard_rust, monkeypatch):
+    dash, _, app, _ = dashboard_rust
     sessions = app.state.login_sessions
     original = sessions._finish
 
     def raced(identifier, generation):
-        # The engine has actually published a credential/result and exited, while cancel arrives.
-        assert post(client, f"/{identifier}/cancel").status_code == 202
+        # 模拟引擎已发布凭据并退出瞬间同时收到面板取消请求。
+        assert dash.post_session(f"/{identifier}/cancel").status_code == 202
         return original(identifier, generation)
 
     monkeypatch.setattr(sessions, "_finish", raced)
-    identifier = create(client)
-    assert wait(client, identifier, lambda x: x["outcome"] is not None)["outcome"] == "succeeded"
+    identifier = dash.create_session()
+    assert (
+        dash.wait_session(identifier, lambda x: x["outcome"] is not None)["outcome"] == "succeeded"
+    )
 
 
-def test_local_deadline_stops_pending_qr_and_releases_image(gui):
-    client, server, app, _ = gui
+def test_local_deadline_stops_pending_qr_and_releases_image(dashboard_rust):
+    dash, server, app, _ = dashboard_rust
     server[1]["qr_pending"] = True
-    identifier = create(client)
-    first = wait(client, identifier, lambda x: x["challenge"] is not None)
-    # Advance the local supervisory deadline, not the platform expiry claim.
+    identifier = dash.create_session()
+    first = dash.wait_session(identifier, lambda x: x["challenge"] is not None)
+    # 推进本地监督截止时间而非平台过期时间，核验强制终止并释放二维码。
     app.state.login_sessions._set(identifier, deadline_at=time.time() - 1)
-    final = wait(client, identifier, lambda x: x["outcome"] is not None)
+    final = dash.wait_session(identifier, lambda x: x["outcome"] is not None)
     assert final["outcome"] == "expired" and final["error"]["code"] == "login_local_timeout"
-    assert client.get(first["challenge"]["image_path"]).status_code == 410
+    assert dash.get(first["challenge"]["image_path"]).status_code == 410
 
 
 @pytest.mark.parametrize("point", ["qr", "before_commit", "after_commit"])
-def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
-    _, server, _, base_config = gui
+def test_actual_server_death_recovers_without_new_qr(dashboard_rust, tmp_path, point):
+    _, server, _, base_config = dashboard_rust
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -94,12 +111,14 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
                 "capabilities_file": str(engine.capabilities_file),
                 "allow_test_engine": True,
             }
-        )
+        ),
+        encoding="utf-8",
     )
+    origin = f"http://127.0.0.1:{port}"
     env = {
         **os.environ,
         "UPLOAD_PLATFORM_DATA_DIR": str(data),
-        "UPLOAD_PLATFORM_API_URL": f"http://127.0.0.1:{port}",
+        "UPLOAD_PLATFORM_API_URL": origin,
         "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file),
         "GUI_TEST_PORT": str(port),
         "BUE_PROTOCOL_FIXTURE": server[0],
@@ -108,6 +127,9 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
     }
     helper = Path(__file__).parents[1] / "helpers" / "gui_server.py"
     processes = []
+
+    raw = httpx.Client(base_url=origin, trust_env=False, timeout=5)
+    dash = DashboardLoginClient(raw, origin, auto_refresh=False)
 
     def launch(crash=None):
         stream = (tmp_path / f"server-{len(processes)}.log").open("wb")
@@ -125,7 +147,7 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
         until = time.monotonic() + 15
         while time.monotonic() < until:
             try:
-                if client.get("/api/v1/system/health").status_code == 200:
+                if raw.get("/api/v1/system/health").status_code == 200:
                     return process
             except httpx.TransportError:
                 pass
@@ -134,47 +156,45 @@ def test_actual_server_death_recovers_without_new_qr(gui, tmp_path, point):
             time.sleep(0.05)
         raise AssertionError("test server not ready")
 
-    client = httpx.Client(
-        base_url=env["UPLOAD_PLATFORM_API_URL"],
-        trust_env=False,
-        timeout=5,
-        headers={"X-Upload-Platform-Client": "gui-bridge-v1"},
-    )
     server[1]["qr_pending"] = point == "qr"
     try:
         process = launch(None if point == "qr" else point)
-        identifier = create(client)
+        old_token = dash.refresh_csrf()
+        identifier = dash.create_session()
         if point == "qr":
-            first = wait(client, identifier, lambda x: x["challenge"] is not None)
+            first = dash.wait_session(identifier, lambda x: x["challenge"] is not None)
             process.terminate()
         process.wait(timeout=20)
         if point != "qr":
             assert process.returncode == 83 and (tmp_path / "crash-marker").exists()
+
         launch()
+        # 重启后内存 CSRF 令牌已轮换：旧令牌写请求须被 403 拒绝，刷新会话后可继续查回与恢复。
+        stale_write = dash.post_session()
+        assert (stale_write.status_code, stale_write.json()["code"]) == (403, "forbidden_source")
+        new_token = dash.refresh_csrf()
+        assert new_token != old_token
+
         if point == "qr":
-            # Without an external Job handle, API death destroys the named Job and leaves
-            # no exit proof, so restart recovery must stay conservatively in recovering.
-            result = wait(client, identifier, lambda x: x["phase"] == "recovering")
+            # 无外部句柄时 API 死亡会立刻销毁命名 Job 且缺少退出证据，重启恢复须保守停在 recovering。
+            result = dash.wait_session(identifier, lambda x: x["phase"] == "recovering")
             assert result["outcome"] is None and not result["can_retry"], result
             assert result["error"]["code"] == "login_recovery_required"
-            assert client.get(first["challenge"]["image_path"]).status_code == 410
+            assert dash.get(first["challenge"]["image_path"]).status_code == 410
         else:
-            result = wait(client, identifier, lambda x: x["outcome"] is not None)
+            result = dash.wait_session(identifier, lambda x: x["outcome"] is not None)
             assert result["outcome"] == "succeeded", result
             assert len(list((tmp_path / "crash-private" / "credentials").glob("*.json"))) == 1
         assert len([x for x in server[1]["calls"] if "auth_code" in x]) == 1
     finally:
-        client.close()
+        raw.close()
         for process, stream in processes:
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
             stream.close()
-        # Cleanup only this test's identified engine, including on an assertion failure.
+        # 仅清理本次测试已标识的子引擎进程，避免断言失败时遗留孤儿进程。
         if data.exists():
-            from upload_platform.config import Config
-            from upload_platform.infrastructure.database import Database
-
             database = Database(Config(data))
             with database.read() as conn:
                 operations = db.many(conn, select(db.account_maintenance))

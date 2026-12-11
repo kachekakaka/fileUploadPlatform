@@ -76,7 +76,9 @@ def test_baidu_descriptor_honestly_reports_capabilities_and_unimplemented_execut
     assert baidu["enabled"] is False
     assert baidu["reason"] == "engine_not_configured"
     assert baidu["capabilities"]["file_set"] is True
-    assert baidu["capabilities"]["conflict_fail"] is True
+    assert baidu["capabilities"]["conflict_fail"] is False
+    assert baidu["capabilities"]["remote_query"] is False
+    assert baidu["capabilities"]["remote_directory_browse"] is False
     assert baidu["capabilities"]["verified_execution"] is False
     assert baidu["capabilities"]["login"] is False
 

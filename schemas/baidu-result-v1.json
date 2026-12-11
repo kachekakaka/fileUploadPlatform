@@ -1,0 +1,276 @@
+{
+  "$defs": {
+    "BaiduEngineError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "default": "",
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "title": "BaiduEngineError",
+      "type": "object"
+    },
+    "BaiduIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": {
+          "const": 1,
+          "title": "Protocol Version",
+          "type": "integer"
+        },
+        "platform": {
+          "const": "baidu",
+          "title": "Platform",
+          "type": "string"
+        },
+        "owner_kind": {
+          "enum": [
+            "task",
+            "directory_operation"
+          ],
+          "title": "Owner Kind",
+          "type": "string"
+        },
+        "owner_id": {
+          "title": "Owner Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "execution_id": {
+          "title": "Execution Id",
+          "type": "string"
+        },
+        "generation": {
+          "minimum": 1,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "operation_id": {
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "expected_uid": {
+          "pattern": "^[1-9][0-9]*$",
+          "title": "Expected Uid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "platform",
+        "owner_kind",
+        "owner_id",
+        "attempt_id",
+        "execution_id",
+        "generation",
+        "operation_id",
+        "expected_uid"
+      ],
+      "title": "BaiduIdentity",
+      "type": "object"
+    },
+    "BaiduMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/BaiduIdentity"
+        },
+        "engine_build_id": {
+          "title": "Engine Build Id",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "hello",
+            "progress",
+            "result"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "enum": [
+                "accepted",
+                "permitted",
+                "hashing",
+                "precreate_intent",
+                "uploading_chunks",
+                "create_intent",
+                "mkdir_intent",
+                "finished"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Phase"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At"
+        },
+        "details": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Details"
+        },
+        "result_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Path"
+        }
+      },
+      "required": [
+        "identity",
+        "engine_build_id",
+        "type",
+        "sequence"
+      ],
+      "title": "BaiduMessage",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "identity": {
+      "$ref": "#/$defs/BaiduIdentity"
+    },
+    "engine_build_id": {
+      "title": "Engine Build Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "result",
+      "title": "Type",
+      "type": "string"
+    },
+    "sequence": {
+      "minimum": 2,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "verified_uid": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Verified Uid"
+    },
+    "outcome": {
+      "enum": [
+        "succeeded",
+        "retryable",
+        "permanent",
+        "cancelled",
+        "uncertain"
+      ],
+      "title": "Outcome",
+      "type": "string"
+    },
+    "submission_state": {
+      "enum": [
+        "not_started",
+        "not_submitted",
+        "accepted",
+        "unknown"
+      ],
+      "title": "Submission State",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BaiduEngineError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "receipt": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Receipt"
+    },
+    "history": {
+      "items": {
+        "$ref": "#/$defs/BaiduMessage"
+      },
+      "maxItems": 10000,
+      "minItems": 1,
+      "title": "History",
+      "type": "array"
+    }
+  },
+  "required": [
+    "identity",
+    "engine_build_id",
+    "type",
+    "sequence",
+    "outcome",
+    "submission_state",
+    "history"
+  ],
+  "title": "BaiduResult",
+  "type": "object"
+}

@@ -1118,6 +1118,285 @@
         }
       }
     },
+    "/api/v1/accounts/{account_id}/preferences": {
+      "patch": {
+        "summary": "Account Preferences",
+        "operationId": "account_preferences_api_v1_accounts__account_id__preferences_patch",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "X-Upload-Platform-Deployment",
+            "in": "header",
+            "required": false,
+            "description": "预期部署 UUID。与当前数据库不符时返回 409，业务操作不会执行。",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Upload-Platform-Client",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "cli-v1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountPreferences"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountView"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{account_id}/remote-directories": {
+      "get": {
+        "summary": "Account Remote Directories",
+        "operationId": "account_remote_directories_api_v1_accounts__account_id__remote_directories_get",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "/",
+              "title": "Dir"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "X-Upload-Platform-Deployment",
+            "in": "header",
+            "required": false,
+            "description": "预期部署 UUID。与当前数据库不符时返回 409，业务操作不会执行。",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteDirectoryListing"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "统一错误响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/account-maintenance": {
       "post": {
         "summary": "Maintenance Create",
@@ -6852,6 +7131,39 @@
         ],
         "title": "AccountEnabled"
       },
+      "AccountPreferences": {
+        "properties": {
+          "default_remote_directory": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Remote Directory"
+          },
+          "recent_remote_directories": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recent Remote Directories"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "AccountPreferences"
+      },
       "AccountSummary": {
         "properties": {
           "id": {
@@ -6915,6 +7227,78 @@
           "block_reasons"
         ],
         "title": "AccountSummary"
+      },
+      "AccountView": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform"
+          },
+          "reference": {
+            "type": "string",
+            "title": "Reference"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "concurrency_limit": {
+            "type": "integer",
+            "title": "Concurrency Limit"
+          },
+          "remote_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote User Id"
+          },
+          "credential_reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Reference"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "preferences": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Preferences"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "platform",
+          "reference",
+          "display_name",
+          "concurrency_limit",
+          "enabled",
+          "version",
+          "preferences"
+        ],
+        "title": "AccountView"
       },
       "Asset": {
         "properties": {
@@ -8470,10 +8854,33 @@
           "platforms": {
             "items": {
               "type": "string",
-              "const": "bilibili"
+              "enum": [
+                "bilibili",
+                "baidu"
+              ]
             },
             "type": "array",
             "title": "Platforms"
+          },
+          "by_platform": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/PlatformLoginStatus"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "bilibili",
+                    "baidu"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "By Platform"
           }
         },
         "additionalProperties": false,
@@ -8551,7 +8958,10 @@
         "properties": {
           "platform": {
             "type": "string",
-            "const": "bilibili",
+            "enum": [
+              "bilibili",
+              "baidu"
+            ],
             "title": "Platform",
             "default": "bilibili"
           },
@@ -8583,7 +8993,10 @@
           },
           "platform": {
             "type": "string",
-            "const": "bilibili",
+            "enum": [
+              "bilibili",
+              "baidu"
+            ],
             "title": "Platform",
             "default": "bilibili"
           },
@@ -8708,6 +9121,15 @@
       },
       "MaintenanceRequest": {
         "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "bilibili",
+              "baidu"
+            ],
+            "title": "Platform",
+            "default": "bilibili"
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -8871,6 +9293,31 @@
         "type": "object",
         "title": "Metadata"
       },
+      "PlatformLoginStatus": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "available"
+        ],
+        "title": "PlatformLoginStatus"
+      },
       "ProcessIdentity": {
         "properties": {
           "pid": {
@@ -8914,6 +9361,88 @@
           "manifest"
         ],
         "title": "Registration"
+      },
+      "RemoteDirectoryItem": {
+        "properties": {
+          "fs_id": {
+            "type": "integer",
+            "title": "Fs Id"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "server_filename": {
+            "type": "string",
+            "title": "Server Filename",
+            "default": ""
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size",
+            "default": 0
+          },
+          "isdir": {
+            "type": "integer",
+            "title": "Isdir",
+            "default": 0
+          },
+          "category": {
+            "type": "integer",
+            "title": "Category",
+            "default": 0
+          },
+          "md5": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Md5"
+          },
+          "server_ctime": {
+            "type": "integer",
+            "title": "Server Ctime",
+            "default": 0
+          },
+          "server_mtime": {
+            "type": "integer",
+            "title": "Server Mtime",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "fs_id",
+          "path"
+        ],
+        "title": "RemoteDirectoryItem"
+      },
+      "RemoteDirectoryListing": {
+        "properties": {
+          "dir": {
+            "type": "string",
+            "title": "Dir"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteDirectoryItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "dir",
+          "items"
+        ],
+        "title": "RemoteDirectoryListing"
       },
       "ResolutionRequest": {
         "properties": {

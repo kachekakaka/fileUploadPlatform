@@ -8,7 +8,7 @@ import time
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from sqlalchemy import delete, insert, select, update
 
 from upload_platform.application.contracts import StrictModel, Empty
@@ -18,6 +18,7 @@ from upload_platform.infrastructure.windows import JobHost, boot_id, stop_verifi
 
 
 class MaintenanceRequest(StrictModel):
+    platform: Literal["bilibili", "baidu"] = "bilibili"
     kind: Literal["login", "validate", "renew"] = "login"
     account_id: str | None = None
     import_file: str | None = None
@@ -31,6 +32,17 @@ class ProcessIdentity(StrictModel):
 
 class AccountEnabled(StrictModel):
     enabled: bool
+
+
+class AccountPreferences(StrictModel):
+    default_remote_directory: str | None = None
+    recent_remote_directories: list[str] | None = Field(default=None, max_length=20)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self):
+        if self.default_remote_directory is None and self.recent_remote_directories is None:
+            raise ValueError("至少需要提供 default_remote_directory 或 recent_remote_directories")
+        return self
 
 
 ACTIVE = ["WAITING", "READY", "STARTING", "RUNNING", "VERIFYING", "UNCERTAIN"]
@@ -59,6 +71,9 @@ def schedule_renewal(conn, account_id, execution, at):
             created_at=at,
         )
     )
+    if account["platform"] == "baidu":
+        # 百度网盘凭据失效后立即阻塞新领取，由用户在面板通过扫码重新授权（不自动发无交互续期）。
+        return
     if db.one(
         conn,
         select(db.account_maintenance).where(
@@ -71,6 +86,7 @@ def schedule_renewal(conn, account_id, execution, at):
     conn.execute(
         insert(db.account_maintenance).values(
             id=identifier,
+            platform=account["platform"],
             account_id=account_id,
             kind="renew",
             status="WAITING",
@@ -161,12 +177,20 @@ class Accounts:
             except (OSError, pywintypes.error, Problem):
                 pass  # Keep the persisted pause; an unreadable identity is never exit proof.
 
-    def deployment(self):
-        engine = self.database.config.bilibili
-        if engine is None:
-            raise Problem("engine_not_configured", "尚未配置 Bilibili 引擎", 409)
-        engine.capabilities()
-        return engine
+    def deployment(self, platform: str = "bilibili"):
+        if platform == "bilibili":
+            engine = self.database.config.bilibili
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置 Bilibili 引擎", 409)
+            engine.capabilities()
+            return engine
+        if platform == "baidu":
+            engine = self.database.config.baidu
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
+            engine.capabilities()
+            return engine
+        raise Problem("unsupported_platform", f"不支持平台维护操作: {platform}", 409)
 
     def run_automatic_once(self):
         import pywintypes
@@ -244,48 +268,58 @@ class Accounts:
             return
 
     def startup_validate(self):
-        if self.database.config.bilibili is None:
+        configured = [
+            (platform, engine)
+            for platform, engine in (
+                ("bilibili", self.database.config.bilibili),
+                ("baidu", self.database.config.baidu),
+            )
+            if engine is not None
+        ]
+        if not configured:
             return
         with self.database.transaction() as conn:
-            for account in db.many(
-                conn, select(db.accounts).where(db.accounts.c.platform == "bilibili")
-            ):
-                if db.one(
-                    conn,
-                    select(db.account_maintenance).where(
-                        db.account_maintenance.c.account_id == account["id"],
-                        db.account_maintenance.c.status.in_(ACTIVE),
-                    ),
+            for platform, engine in configured:
+                for account in db.many(
+                    conn, select(db.accounts).where(db.accounts.c.platform == platform)
                 ):
-                    continue
-                identifier, at = uid(), self.service.clock()
-                conn.execute(
-                    insert(db.account_maintenance).values(
-                        id=identifier,
-                        account_id=account["id"],
-                        kind="validate",
-                        status="WAITING",
-                        generation=1,
-                        expected_mid=account["remote_user_id"],
-                        old_credential_reference=account["credential_reference"],
-                        execution={
-                            "engine_build_id": self.database.config.bilibili.build_id,
-                            "automatic": True,
-                            "reason": "worker_startup",
-                        },
-                        created_at=at,
-                        updated_at=at,
+                    if db.one(
+                        conn,
+                        select(db.account_maintenance).where(
+                            db.account_maintenance.c.account_id == account["id"],
+                            db.account_maintenance.c.status.in_(ACTIVE),
+                        ),
+                    ):
+                        continue
+                    identifier, at = uid(), self.service.clock()
+                    conn.execute(
+                        insert(db.account_maintenance).values(
+                            id=identifier,
+                            platform=platform,
+                            account_id=account["id"],
+                            kind="validate",
+                            status="WAITING",
+                            generation=1,
+                            expected_mid=account["remote_user_id"],
+                            old_credential_reference=account["credential_reference"],
+                            execution={
+                                "engine_build_id": engine.build_id,
+                                "automatic": True,
+                                "reason": "worker_startup",
+                            },
+                            created_at=at,
+                            updated_at=at,
+                        )
                     )
-                )
-                conn.execute(
-                    insert(db.account_blocks).values(
-                        id=uid(),
-                        account_id=account["id"],
-                        reason="maintenance",
-                        owner=identifier,
-                        created_at=at,
+                    conn.execute(
+                        insert(db.account_blocks).values(
+                            id=uid(),
+                            account_id=account["id"],
+                            reason="maintenance",
+                            owner=identifier,
+                            created_at=at,
+                        )
                     )
-                )
 
     @staticmethod
     def waiting_reason(conn, account_id):
@@ -309,14 +343,39 @@ class Accounts:
             .limit(1)
         ):
             return "正在等待该账号的查询进程退出"
+        # 覆盖文件 Task 与目录操作 DirectoryOperation 共用的全部未释放账号租约
+        if conn.scalar(
+            select(db.leases.c.id)
+            .where(
+                db.leases.c.scope == "account:" + account_id,
+                db.leases.c.released_at.is_(None),
+            )
+            .limit(1)
+        ):
+            return "正在等待该账号的已领取任务及目录操作退出"
         if conn.scalar(
             select(db.leases.c.id)
             .join(db.attempts, db.leases.c.attempt_id == db.attempts.c.id)
             .join(db.tasks, db.attempts.c.task_id == db.tasks.c.id)
             .where(db.tasks.c.account_id == account_id, db.leases.c.released_at.is_(None))
             .limit(1)
+        ) or conn.scalar(
+            select(db.leases.c.id)
+            .join(
+                db.directory_attempts,
+                db.leases.c.directory_attempt_id == db.directory_attempts.c.id,
+            )
+            .join(
+                db.directory_operations,
+                db.directory_attempts.c.operation_id == db.directory_operations.c.id,
+            )
+            .where(
+                db.directory_operations.c.account_id == account_id,
+                db.leases.c.released_at.is_(None),
+            )
+            .limit(1)
         ):
-            return "正在等待该账号的已领取任务及进程退出"
+            return "正在等待该账号的已领取任务及目录操作退出"
         return None
 
     def get(self, operation_id):
@@ -326,21 +385,39 @@ class Accounts:
             return {**operation, "waiting_for_executions": waiting}
 
     def create(self, key, body, *, login_session=False):
-        engine = self.deployment()
-        if body.import_file is not None and (
-            body.kind != "login" or not Path(body.import_file).is_absolute()
-        ):
-            raise Problem("invalid_import_path", "仅登录可导入本机绝对路径的凭据文件")
+        def prepare():
+            platform = body.platform
+            if body.account_id:
+                with self.database.read() as conn:
+                    account = db.get(conn, db.accounts, body.account_id)
+                if account["platform"] not in ("bilibili", "baidu"):
+                    raise Problem("invalid_account", "该操作仅用于真实平台账号")
+                if "platform" in body.model_fields_set and body.platform != account["platform"]:
+                    raise Problem("invalid_account", "请求平台与目标账号所属平台不符", 409)
+                platform = account["platform"]
+            if body.import_file is not None:
+                if platform == "baidu":
+                    raise Problem(
+                        "invalid_import_path", "百度网盘首版仅支持扫码登录，不支持导入文件"
+                    )
+                if body.kind != "login" or not Path(body.import_file).is_absolute():
+                    raise Problem("invalid_import_path", "仅登录可导入本机绝对路径的凭据文件")
+            if platform == "baidu" and body.kind == "renew":
+                raise Problem("unsupported_operation", "百度网盘请通过扫码登录完成重新授权", 409)
+            engine = self.deployment(platform)
+            return platform, engine
 
-        def action(conn, _):
+        def action(conn, prepared):
+            platform, engine = prepared
             account = db.get(conn, db.accounts, body.account_id) if body.account_id else None
-            if account and account["platform"] != "bilibili":
-                raise Problem("invalid_account", "该操作仅用于 Bilibili 账号")
+            if account and account["platform"] != platform:
+                raise Problem("invalid_account", "目标账号平台已变化", 409)
             if not account and body.kind != "login":
                 raise Problem("account_required", "验证和续期需要既有账号")
             if not account and db.one(
                 conn,
                 select(db.account_maintenance).where(
+                    db.account_maintenance.c.platform == platform,
                     db.account_maintenance.c.kind == "login",
                     db.account_maintenance.c.expected_mid.is_(None),
                     db.account_maintenance.c.status.in_(ACTIVE),
@@ -372,9 +449,26 @@ class Accounts:
                         ),
                     )
                 ]
+                + [
+                    x["id"]
+                    for x in db.many(
+                        conn,
+                        select(db.directory_attempts)
+                        .join(
+                            db.directory_operations,
+                            db.directory_attempts.c.operation_id == db.directory_operations.c.id,
+                        )
+                        .where(
+                            db.directory_operations.c.account_id == account["id"],
+                            db.directory_attempts.c.exit_confirmed.is_(False),
+                            db.directory_attempts.c.ended_at.is_(None),
+                        ),
+                    )
+                ]
             )
             record = dict(
                 id=identifier,
+                platform=platform,
                 account_id=body.account_id,
                 kind=body.kind,
                 status="WAITING",
@@ -417,15 +511,19 @@ class Accounts:
             "account-login-sessions:create" if login_session else "account-maintenance:create",
             key,
             body,
-            lambda: None,
+            prepare,
             action,
             202 if login_session else 201,
         )
 
     def start(self, operation_id, key):
-        engine = self.deployment()
+        def prepare():
+            operation = self.get(operation_id)
+            platform = operation.get("platform", "bilibili")
+            return platform, self.deployment(platform)
 
-        def action(conn, _):
+        def action(conn, prepared):
+            platform, engine = prepared
             operation = db.get(conn, db.account_maintenance, operation_id)
             if operation["execution"].get("login_session", {}).get("cancel_requested"):
                 raise Problem("login_cancelled", "登录取消已受理", 409)
@@ -457,25 +555,41 @@ class Accounts:
                 .where(db.account_maintenance.c.id == operation_id)
                 .values(status="STARTING", execution=execution, updated_at=self.service.clock())
             )
-            request = dict(
-                protocol_version=1,
-                operation_id=operation_id,
-                state_root=str(engine.state_root),
-                result_path=execution["result_path"],
-                expected_mid=operation["expected_mid"],
-                credential_reference=operation["old_credential_reference"],
-                import_file=operation["execution"].get("import_file"),
-                coordinate_registration=operation["account_id"] is None,
-            )
+            if platform == "baidu":
+                subcmd = (
+                    "supervised-login" if operation["kind"] == "login" else "supervised-validate"
+                )
+                request = dict(
+                    protocol_version=1,
+                    operation_id=operation_id,
+                    state_root=str(engine.state_root),
+                    result_path=execution["result_path"],
+                    expected_uid=operation["expected_mid"],
+                    credential_reference=operation["old_credential_reference"],
+                    coordinate_registration=operation["account_id"] is None,
+                )
+                command = [*engine.command, subcmd]
+            else:
+                request = dict(
+                    protocol_version=1,
+                    operation_id=operation_id,
+                    state_root=str(engine.state_root),
+                    result_path=execution["result_path"],
+                    expected_mid=operation["expected_mid"],
+                    credential_reference=operation["old_credential_reference"],
+                    import_file=operation["execution"].get("import_file"),
+                    coordinate_registration=operation["account_id"] is None,
+                )
+                command = [*engine.command, operation["kind"]]
             return {
                 "id": operation_id,
                 "execution": execution,
-                "command": [*engine.command, operation["kind"]],
+                "command": command,
                 "engine_request": request,
             }
 
         return self.service.mutate(
-            "account-maintenance:start:" + operation_id, key, Empty(), lambda: None, action
+            "account-maintenance:start:" + operation_id, key, Empty(), prepare, action
         )
 
     def process(self, operation_id, key, body):
@@ -514,12 +628,14 @@ class Accounts:
 
     def identified(self, operation_id, key):
         operation = self.get(operation_id)
+        platform = operation.get("platform", "bilibili")
+        id_key = "verified_uid" if platform == "baidu" else "verified_mid"
         path = Path(operation["execution"]["result_path"]).with_name("identified.json")
         try:
             if path.resolve() != path.absolute() or path.stat().st_size > 4096:
                 raise ValueError()
             evidence = json.loads(path.read_text(encoding="utf-8"))
-            mid = evidence["verified_mid"]
+            mid = evidence[id_key]
             if (
                 evidence
                 != {
@@ -527,7 +643,7 @@ class Accounts:
                     "engine_build_id": operation["execution"]["engine_build_id"],
                     "operation_id": operation_id,
                     "type": "account_identified",
-                    "verified_mid": mid,
+                    id_key: mid,
                 }
                 or type(evidence["protocol_version"]) is not int
                 or not isinstance(mid, str)
@@ -551,7 +667,8 @@ class Accounts:
             account = db.one(
                 conn,
                 select(db.accounts).where(
-                    db.accounts.c.platform == "bilibili", db.accounts.c.remote_user_id == mid
+                    db.accounts.c.platform == current["platform"],
+                    db.accounts.c.remote_user_id == mid,
                 ),
             )
             ready = True
@@ -564,7 +681,7 @@ class Accounts:
                         db.account_maintenance.c.status.in_(ACTIVE),
                     ),
                 ):
-                    raise Problem("maintenance_active", "同 MID 已有其他维护操作", 409)
+                    raise Problem("maintenance_active", "同远端账号已有其他维护操作", 409)
                 if current["account_id"] is None:
                     conn.execute(
                         insert(db.account_blocks).values(
@@ -591,13 +708,20 @@ class Accounts:
                     .where(db.account_maintenance.c.id == operation_id)
                     .values(expected_mid=mid)
                 )
-            return {"id": operation_id, "verified_mid": mid, "ready": ready}
+            return {
+                "id": operation_id,
+                "verified_mid": mid,
+                **({"verified_uid": mid} if platform == "baidu" else {}),
+                "ready": ready,
+            }
 
         return self.service.mutate(
             "account-maintenance:identified:" + operation_id, key, Empty(), lambda: None, action
         )
 
     def _evidence(self, operation):
+        platform = operation.get("platform", "bilibili")
+        id_key = "verified_uid" if platform == "baidu" else "verified_mid"
         path = Path(operation["execution"]["result_path"])
         if path.resolve() != path.absolute() or path.stat().st_size > 65536:
             raise ValueError("unsafe result")
@@ -610,12 +734,22 @@ class Accounts:
         ):
             raise ValueError("wrong maintenance identity")
         if result.get("outcome") == "succeeded":
-            mid = result.get("verified_mid", "")
-            if not mid.isascii() or not mid.isdecimal() or str(int(mid)) != mid or int(mid) <= 0:
-                raise ValueError("wrong MID")
-            reference = result.get("credential_reference", "")
+            mid = result.get(id_key)
+            if (
+                not isinstance(mid, str)
+                or not mid.isascii()
+                or not mid.isdecimal()
+                or str(int(mid)) != mid
+                or int(mid) <= 0
+            ):
+                raise ValueError("wrong remote user id")
+            reference = result.get("credential_reference")
             prefix = mid + "-"
-            if not reference.startswith(prefix) or not reference.endswith(".json"):
+            if (
+                not isinstance(reference, str)
+                or not reference.startswith(prefix)
+                or not reference.endswith(".json")
+            ):
                 raise ValueError("invalid reference")
             if str(UUID(reference[len(prefix) : -5])) != reference[len(prefix) : -5]:
                 raise ValueError("invalid reference")
@@ -625,22 +759,33 @@ class Accounts:
             ):
                 raise ValueError("credential version is not owned by this operation")
             if operation["expected_mid"] and mid != operation["expected_mid"]:
-                raise ValueError("wrong MID")
-            return {
-                k: result[k]
-                for k in ("outcome", "verified_mid", "display_name", "credential_reference")
+                raise ValueError("wrong remote user id")
+            display_name = result.get("display_name")
+            if not isinstance(display_name, str):
+                raise ValueError("invalid display_name")
+            parsed = {
+                "outcome": "succeeded",
+                "verified_mid": mid,
+                "display_name": display_name,
+                "credential_reference": reference,
             }
+            vip_type = result.get("vip_type")
+            if platform == "baidu" and type(vip_type) is int and vip_type >= 0:
+                parsed["vip_type"] = vip_type
+            return parsed
         code = result.get("error", {})
         code = code.get("code") if isinstance(code, dict) else None
         allowed = {
             "QR_REQUEST_FAILED",
             "QR_UNAVAILABLE",
+            "QR_EXPIRED",
             "LOGIN_PLATFORM_ERROR",
             "LOGIN_NETWORK_FAILED",
             "LOGIN_PROTOCOL_ERROR",
             "LOGIN_LOCAL_TIMEOUT",
             "COORDINATOR_UNAVAILABLE",
             "MID_MISMATCH",
+            "UID_MISMATCH",
             "IDENTITY_QUERY_FAILED",
             "CREDENTIAL_INVALID",
         }
@@ -651,7 +796,8 @@ class Accounts:
 
     def _validate(self, operation, mid, reference):
         """Independent read-only engine invocation. Never accepts CLI assertions as proof."""
-        engine = self.deployment()
+        platform = operation.get("platform", "bilibili")
+        engine = self.deployment(platform)
         if engine.build_id != operation["execution"]["engine_build_id"]:
             raise Problem("engine_incompatible", "原维护引擎版本不可用", 409)
         identifier = uid()
@@ -681,10 +827,20 @@ class Accounts:
             if not proof:
                 raise Problem("maintenance_exit_unconfirmed", "前次凭据验证进程树尚未确认退出", 409)
         persist(execution)
-        host = JobHost(execution, persist, command=[*engine.command, "validate"])
+        subcmd = "supervised-validate" if platform == "baidu" else "validate"
+        host = JobHost(execution, persist, command=[*engine.command, subcmd])
         try:
-            host.send(
-                dict(
+            if platform == "baidu":
+                payload = dict(
+                    protocol_version=1,
+                    operation_id=identifier,
+                    state_root=str(engine.state_root),
+                    result_path=execution["result_path"],
+                    expected_uid=mid,
+                    credential_reference=reference,
+                )
+            else:
+                payload = dict(
                     protocol_version=1,
                     operation_id=identifier,
                     state_root=str(engine.state_root),
@@ -693,7 +849,7 @@ class Accounts:
                     credential_reference=reference,
                     import_file=None,
                 )
-            )
+            host.send(payload)
             deadline = time.monotonic() + 75
             while not host.exited() and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -702,7 +858,12 @@ class Accounts:
                     raise Problem("maintenance_exit_unconfirmed", "凭据验证进程尚未退出", 409)
             persist({**host.execution, "exit_confirmed": True})
             checked = self._evidence(
-                {"id": identifier, "expected_mid": mid, "execution": execution}
+                {
+                    "id": identifier,
+                    "platform": platform,
+                    "expected_mid": mid,
+                    "execution": execution,
+                }
             )
             return (
                 checked["outcome"] == "succeeded" and checked["credential_reference"] == reference
@@ -764,17 +925,20 @@ class Accounts:
                 if current["status"] in ("SUCCEEDED", "FAILED"):
                     return current
                 account_id = current["account_id"]
+                old_reference = current["old_credential_reference"]
                 if succeeded and verified:
+                    platform = current["platform"]
                     existing = db.one(
                         conn,
                         select(db.accounts).where(
-                            db.accounts.c.platform == "bilibili",
+                            db.accounts.c.platform == platform,
                             db.accounts.c.remote_user_id == mid,
                         ),
                     )
                     if existing and account_id is None:
                         # Repeated registration enters the existing account's maintenance domain.
                         account_id = existing["id"]
+                        old_reference = existing["credential_reference"]
                         if db.one(
                             conn,
                             select(db.account_maintenance).where(
@@ -784,7 +948,7 @@ class Accounts:
                         ):
                             raise Problem(
                                 "maintenance_active",
-                                "同 MID 已有维护；保留本次凭据版本等待核验",
+                                "同远端账号已有维护；保留本次凭据版本等待核验",
                                 409,
                             )
                         conn.execute(
@@ -813,26 +977,46 @@ class Accounts:
                                 "account_id": account_id,
                             }
                     if account_id:
+                        wait_reason = self.waiting_reason(conn, account_id)
+                        if wait_reason:
+                            raise Problem("maintenance_waiting", wait_reason, 409)
+                        acct_row = db.get(conn, db.accounts, account_id)
+                        if old_reference is None:
+                            old_reference = acct_row["credential_reference"]
+                        prefs = dict(acct_row.get("preferences") or {})
+                        if platform == "baidu" and "vip_type" in result:
+                            prefs["vip_type"] = result["vip_type"]
                         conn.execute(
                             update(db.accounts)
                             .where(db.accounts.c.id == account_id)
                             .values(
                                 credential_reference=reference,
                                 display_name=result["display_name"],
+                                preferences=prefs,
                                 version=db.accounts.c.version + 1,
                             )
                         )
                     else:
                         account_id = uid()
+                        prefs = (
+                            {
+                                "vip_type": result.get("vip_type", 0),
+                                "default_remote_directory": "/",
+                                "recent_remote_directories": [],
+                            }
+                            if platform == "baidu"
+                            else {}
+                        )
                         conn.execute(
                             insert(db.accounts).values(
                                 id=account_id,
-                                platform="bilibili",
-                                reference="bilibili:" + mid,
+                                platform=platform,
+                                reference=f"{platform}:{mid}",
                                 display_name=result["display_name"],
-                                concurrency_limit=3,
+                                concurrency_limit=1 if platform == "baidu" else 3,
                                 remote_user_id=mid,
                                 credential_reference=reference,
+                                preferences=prefs,
                             )
                         )
                 status = "SUCCEEDED" if succeeded and verified else "FAILED"
@@ -844,7 +1028,6 @@ class Accounts:
                             db.account_blocks.c.reason == "maintenance",
                         )
                     )
-                    old_reference = current["old_credential_reference"]
                     if verified:
                         conn.execute(
                             delete(db.account_blocks).where(
@@ -902,3 +1085,52 @@ class Accounts:
             return db.get(conn, db.accounts, account_id)
 
         return self.service.mutate("account:enabled:" + account_id, key, body, lambda: None, action)
+
+    def preferences(self, account_id, key, body: AccountPreferences):
+        from upload_platform.application.contracts import normalize_baidu_remote_path
+
+        def prepare():
+            normalized_default = None
+            if body.default_remote_directory is not None:
+                try:
+                    normalized_default = normalize_baidu_remote_path(body.default_remote_directory)
+                except ValueError as exc:
+                    raise Problem("invalid_path", str(exc)) from exc
+            normalized_recent = None
+            if body.recent_remote_directories is not None:
+                seen, deduped = set(), []
+                for item in body.recent_remote_directories[:20]:
+                    try:
+                        p = normalize_baidu_remote_path(item)
+                    except ValueError as exc:
+                        raise Problem("invalid_path", str(exc)) from exc
+                    if p.casefold() not in seen:
+                        seen.add(p.casefold())
+                        deduped.append(p)
+                normalized_recent = deduped
+            return normalized_default, normalized_recent
+
+        def action(conn, prepared):
+            normalized_default, normalized_recent = prepared
+            account = db.get(conn, db.accounts, account_id)
+            if account["platform"] != "baidu":
+                raise Problem("unsupported_operation", "远端目录偏好仅适用于百度网盘账号", 409)
+            prefs = dict(account.get("preferences") or {})
+            if normalized_recent is not None:
+                prefs["recent_remote_directories"] = normalized_recent[:10]
+            if normalized_default is not None:
+                prefs["default_remote_directory"] = normalized_default
+                recents = [
+                    p
+                    for p in prefs.get("recent_remote_directories", [])
+                    if isinstance(p, str) and p.casefold() != normalized_default.casefold()
+                ]
+                prefs["recent_remote_directories"] = [normalized_default, *recents][:10]
+            conn.execute(
+                update(db.accounts)
+                .where(db.accounts.c.id == account_id)
+                .values(preferences=prefs, version=db.accounts.c.version + 1)
+            )
+            return db.get(conn, db.accounts, account_id)
+
+        return self.service.mutate("account:preferences:" + account_id, key, body, prepare, action)

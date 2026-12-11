@@ -130,8 +130,11 @@
       "type": "string"
     },
     "platform": {
-      "const": "bilibili",
       "default": "bilibili",
+      "enum": [
+        "bilibili",
+        "baidu"
+      ],
       "title": "Platform",
       "type": "string"
     },

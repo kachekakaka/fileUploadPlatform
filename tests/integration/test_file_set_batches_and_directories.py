@@ -680,11 +680,14 @@ def test_execution_store_and_read_result_never_fall_back_to_fake_for_baidu(tmp_p
         assert service.task(submitted["tasks"][0]["task_id"])["status"] == "FAILED"
         assert service.task(submitted["tasks"][0]["task_id"])["receipt"] is None
 
-        # read_result refuses unknown/baidu adapter instead of parsing as Fake HostResult
+        # read_result refuses unknown adapter and never parses Baidu result as Fake HostResult
         fake_res_file = tmp_path / "res.json"
         fake_res_file.write_text("{}", encoding="utf-8")
         with pytest.raises(Problem) as rr_exc:
-            read_result({"execution": {"adapter": "baidu", "result_path": str(fake_res_file)}})
+            read_result({"execution": {"adapter": "unknown", "result_path": str(fake_res_file)}})
         assert rr_exc.value.code == "unsupported_platform"
+        with pytest.raises(Problem) as bd_exc:
+            read_result({"execution": {"adapter": "baidu", "result_path": str(fake_res_file)}})
+        assert bd_exc.value.code == "invalid_result"
     finally:
         database.close()

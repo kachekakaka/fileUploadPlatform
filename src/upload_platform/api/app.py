@@ -28,6 +28,7 @@ from upload_platform.application.contracts import (
 from upload_platform.application.service import Service
 from upload_platform.application import collections
 from upload_platform.application.dashboard import (
+    AccountView,
     BatchCancelResponse,
     BatchDetail,
     Dashboard,
@@ -36,6 +37,7 @@ from upload_platform.application.dashboard import (
     DirectoryOperationDetail,
     DirectoryOperationResubmitResponse,
     DirectoryResolutionResponse,
+    RemoteDirectoryListing,
     TaskDetail,
     TaskPage,
 )
@@ -52,6 +54,7 @@ from upload_platform.application.login_sessions import (
 )
 from upload_platform.application.accounts import (
     Accounts,
+    AccountPreferences,
     MaintenanceRequest,
     ProcessIdentity,
     AccountEnabled,
@@ -304,6 +307,32 @@ def create_app(config=None, database=None, service=None):
     @app.patch(prefix + "/accounts/{account_id}")
     def account_enabled(account_id: str, body: AccountEnabled, request: Request):
         return response(accounts.enabled(account_id, key(request), body), request)
+
+    @app.patch(
+        prefix + "/accounts/{account_id}/preferences",
+        response_model=AccountView,
+        response_model_exclude_unset=True,
+    )
+    def account_preferences(account_id: str, body: AccountPreferences, request: Request):
+        return response(accounts.preferences(account_id, key(request), body), request)
+
+    @app.get(
+        prefix + "/accounts/{account_id}/remote-directories",
+        response_model=RemoteDirectoryListing,
+    )
+    def account_remote_directories(
+        account_id: str,
+        dir: str = Query("/"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(200, ge=1, le=1000),
+    ):
+        from upload_platform.adapters.baidu.runtime import list_remote_dir
+
+        with database.read() as conn:
+            account = db.get(conn, db.accounts, account_id)
+        return list_remote_dir(
+            config, account, dir, page=page, page_size=page_size, database=database
+        )
 
     @app.post(prefix + "/account-maintenance", status_code=201)
     def maintenance_create(body: MaintenanceRequest, request: Request):

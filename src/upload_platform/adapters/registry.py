@@ -74,7 +74,8 @@ def _validate_bilibili_item(item: dict, config: object) -> None:
 
 def _describe_bilibili(config: object, login_capabilities: dict, available: int) -> dict:
     deployment = config.bilibili
-    login = login_capabilities["gui_login"]
+    gui_login = login_capabilities["gui_login"]
+    login = (gui_login.get("by_platform") or {}).get("bilibili", gui_login)
     engine, error = {}, None
     if deployment is None:
         error = "engine_not_configured"
@@ -161,35 +162,47 @@ def _validate_baidu_directory(directory_item: dict, config: object) -> None:
 
 def _describe_baidu(config: object, login_capabilities: dict, available: int) -> dict:
     deployment = getattr(config, "baidu", None)
+    gui_login = login_capabilities.get("gui_login", {})
+    baidu_login = (gui_login.get("by_platform") or {}).get("baidu")
     engine, error = {}, None
     if deployment is None:
         error = "engine_not_configured"
     else:
         try:
             engine = deployment.capabilities()
-            # P1 仅完成契约、注册表与持久化结构，受监督执行桥接由 P2/P3 落地，此处诚实声明尚未开放执行。
-            error = "execution_not_implemented"
+            if engine.get("supervised_exec") is not True:
+                error = "execution_not_implemented"
         except Problem as exc:
             error = exc.code
+    login_available = bool(baidu_login and baidu_login.get("available")) if baidu_login else False
+    login_reason = (
+        baidu_login.get("reason")
+        if baidu_login is not None
+        else (error or "engine_interaction_incompatible")
+    )
+    implemented = deployment is not None and error != "execution_not_implemented"
     return {
         "id": "baidu",
-        "implemented": False,
+        "implemented": implemented,
         "configured": deployment is not None,
-        "enabled": False,
+        "enabled": error is None,
         "reason": error,
         "available_accounts": available,
         "engine_build": engine.get("engine_build_id"),
         "capabilities": {
-            "login": False,
-            "login_reason": error,
+            "login": login_available,
+            "login_reason": login_reason,
             "multipart": False,
             "file_set": True,
-            "empty_dir": True,
-            "zero_byte": True,
-            "conflict_fail": True,
+            "empty_dir": bool(error is None and engine.get("implemented_empty_dir", False)),
+            "zero_byte": bool(error is None and engine.get("implemented_zero_byte", False)),
+            "conflict_fail": bool(error is None and engine.get("implemented_conflict_fail", False)),
             "remote_query": False,
-            "auth_routes": list(engine.get("auth_routes", ["qr"])),
-            "verified_execution": False,
+            "remote_directory_browse": error is None,
+            "auth_routes": list(engine.get("auth_routes", ["qr"])) if error is None else [],
+            "verified_execution": bool(
+                error is None and engine.get("verified_supervised_exec", False)
+            ),
         },
     }
 

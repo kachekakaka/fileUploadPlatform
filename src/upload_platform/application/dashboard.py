@@ -117,6 +117,36 @@ class DirectoryResolutionResponse(StrictModel):
     status: str
 
 
+class AccountView(StrictModel):
+    id: str
+    platform: str
+    reference: str
+    display_name: str
+    concurrency_limit: int
+    remote_user_id: str | None = None
+    credential_reference: str | None = None
+    enabled: bool
+    version: int
+    preferences: dict
+
+
+class RemoteDirectoryItem(StrictModel):
+    fs_id: int
+    path: str
+    server_filename: str = ""
+    size: int = 0
+    isdir: int = 0
+    category: int = 0
+    md5: str | None = None
+    server_ctime: int = 0
+    server_mtime: int = 0
+
+
+class RemoteDirectoryListing(StrictModel):
+    dir: str
+    items: list[RemoteDirectoryItem]
+
+
 class EventRow(StrictModel):
     id: str
     sequence: int

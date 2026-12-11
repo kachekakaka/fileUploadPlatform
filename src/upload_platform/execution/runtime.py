@@ -25,7 +25,7 @@ from upload_platform.scheduling.runtime import Scheduler
 logger = logging.getLogger(__name__)
 
 
-def read_result(attempt, *, platform=None):
+def read_result(attempt, *, platform=None, owner_kind="task"):
     path = attempt["execution"].get("result_path")
     if not path or not Path(path).exists():
         return None
@@ -50,6 +50,10 @@ def read_result(attempt, *, platform=None):
             if len(content) > 4 * 1024 * 1024:
                 raise Problem("invalid_result", "引擎结果超过大小限制", 409)
             return verify_result(json.loads(content), attempt).model_dump()
+        if adapter == "baidu":
+            from upload_platform.adapters.baidu.runtime import read_baidu_result
+
+            return read_baidu_result(attempt, owner_kind)
         if adapter == "fake":
             result = HostResult.model_validate_json(Path(path).read_text(encoding="utf-8"))
             verify_identity(result, attempt)
@@ -72,6 +76,30 @@ class Supervisor:
                 conn, db.tasks, original["task_id"]
             )
 
+    def current_directory(self, original):
+        with self.store.database.read() as conn:
+            return db.get(conn, db.directory_attempts, original["id"]), db.get(
+                conn, db.directory_operations, original["operation_id"]
+            )
+
+    def execute_directory(self, original):
+        _, op = self.current_directory(original)
+        platform = op["snapshot"]["target"]["platform"]
+        from upload_platform.adapters.registry import get_platform
+
+        spec = get_platform(platform)
+        if not spec.supports_directories or platform != "baidu":
+            self.store.finish_directory(
+                original,
+                "permanent",
+                proof="no_execution_intent",
+                error="unsupported_operation",
+            )
+            return
+        from upload_platform.adapters.baidu.runtime import execute_directory
+
+        execute_directory(self, original)
+
     def execute(self, original):
         host = None
         try:
@@ -84,6 +112,11 @@ class Supervisor:
                 from upload_platform.adapters.bilibili.runtime import execute
 
                 execute(self, original)
+                return
+            if platform == "baidu":
+                from upload_platform.adapters.baidu.runtime import execute_task
+
+                execute_task(self, original)
                 return
             if platform != "fake":
                 self.store.finish(
@@ -268,6 +301,11 @@ class Supervisor:
             from upload_platform.adapters.registry import get_platform
 
             get_platform(platform)
+            if platform == "baidu":
+                from upload_platform.adapters.baidu.runtime import recover_owner
+
+                recover_owner(self, original, "task", proof)
+                return
             error, result = None, None
             if platform in ("bilibili", "fake"):
                 try:
@@ -284,7 +322,6 @@ class Supervisor:
                 else:
                     outcome = "uncertain"
             else:
-                # 尚未接入正式执行协议的平台（如 P1 阶段 baidu）不落入 Fake 恢复路径
                 error = "platform_execution_not_implemented"
                 if proof == "no_execution_intent":
                     outcome = "cancelled" if task["cancel_requested_at"] else "permanent"
@@ -302,6 +339,60 @@ class Supervisor:
                     )
                 except Problem:
                     pass  # One bounded query only; missing evidence never authorizes another upload.
+        finally:
+            stop.set()
+            thread.join(timeout=self.config.heartbeat_seconds + 1)
+
+    def recover_directory(self, original):
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(self.config.heartbeat_seconds):
+                try:
+                    self.store.heartbeat_directory(original, recovery=True)
+                except Exception:
+                    stop.set()
+
+        thread = threading.Thread(target=heartbeat, daemon=True)
+        thread.start()
+        try:
+            saved_proof = original["execution"].get("exit_proof")
+            if original["exit_confirmed"] and saved_proof in (
+                "job_empty_and_host_exited",
+                "previous_boot_exited",
+            ):
+                exited, proof = True, saved_proof
+            elif not original["execution"] and original["status"] == "CREATED":
+                exited, proof = True, "no_execution_intent"
+            else:
+                exited, proof = stop_verified(original["execution"], self.config.cancel_timeout)
+            if not exited:
+                self.store.recovery_note_directory(original, proof)
+                return
+            if proof != "no_execution_intent":
+                self.store.confirm_exit_directory(original, proof, recovery=True)
+            _, op = self.current_directory(original)
+            platform = op["snapshot"]["target"]["platform"]
+            from upload_platform.adapters.registry import get_platform
+
+            spec = get_platform(platform)
+            if not spec.supports_directories or platform != "baidu":
+                outcome = (
+                    ("cancelled" if op["cancel_requested_at"] else "permanent")
+                    if proof == "no_execution_intent"
+                    else "uncertain"
+                )
+                self.store.finish_directory(
+                    original,
+                    outcome,
+                    proof=proof,
+                    error="unsupported_operation",
+                    recovery=True,
+                )
+                return
+            from upload_platform.adapters.baidu.runtime import recover_owner
+
+            recover_owner(self, original, "directory_operation", proof)
         finally:
             stop.set()
             thread.join(timeout=self.config.heartbeat_seconds + 1)
@@ -370,9 +461,25 @@ class Worker:
                             if recovery:
                                 futures.add(pool.submit(self.supervisor.recover, recovery))
                             else:
-                                attempt = self.store.claim()
-                                if attempt:
-                                    futures.add(pool.submit(self.supervisor.execute, attempt))
+                                dir_recovery = self.store.recovery_claim_directory()
+                                if dir_recovery:
+                                    futures.add(
+                                        pool.submit(self.supervisor.recover_directory, dir_recovery)
+                                    )
+                                else:
+                                    dir_attempt = self.store.claim_directory()
+                                    if dir_attempt:
+                                        futures.add(
+                                            pool.submit(
+                                                self.supervisor.execute_directory, dir_attempt
+                                            )
+                                        )
+                                    else:
+                                        attempt = self.store.claim()
+                                        if attempt:
+                                            futures.add(
+                                                pool.submit(self.supervisor.execute, attempt)
+                                            )
                     except Exception as exc:
                         logger.warning("worker deferred: %s", type(exc).__name__)
                     self.stop.wait(self.config.poll_seconds)

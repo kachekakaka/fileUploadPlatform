@@ -2,7 +2,7 @@ import os
 
 from sqlalchemy import insert, select, tuple_, update
 
-from upload_platform.application.service import task_state
+from upload_platform.application.service import directory_state, task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import boot_id
@@ -410,6 +410,134 @@ class ExecutionStore:
                 at=self.clock(),
             )
 
+    def baidu_accepted(self, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            task, attempt = self.owned(conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, "task", attempt, operation_id)
+            if (
+                message.type != "progress"
+                or message.phase != "accepted"
+                or message.sequence != 1
+                or attempt["status"] != "STARTING"
+                or attempt["execution"].get("accepted")
+                or attempt["permission_at"] is not None
+            ):
+                raise Problem("invalid_handshake", "百度引擎受理阶段无效", 409)
+            at = self.clock()
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            observed[str(message.sequence)] = message.model_dump()
+            conn.execute(
+                update(db.attempts)
+                .where(db.attempts.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase="accepted",
+                    execution={
+                        **attempt["execution"],
+                        "accepted": True,
+                        "observed_events": observed,
+                    },
+                )
+            )
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(accepted_at=at, updated_at=at)
+            )
+            db.add_event(
+                conn,
+                task["id"],
+                "engine.accepted",
+                {"sequence": message.sequence, "details": message.details or {}},
+                task_id=task["id"],
+                attempt_id=attempt["id"],
+                at=at,
+            )
+
+    def baidu_permit(self, original):
+        with self.database.transaction() as conn:
+            task, attempt = self.owned(conn, original)
+            if task["cancel_requested_at"] is not None:
+                return False
+            if not attempt["execution"].get("accepted") or attempt["permission_at"] is not None:
+                raise Problem("invalid_handshake", "百度引擎未完成受理或已授予许可", 409)
+            at = self.clock()
+            task_state(conn, task, "RUNNING", at)
+            transition(attempt["status"], "RUNNING", attempt=True)
+            conn.execute(
+                update(db.attempts)
+                .where(db.attempts.c.id == attempt["id"])
+                .values(status="RUNNING", phase="permitted", permission_at=at)
+            )
+            db.add_event(
+                conn,
+                task["id"],
+                "attempt.permitted",
+                {"operation_id": attempt["execution"]["operation_id"]},
+                task_id=task["id"],
+                attempt_id=attempt["id"],
+                at=at,
+            )
+            return True
+
+    def baidu_event(self, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            task, attempt = self.owned(conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, "task", attempt, operation_id)
+            if message.type != "progress" or message.phase == "accepted":
+                raise Problem("host_phase", "百度任务阶段消息类型无效", 409)
+            if attempt["permission_at"] is None and message.phase != "finished":
+                raise Problem("host_phase", "百度任务未获执行许可不能报告执行进度", 409)
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            key = str(message.sequence)
+            value = message.model_dump()
+            if key in observed:
+                if observed[key] != value:
+                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
+                return
+            if message.sequence <= attempt["host_sequence"]:
+                raise Problem("host_sequence", "阶段事件序号倒退", 409)
+            at = self.clock()
+            observed[key] = value
+            conn.execute(
+                update(db.attempts)
+                .where(db.attempts.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase=message.phase,
+                    execution={**attempt["execution"], "observed_events": observed},
+                )
+            )
+            eo_updates = {"updated_at": at}
+            if message.phase in ("precreate_intent", "create_intent"):
+                eo_updates["finalize_intent"] = message.phase
+            elif message.phase in ("uploading_chunks", "finished"):
+                eo_updates["finalize_intent"] = None
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(**eo_updates)
+            )
+            db.add_event(
+                conn,
+                task["id"],
+                "engine.progress",
+                {
+                    "sequence": message.sequence,
+                    "phase": message.phase,
+                    "details": message.details or {},
+                },
+                task_id=task["id"],
+                attempt_id=attempt["id"],
+                at=at,
+            )
+
     def recovery_claim(self):
         with self.database.transaction() as conn:
             at = self.clock()
@@ -502,7 +630,17 @@ class ExecutionStore:
                 at=self.clock(),
             )
 
-    def finish(self, original, outcome, *, proof, result=None, error=None, recovery=False):
+    def finish(
+        self,
+        original,
+        outcome,
+        *,
+        proof,
+        result=None,
+        recovered_receipt=None,
+        error=None,
+        recovery=False,
+    ):
         if not proof:
             raise Problem("exit_unconfirmed", "没有执行树退出证据，不能释放名额", 409)
         with self.database.transaction() as conn:
@@ -513,24 +651,11 @@ class ExecutionStore:
             platform = task["snapshot"]["target"]["platform"]
             get_platform(platform)
             bilibili = platform == "bilibili"
+            baidu = platform == "baidu"
             fake = platform == "fake"
-            if not bilibili and not fake:
-                # 尚未接入正式执行协议的平台（例如 P1 阶段的 baidu）只允许无结果安全收尾，禁止落入 Fake 协议。
-                if result is not None or outcome == "succeeded":
-                    raise Problem(
-                        "platform_execution_not_implemented",
-                        f"平台 {platform} 尚未接入正式执行结果协议",
-                        409,
-                    )
-                if outcome not in ("permanent", "cancelled", "uncertain"):
-                    raise Problem(
-                        "platform_execution_not_implemented",
-                        f"平台 {platform} 暂不支持该执行收尾结论: {outcome}",
-                        409,
-                    )
-                authorized = None
-            else:
-                authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
+            if not (bilibili or baidu or fake):
+                raise Problem("unsupported_platform", f"不支持平台 {platform} 的执行收尾", 409)
+            authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
             evidence = {}
             if bilibili:
                 if proof == "create_process_rejected":
@@ -553,11 +678,53 @@ class ExecutionStore:
                     or (result is None and outcome in ("retryable", "permanent", "succeeded"))
                 ):
                     raise Problem("unsafe_outcome", "已交接执行缺少安全收尾证据", 409)
+            elif baidu:
+                from upload_platform.adapters.baidu.runtime import _has_uncleared_finalize_intent
+
+                if proof == "create_process_rejected":
+                    if (
+                        recovery
+                        or attempt["phase"] != "execution_intent"
+                        or authorized is not None
+                        or attempt["execution"].get("pid") is not None
+                        or outcome != "permanent"
+                        or result is not None
+                    ):
+                        raise Problem("unsafe_outcome", "进程未创建的证据与当前尝试不符", 409)
+                    evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
+                    if task["cancel_requested_at"] is not None:
+                        outcome = "cancelled"
+                elif attempt["execution"] and not attempt["exit_confirmed"]:
+                    raise Problem("exit_unconfirmed", "必须独立确认百度引擎进程树退出", 409)
+                if authorized is not None and result is None:
+                    if outcome == "permanent":
+                        raise Problem(
+                            "unsafe_outcome", "已获许可的百度执行缺少永久失败结果证据", 409
+                        )
+                    if outcome in ("cancelled", "retryable") and _has_uncleared_finalize_intent(
+                        attempt
+                    ):
+                        raise Problem(
+                            "unsafe_outcome",
+                            "百度执行已观测到未决成品意图，缺少结果前禁止取消或重试",
+                            409,
+                        )
             if result is not None:
                 if bilibili:
                     from upload_platform.adapters.bilibili.protocol import verify_result
 
                     parsed = verify_result(result, attempt)
+                elif baidu:
+                    from upload_platform.adapters.baidu.protocol import verify_result
+
+                    op_id = attempt["execution"].get("operation_id")
+                    if not op_id:
+                        raise Problem(
+                            "platform_execution_not_implemented",
+                            "百度执行记录缺少 operation_id，拒绝伪造结果",
+                            409,
+                        )
+                    parsed = verify_result(result, "task", attempt, op_id)
                 elif fake:
                     from upload_platform.execution.protocol import HostResult, verify_identity
 
@@ -569,16 +736,35 @@ class ExecutionStore:
                     raise Problem("unsupported_platform", f"不支持平台 {platform} 的结果校验", 409)
                 if parsed.outcome != outcome:
                     raise Problem("invalid_result", "结果不能被改写为其他结论", 409)
-            if (
-                bilibili
-                and result
-                and (result.get("error") or {}).get("code") == "CREDENTIAL_INVALID"
+            if (bilibili or baidu) and (
+                (result and (result.get("error") or {}).get("code") == "CREDENTIAL_INVALID")
+                or error == "CREDENTIAL_INVALID"
             ):
                 from upload_platform.application.accounts import schedule_renewal
 
                 schedule_renewal(conn, task["account_id"], attempt["execution"], at)
             if outcome == "succeeded":
-                if result is None or authorized is None:
+                if authorized is None:
+                    raise Problem("invalid_success", "成功缺少执行许可证据", 409)
+                if result is not None:
+                    receipt_evidence = result["receipt"]
+                elif baidu and isinstance(recovered_receipt, dict):
+                    from upload_platform.adapters.baidu.protocol import validate_baidu_receipt
+
+                    op_id = attempt["execution"].get("operation_id")
+                    expected_uid = attempt["execution"].get("expected_uid")
+                    try:
+                        validate_baidu_receipt(
+                            recovered_receipt,
+                            owner_kind="task",
+                            operation_id=op_id,
+                            expected_uid=expected_uid,
+                            remote_path=attempt["execution"].get("remote_path"),
+                        )
+                    except ValueError as exc:
+                        raise Problem("invalid_success", "恢复的百度成功回执证据无效", 409) from exc
+                    receipt_evidence = recovered_receipt
+                else:
                     raise Problem("invalid_success", "成功缺少许可与结果证据", 409)
                 state, attempt_state = "SUCCEEDED", "SUCCEEDED"
                 conn.execute(
@@ -588,15 +774,15 @@ class ExecutionStore:
                         attempt_id=attempt["id"],
                         source="adapter",
                         fake=fake,
-                        evidence=result["receipt"],
-                        review_status=result["receipt"].get("review_status") if bilibili else None,
-                        last_query_at=result["receipt"].get("queried_at") if bilibili else None,
+                        evidence=receipt_evidence,
+                        review_status=receipt_evidence.get("review_status") if bilibili else None,
+                        last_query_at=receipt_evidence.get("queried_at") if bilibili else None,
                     )
                 )
                 if bilibili:
                     from upload_platform.application.collections import register_receipt
 
-                    register_receipt(conn, task, result["receipt"])
+                    register_receipt(conn, task, receipt_evidence)
             elif outcome == "retryable":
                 state = (
                     "RETRY_WAIT"
@@ -656,4 +842,625 @@ class ExecutionStore:
                     task_id=task["id"],
                     attempt_id=attempt["id"],
                     at=at,
+                )
+
+    # ===== DirectoryOperation 共同执行所有者（与 Task 共用账号名额与代次规则） =====
+
+    def claim_directory_candidates(self, conn, at):
+        d = db.directory_operations.c
+        order = (d.next_attempt_at, d.created_at, d.id)
+        batch_size = 64
+        query = (
+            select(
+                *order,
+                d.status,
+                d.version,
+                d.current_attempt_id,
+                d.account_id,
+                d.cancel_requested_at,
+                d.attempt_count,
+                d.execution_type,
+                d.scheduled_at,
+                d.max_lateness_seconds,
+                d.retry_policy["max_attempts"].as_integer().label("max_attempts"),
+            )
+            .where(
+                d.status.in_(["QUEUED", "RETRY_WAIT"]),
+                d.next_attempt_at <= at,
+                d.scheduled_at <= at,
+            )
+            .order_by(*order)
+            .limit(batch_size)
+        )
+        page = query
+        while True:
+            rows = db.many(conn, page)
+            yield from rows
+            if len(rows) < batch_size:
+                return
+            last = rows[-1]
+            page = query.where(
+                tuple_(*order) > (last["next_attempt_at"], last["created_at"], last["id"])
+            )
+
+    def _cascade_block_dependents(self, conn, parent_operation_id: str, reason: str, at: float):
+        from upload_platform.application.service import cascade_block_dependents
+
+        cascade_block_dependents(conn, parent_operation_id, reason, at)
+
+    def _promote_dependents(self, conn, parent_operation_id: str, at: float):
+        child_dirs = db.many(
+            conn,
+            select(db.directory_operations).where(
+                db.directory_operations.c.parent_operation_id == parent_operation_id,
+                db.directory_operations.c.status == "WAITING_DEPENDENCY",
+            ),
+        )
+        for child_dir in child_dirs:
+            directory_state(conn, child_dir, "QUEUED", at, payload={"parent_succeeded": True})
+        child_tasks = db.many(
+            conn,
+            select(db.tasks).where(
+                db.tasks.c.parent_directory_operation_id == parent_operation_id,
+                db.tasks.c.status == "WAITING_DEPENDENCY",
+            ),
+        )
+        for child_task in child_tasks:
+            task_state(conn, child_task, "QUEUED", at, payload={"parent_succeeded": True})
+
+    def claim_directory(self):
+        with self.database.transaction() as conn:
+            at = self.clock()
+            slots = {}
+            for op in self.claim_directory_candidates(conn, at):
+                if op["cancel_requested_at"] is not None:
+                    directory_state(conn, op, "CANCELLED", at)
+                    self._cascade_block_dependents(conn, op["id"], "parent_directory_cancelled", at)
+                    continue
+                if (
+                    op["status"] == "QUEUED"
+                    and op["attempt_count"] == 0
+                    and op["execution_type"] == "scheduled"
+                    and at - op["scheduled_at"] > op["max_lateness_seconds"]
+                ):
+                    directory_state(conn, op, "EXPIRED", at)
+                    self._cascade_block_dependents(conn, op["id"], "parent_directory_expired", at)
+                    continue
+                if op["attempt_count"] >= op["max_attempts"]:
+                    continue
+                account_id = op["account_id"]
+                if account_id not in slots:
+                    slots[account_id] = self.available_account_slot(conn, account_id)
+                slot = slots[account_id]
+                if slot is None:
+                    continue
+                account_scope = "account:" + account_id
+                dir_scope = "directory_operation:" + op["id"]
+                if db.one(
+                    conn,
+                    select(db.leases).where(
+                        db.leases.c.scope == dir_scope, db.leases.c.released_at.is_(None)
+                    ),
+                ):
+                    continue
+                fence = self.bump(conn, dir_scope, 0)
+                account_fence = self.bump(conn, account_scope, slot)
+                attempt = dict(
+                    id=uid(),
+                    operation_id=op["id"],
+                    attempt_number=op["attempt_count"] + 1,
+                    worker_id=self.worker_id,
+                    status="CREATED",
+                    phase="claimed",
+                    execution_id=uid(),
+                    fence=fence,
+                    execution={},
+                    exit_confirmed=False,
+                    host_sequence=0,
+                    recovery_generation=0,
+                    started_at=at,
+                    heartbeat_at=at,
+                )
+                conn.execute(insert(db.directory_attempts).values(**attempt))
+                for scope, index, generation in [
+                    (dir_scope, 0, fence),
+                    (account_scope, slot, account_fence),
+                ]:
+                    conn.execute(
+                        insert(db.leases).values(
+                            id=uid(),
+                            scope=scope,
+                            slot=index,
+                            owner_kind="directory_operation",
+                            attempt_id=None,
+                            directory_attempt_id=attempt["id"],
+                            generation=generation,
+                            expires_at=at + self.config.lease_seconds,
+                        )
+                    )
+                directory_state(
+                    conn,
+                    op,
+                    "CLAIMED",
+                    at,
+                    attempt_count=attempt["attempt_number"],
+                    current_attempt_id=attempt["id"],
+                    fence=fence,
+                )
+                return db.get(conn, db.directory_attempts, attempt["id"])
+        return None
+
+    def owned_directory(self, conn, original, recovery=False):
+        at = self.clock()
+        attempt = db.get(conn, db.directory_attempts, original["id"])
+        op = db.get(conn, db.directory_operations, attempt["operation_id"])
+        valid = (
+            attempt["status"] in ACTIVE_ATTEMPTS
+            and op["current_attempt_id"] == attempt["id"]
+            and op["fence"] == original["fence"]
+        )
+        if recovery:
+            valid = (
+                valid
+                and attempt["recovery_owner"] == self.worker_id
+                and attempt["recovery_generation"] == original["recovery_generation"]
+                and attempt["recovery_expires"] > at
+            )
+        else:
+            leases = db.many(
+                conn,
+                select(db.leases).where(
+                    db.leases.c.directory_attempt_id == attempt["id"],
+                    db.leases.c.released_at.is_(None),
+                ),
+            )
+            valid = (
+                valid
+                and attempt["worker_id"] == self.worker_id
+                and attempt["recovery_owner"] is None
+                and len(leases) == 2
+                and all(lease["expires_at"] > at for lease in leases)
+            )
+        if not valid:
+            raise Problem("execution_fenced", "目录执行所有权已失效，禁止提交或授权新动作", 409)
+        return op, attempt
+
+    def heartbeat_directory(self, attempt, recovery=False):
+        with self.database.transaction() as conn:
+            at = self.clock()
+            self.owned_directory(conn, attempt, recovery)
+            if recovery:
+                conn.execute(
+                    update(db.directory_attempts)
+                    .where(db.directory_attempts.c.id == attempt["id"])
+                    .values(recovery_expires=at + self.config.lease_seconds)
+                )
+            else:
+                conn.execute(
+                    update(db.leases)
+                    .where(
+                        db.leases.c.directory_attempt_id == attempt["id"],
+                        db.leases.c.released_at.is_(None),
+                    )
+                    .values(expires_at=at + self.config.lease_seconds)
+                )
+                conn.execute(
+                    update(db.directory_attempts)
+                    .where(db.directory_attempts.c.id == attempt["id"])
+                    .values(heartbeat_at=at)
+                )
+
+    def starting_directory(self, original, execution):
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original)
+            if op["cancel_requested_at"]:
+                return False
+            directory_state(conn, op, "VALIDATING", self.clock())
+            transition(attempt["status"], "STARTING", attempt=True)
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(status="STARTING", phase="execution_intent", execution=execution)
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_attempt.starting",
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=self.clock(),
+            )
+            return True
+
+    def process_identity_directory(self, original, execution):
+        with self.database.transaction() as conn:
+            self.owned_directory(conn, original)
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == original["id"])
+                .values(execution=execution, phase="process_recorded")
+            )
+
+    def baidu_accepted_directory(self, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, "directory_operation", attempt, operation_id)
+            if (
+                message.type != "progress"
+                or message.phase != "accepted"
+                or message.sequence != 1
+                or attempt["status"] != "STARTING"
+                or attempt["execution"].get("accepted")
+                or attempt["permission_at"] is not None
+            ):
+                raise Problem("invalid_handshake", "百度目录操作受理阶段无效", 409)
+            at = self.clock()
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            observed[str(message.sequence)] = message.model_dump()
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase="accepted",
+                    execution={
+                        **attempt["execution"],
+                        "accepted": True,
+                        "observed_events": observed,
+                    },
+                )
+            )
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(accepted_at=at, updated_at=at)
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_engine.accepted",
+                {"sequence": message.sequence, "details": message.details or {}},
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=at,
+            )
+
+    def baidu_permit_directory(self, original):
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original)
+            if op["cancel_requested_at"] is not None:
+                return False
+            if not attempt["execution"].get("accepted") or attempt["permission_at"] is not None:
+                raise Problem("invalid_handshake", "百度目录操作未完成受理或已授予许可", 409)
+            at = self.clock()
+            directory_state(conn, op, "RUNNING", at)
+            transition(attempt["status"], "RUNNING", attempt=True)
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(status="RUNNING", phase="permitted", permission_at=at)
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_attempt.permitted",
+                {"operation_id": attempt["execution"]["operation_id"]},
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=at,
+            )
+            return True
+
+    def baidu_event_directory(self, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, "directory_operation", attempt, operation_id)
+            if message.type != "progress" or message.phase == "accepted":
+                raise Problem("host_phase", "百度目录操作阶段消息类型无效", 409)
+            if attempt["permission_at"] is None and message.phase != "finished":
+                raise Problem("host_phase", "百度目录操作未获许可不能报告执行进度", 409)
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            key = str(message.sequence)
+            value = message.model_dump()
+            if key in observed:
+                if observed[key] != value:
+                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
+                return
+            if message.sequence <= attempt["host_sequence"]:
+                raise Problem("host_sequence", "阶段事件序号倒退", 409)
+            at = self.clock()
+            observed[key] = value
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase=message.phase,
+                    execution={**attempt["execution"], "observed_events": observed},
+                )
+            )
+            eo_updates = {"updated_at": at}
+            if message.phase == "mkdir_intent":
+                eo_updates["finalize_intent"] = message.phase
+            elif message.phase == "finished":
+                eo_updates["finalize_intent"] = None
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(**eo_updates)
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_engine.progress",
+                {
+                    "sequence": message.sequence,
+                    "phase": message.phase,
+                    "details": message.details or {},
+                },
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=at,
+            )
+
+    def recovery_claim_directory(self):
+        with self.database.transaction() as conn:
+            at = self.clock()
+            candidates = db.many(
+                conn,
+                select(db.directory_attempts)
+                .where(db.directory_attempts.c.status.in_(ACTIVE_ATTEMPTS))
+                .order_by(db.directory_attempts.c.started_at),
+            )
+            for attempt in candidates:
+                if attempt["recovery_owner"]:
+                    if attempt["recovery_expires"] > at:
+                        continue
+                else:
+                    expired = db.one(
+                        conn,
+                        select(db.leases).where(
+                            db.leases.c.directory_attempt_id == attempt["id"],
+                            db.leases.c.released_at.is_(None),
+                            db.leases.c.expires_at <= at,
+                        ),
+                    )
+                    if not expired:
+                        continue
+                op = db.get(conn, db.directory_operations, attempt["operation_id"])
+                if op["status"] != "RECOVERY_PENDING":
+                    directory_state(conn, op, "RECOVERY_PENDING", at)
+                values = {
+                    "recovery_owner": self.worker_id,
+                    "recovery_generation": attempt["recovery_generation"] + 1,
+                    "recovery_expires": at + self.config.lease_seconds,
+                }
+                conn.execute(
+                    update(db.directory_attempts)
+                    .where(db.directory_attempts.c.id == attempt["id"])
+                    .values(**values)
+                )
+                db.add_event(
+                    conn,
+                    op["id"],
+                    "directory_recovery.claimed",
+                    {"generation": values["recovery_generation"]},
+                    directory_operation_id=op["id"],
+                    directory_attempt_id=attempt["id"],
+                    at=at,
+                )
+                return {**attempt, **values}
+        return None
+
+    def recovery_note_directory(self, original, reason):
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original, True)
+            if attempt["error"] != reason:
+                conn.execute(
+                    update(db.directory_attempts)
+                    .where(db.directory_attempts.c.id == attempt["id"])
+                    .values(error=reason)
+                )
+                db.add_event(
+                    conn,
+                    op["id"],
+                    "directory_recovery.blocked",
+                    {"reason": reason},
+                    directory_operation_id=op["id"],
+                    directory_attempt_id=attempt["id"],
+                    at=self.clock(),
+                )
+
+    def confirm_exit_directory(self, original, proof, *, recovery=False):
+        if proof not in ("job_empty_and_host_exited", "previous_boot_exited"):
+            raise Problem("exit_unconfirmed", "缺少可靠目录执行树退出证据", 409)
+        with self.database.transaction() as conn:
+            op, attempt = self.owned_directory(conn, original, recovery)
+            if attempt["exit_confirmed"]:
+                return
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(
+                    exit_confirmed=True,
+                    execution={**attempt["execution"], "exit_proof": proof},
+                )
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_attempt.exit_confirmed",
+                {"proof": proof},
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=self.clock(),
+            )
+
+    def finish_directory(
+        self,
+        original,
+        outcome,
+        *,
+        proof,
+        result=None,
+        recovered_receipt=None,
+        error=None,
+        recovery=False,
+    ):
+        if not proof:
+            raise Problem("exit_unconfirmed", "没有目录执行树退出证据，不能释放名额", 409)
+        with self.database.transaction() as conn:
+            at = self.clock()
+            op, attempt = self.owned_directory(conn, original, recovery)
+            authorized = attempt["permission_at"]
+            evidence = {}
+            if proof == "create_process_rejected":
+                if (
+                    recovery
+                    or attempt["phase"] != "execution_intent"
+                    or authorized is not None
+                    or attempt["execution"].get("pid") is not None
+                    or outcome != "permanent"
+                    or result is not None
+                ):
+                    raise Problem("unsafe_outcome", "进程未创建的证据与当前目录尝试不符", 409)
+                evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
+                if op["cancel_requested_at"] is not None:
+                    outcome = "cancelled"
+            elif attempt["execution"] and not attempt["exit_confirmed"]:
+                raise Problem("exit_unconfirmed", "必须独立确认目录引擎进程树退出", 409)
+            if authorized is not None and result is None:
+                from upload_platform.adapters.baidu.runtime import _has_uncleared_finalize_intent
+
+                if outcome == "permanent":
+                    raise Problem("unsafe_outcome", "已获许可的目录执行缺少永久失败结果证据", 409)
+                if outcome in ("cancelled", "retryable") and _has_uncleared_finalize_intent(
+                    attempt
+                ):
+                    raise Problem(
+                        "unsafe_outcome",
+                        "目录执行已观测到 mkdir 意图，缺少结果前禁止取消或重试",
+                        409,
+                    )
+            if result is not None:
+                from upload_platform.adapters.baidu.protocol import verify_result
+
+                parsed = verify_result(
+                    result, "directory_operation", attempt, attempt["execution"]["operation_id"]
+                )
+                if parsed.outcome != outcome:
+                    raise Problem("invalid_result", "目录执行结果不能被改写为其他结论", 409)
+            if (
+                result and (result.get("error") or {}).get("code") == "CREDENTIAL_INVALID"
+            ) or error == "CREDENTIAL_INVALID":
+                from upload_platform.application.accounts import schedule_renewal
+
+                schedule_renewal(conn, op["account_id"], attempt["execution"], at)
+
+            op_changes = {}
+            if outcome == "succeeded":
+                if authorized is None:
+                    raise Problem("invalid_success", "目录成功缺少执行许可证据", 409)
+                if result is not None:
+                    rc = result["receipt"]
+                elif isinstance(recovered_receipt, dict):
+                    from upload_platform.adapters.baidu.protocol import validate_baidu_receipt
+
+                    try:
+                        validate_baidu_receipt(
+                            recovered_receipt,
+                            owner_kind="directory_operation",
+                            operation_id=attempt["execution"].get("operation_id"),
+                            expected_uid=attempt["execution"].get("expected_uid"),
+                            remote_path=attempt["execution"].get("remote_path"),
+                        )
+                    except ValueError as exc:
+                        raise Problem("invalid_success", "恢复的百度目录成功回执无效", 409) from exc
+                    rc = recovered_receipt
+                else:
+                    raise Problem("invalid_success", "目录成功缺少结果证据", 409)
+                state, attempt_state = "SUCCEEDED", "SUCCEEDED"
+                op_changes.update(
+                    result_source=rc["result_source"],
+                    remote_fs_id=str(rc["remote_fs_id"]),
+                    evidence=rc,
+                )
+            elif outcome == "retryable":
+                state = (
+                    "RETRY_WAIT"
+                    if op["attempt_count"] < op["retry_policy"]["max_attempts"]
+                    else "FAILED"
+                )
+                attempt_state = "RETRYABLE_FAILURE"
+                if op["cancel_requested_at"] is not None:
+                    state, attempt_state = "CANCELLED", "CANCELLED"
+            elif outcome == "permanent":
+                state, attempt_state = "FAILED", "PERMANENT_FAILURE"
+            elif outcome == "cancelled":
+                state, attempt_state = "CANCELLED", "CANCELLED"
+            else:
+                state, attempt_state = "UNCERTAIN", "UNCERTAIN"
+            if state == "RETRY_WAIT":
+                op_changes["next_attempt_at"] = (
+                    at + op["retry_policy"]["retry_delays_seconds"][op["attempt_count"] - 1]
+                )
+            directory_state(
+                conn,
+                op,
+                state,
+                at,
+                payload={"exit_proof": proof, "error": error},
+                **op_changes,
+            )
+            transition(attempt["status"], attempt_state, attempt=True)
+            conn.execute(
+                update(db.directory_attempts)
+                .where(db.directory_attempts.c.id == attempt["id"])
+                .values(
+                    status=attempt_state,
+                    phase="finished",
+                    exit_confirmed=True,
+                    ended_at=at,
+                    result=result,
+                    error=error,
+                    **evidence,
+                )
+            )
+            conn.execute(
+                update(db.leases)
+                .where(
+                    db.leases.c.directory_attempt_id == attempt["id"],
+                    db.leases.c.released_at.is_(None),
+                )
+                .values(released_at=at)
+            )
+            db.add_event(
+                conn,
+                op["id"],
+                "directory_attempt.finished",
+                {"status": attempt_state, "exit_proof": proof},
+                directory_operation_id=op["id"],
+                directory_attempt_id=attempt["id"],
+                at=at,
+            )
+            if state == "SUCCEEDED":
+                self._promote_dependents(conn, op["id"], at)
+                if op["cancel_requested_at"] is not None:
+                    db.add_event(
+                        conn,
+                        op["id"],
+                        "directory_operation.cancel_not_effective",
+                        directory_operation_id=op["id"],
+                        directory_attempt_id=attempt["id"],
+                        at=at,
+                    )
+            elif state in ("FAILED", "UNCERTAIN", "CANCELLED", "EXPIRED", "BLOCKED"):
+                self._cascade_block_dependents(
+                    conn, op["id"], f"parent_directory_{state.lower()}", at
                 )

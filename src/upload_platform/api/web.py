@@ -42,6 +42,7 @@ PAGE = re.compile(
 )
 READ = re.compile(
     rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
+    rf"|accounts/{IDENTIFIER}/remote-directories"
     rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches/{IDENTIFIER}"
     rf"|directory-operations/{IDENTIFIER}(?:/events)?"
     rf"|tasks(?:/{IDENTIFIER}(?:/(?:attempts|queries|"
@@ -51,7 +52,7 @@ READ = re.compile(
 WRITE = re.compile(
     rf"{PREFIX}/(?:dashboard/(?:pick-directory|works(?:/preview)?)"
     rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
-    rf"|accounts/{IDENTIFIER}|batches/{IDENTIFIER}/cancel"
+    rf"|accounts/{IDENTIFIER}(?:/preferences)?|batches/{IDENTIFIER}/cancel"
     rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve)"
     rf"|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
     rf"|schedules(?:/{IDENTIFIER})?)"

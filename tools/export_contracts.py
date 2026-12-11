@@ -11,6 +11,7 @@ from upload_platform.application.contracts import (
     FakeOptions,
     Manifest,
 )
+from upload_platform.adapters.baidu.protocol import BaiduMessage, BaiduResult
 from upload_platform.adapters.bilibili.protocol import Message, Result
 from upload_platform.application.login_sessions import (
     LoginEvent,
@@ -34,6 +35,8 @@ def main():
         ("baidu-options-v1", BaiduOptions),
         ("bilibili-event-v1", Message),
         ("bilibili-result-v1", Result),
+        ("baidu-event-v1", BaiduMessage),
+        ("baidu-result-v1", BaiduResult),
         ("login-event-v1", LoginEvent),
         ("login-request-v1", LoginRequest),
         ("login-session-v1", LoginView),

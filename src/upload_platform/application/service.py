@@ -42,7 +42,7 @@ def normalized_request(model):
             value.pop(field)
     if isinstance(model, CollectionRetry):
         return model.model_dump(mode="json", exclude_none=True)  # Preserve existing {} replay keys.
-    if isinstance(model, SchedulePatch):
+    if isinstance(model, SchedulePatch) or model.__class__.__name__ == "AccountPreferences":
         # Only top-level fields are partial; a supplied retry policy is a complete value.
         value = {name: value[name] for name in model.model_fields_set}
     if hasattr(model, "manifest") and model.manifest is not None:
@@ -102,6 +102,50 @@ def directory_state(conn, operation, state, at, *, payload=None, **changes):
         at=at,
     )
     return {**operation, **values}
+
+
+def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: float) -> None:
+    """父目录终态失败/取消/过期/不确定/阻塞时，级联将全部下级 WAITING_DEPENDENCY 目录与文件标记为 BLOCKED。"""
+    queue_ids = [parent_operation_id]
+    visited = {parent_operation_id}
+    while queue_ids:
+        current_parent = queue_ids.pop(0)
+        child_dirs = db.many(
+            conn,
+            select(db.directory_operations).where(
+                db.directory_operations.c.parent_operation_id == current_parent,
+                db.directory_operations.c.status == "WAITING_DEPENDENCY",
+            ),
+        )
+        for child_dir in child_dirs:
+            directory_state(
+                conn,
+                child_dir,
+                "BLOCKED",
+                at,
+                payload={"blocked_reason": reason},
+                blocked_reason=reason,
+            )
+            if child_dir["id"] not in visited:
+                visited.add(child_dir["id"])
+                queue_ids.append(child_dir["id"])
+        child_tasks = db.many(
+            conn,
+            select(db.tasks).where(
+                db.tasks.c.parent_directory_operation_id == current_parent,
+                db.tasks.c.status == "WAITING_DEPENDENCY",
+            ),
+        )
+        for child_task in child_tasks:
+            snap = {**child_task["snapshot"], "blocked_reason": reason}
+            task_state(
+                conn,
+                child_task,
+                "BLOCKED",
+                at,
+                payload={"blocked_reason": reason},
+                snapshot=snap,
+            )
 
 
 def _dependency_initial_state(parent_status: str | None) -> tuple[str, str | None]:
@@ -1494,6 +1538,7 @@ class Service:
         if op["status"] not in TERMINAL:
             if op["status"] in ("WAITING_DEPENDENCY", "QUEUED", "RETRY_WAIT"):
                 directory_state(conn, op, "CANCELLED", at, cancel_requested_at=at)
+                cascade_block_dependents(conn, operation_id, "parent_directory_cancelled", at)
                 acted = True
             elif op["cancel_requested_at"] is None:
                 conn.execute(
@@ -1824,19 +1869,21 @@ class Service:
                 .order_by(db.batch_members.c.position),
             )
             cancelled_tasks, cancelled_dirs = [], []
-            for member in members:
-                if member["member_kind"] == "task":
-                    task, acted = self._cancel_task_in_tx(
-                        conn, member["task_id"], at, allow_barrier_skip=True
-                    )
-                    if acted:
-                        cancelled_tasks.append(task["id"])
-                else:
-                    op, acted = self._cancel_directory_in_tx(
-                        conn, member["directory_operation_id"], at
-                    )
-                    if acted:
-                        cancelled_dirs.append(op["id"])
+            # 先取消任务，再按位置逆序取消目录（子目录优先于父目录），
+            # 确保同一批次内自有子项落为 CANCELLED，同时仍对其余外部依赖级联 BLOCKED。
+            task_members = [m for m in members if m["member_kind"] == "task"]
+            dir_members = [m for m in members if m["member_kind"] == "directory_operation"]
+            for member in task_members:
+                task, acted = self._cancel_task_in_tx(
+                    conn, member["task_id"], at, allow_barrier_skip=True
+                )
+                if acted:
+                    cancelled_tasks.append(task["id"])
+            for member in reversed(dir_members):
+                op, acted = self._cancel_directory_in_tx(conn, member["directory_operation_id"], at)
+                if acted:
+                    cancelled_dirs.append(op["id"])
+            cancelled_dirs.reverse()
             return {
                 "batch_id": batch_id,
                 "cancelled_task_ids": cancelled_tasks,

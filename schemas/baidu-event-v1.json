@@ -1,0 +1,157 @@
+{
+  "$defs": {
+    "BaiduIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": {
+          "const": 1,
+          "title": "Protocol Version",
+          "type": "integer"
+        },
+        "platform": {
+          "const": "baidu",
+          "title": "Platform",
+          "type": "string"
+        },
+        "owner_kind": {
+          "enum": [
+            "task",
+            "directory_operation"
+          ],
+          "title": "Owner Kind",
+          "type": "string"
+        },
+        "owner_id": {
+          "title": "Owner Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "execution_id": {
+          "title": "Execution Id",
+          "type": "string"
+        },
+        "generation": {
+          "minimum": 1,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "operation_id": {
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "expected_uid": {
+          "pattern": "^[1-9][0-9]*$",
+          "title": "Expected Uid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "platform",
+        "owner_kind",
+        "owner_id",
+        "attempt_id",
+        "execution_id",
+        "generation",
+        "operation_id",
+        "expected_uid"
+      ],
+      "title": "BaiduIdentity",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "identity": {
+      "$ref": "#/$defs/BaiduIdentity"
+    },
+    "engine_build_id": {
+      "title": "Engine Build Id",
+      "type": "string"
+    },
+    "type": {
+      "enum": [
+        "hello",
+        "progress",
+        "result"
+      ],
+      "title": "Type",
+      "type": "string"
+    },
+    "sequence": {
+      "minimum": 0,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "phase": {
+      "anyOf": [
+        {
+          "enum": [
+            "accepted",
+            "permitted",
+            "hashing",
+            "precreate_intent",
+            "uploading_chunks",
+            "create_intent",
+            "mkdir_intent",
+            "finished"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Phase"
+    },
+    "at": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "At"
+    },
+    "details": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Details"
+    },
+    "result_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Result Path"
+    }
+  },
+  "required": [
+    "identity",
+    "engine_build_id",
+    "type",
+    "sequence"
+  ],
+  "title": "BaiduMessage",
+  "type": "object"
+}

@@ -22,7 +22,7 @@ from upload_platform.infrastructure.windows import JobHost, stop_verified
 
 
 class LoginRequest(StrictModel):
-    platform: Literal["bilibili"] = "bilibili"
+    platform: Literal["bilibili", "baidu"] = "bilibili"
     account_id: str | None = None
 
 
@@ -68,7 +68,7 @@ class Challenge(StrictModel):
 class LoginView(StrictModel):
     session_id: str
     operation_id: str
-    platform: Literal["bilibili"] = "bilibili"
+    platform: Literal["bilibili", "baidu"] = "bilibili"
     account_id: str | None
     revision: int
     phase: Literal[
@@ -98,11 +98,17 @@ class LoginList(StrictModel):
     items: list[LoginView]
 
 
+class PlatformLoginStatus(StrictModel):
+    available: bool
+    reason: str | None = None
+
+
 class GuiLoginCapability(StrictModel):
     version: Literal[1] = 1
     available: bool
     reason: str | None
-    platforms: list[Literal["bilibili"]]
+    platforms: list[Literal["bilibili", "baidu"]]
+    by_platform: dict[Literal["bilibili", "baidu"], PlatformLoginStatus] | None = None
 
 
 class SystemCapabilities(StrictModel):
@@ -127,13 +133,19 @@ def summary(account, blocks):
 
 
 def validate_png(encoded):
-    """Validate the small grayscale PNG emitted by the engine, including bounded inflation."""
+    """安全校验引擎返回的二维码 PNG（支持灰度、索引调色板 1/2/4/8 位及 RGB/RGBA，严格校验 CRC 与解压上限）。"""
     raw = base64.b64decode(encoded, validate=True)
     if len(raw) > 128 * 1024 or raw[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("invalid image")
-    offset, width, height, payload, ended = 8, 0, 0, bytearray(), False
+    offset, width, height, depth, color = 8, 0, 0, 0, 0
+    payload, ended, has_plte = bytearray(), False, False
+    ancillary_allowed = {b"tRNS", b"pHYs", b"sRGB", b"gAMA", b"cHRM", b"bKGD"}
     while offset < len(raw):
+        if offset + 12 > len(raw):
+            raise ValueError("invalid image")
         size = struct.unpack_from(">I", raw, offset)[0]
+        if offset + 12 + size > len(raw):
+            raise ValueError("invalid image")
         kind = raw[offset + 4 : offset + 8]
         data = raw[offset + 8 : offset + 8 + size]
         crc = struct.unpack_from(">I", raw, offset + 8 + size)[0]
@@ -143,26 +155,46 @@ def validate_png(encoded):
             width, height, depth, color, compression, filtering, interlace = struct.unpack(
                 ">IIBBBBB", data
             )
-            if not (0 < width <= 1024 and 0 < height <= 1024) or (
-                depth,
-                color,
-                compression,
-                filtering,
-                interlace,
-            ) != (8, 0, 0, 0, 0):
+            valid_mode = (color in (0, 3) and depth in (1, 2, 4, 8)) or (
+                color in (2, 6) and depth == 8
+            )
+            if (
+                not (0 < width <= 1024 and 0 < height <= 1024)
+                or not valid_mode
+                or (compression, filtering, interlace) != (0, 0, 0)
+            ):
                 raise ValueError("invalid image")
+        elif (
+            kind == b"PLTE"
+            and width
+            and color == 3
+            and not has_plte
+            and not payload
+            and 0 < size <= min(768, (1 << depth) * 3)
+            and size % 3 == 0
+        ):
+            has_plte = True
         elif kind == b"IDAT" and width:
             payload.extend(data)
         elif kind == b"IEND" and size == 0 and offset + 12 == len(raw):
             ended = True
+        elif kind in ancillary_allowed and width:
+            pass
         else:
             raise ValueError("invalid image")
         offset += size + 12
-    decoder = zlib.decompressobj()
-    pixels = decoder.decompress(payload, (width + 1) * height + 1)
-    if not ended or not decoder.eof or decoder.unused_data or len(pixels) != (width + 1) * height:
+    if not ended or (color == 3 and not has_plte):
         raise ValueError("invalid image")
-    if any(pixels[i] > 4 for i in range(0, len(pixels), width + 1)):
+    channels = {0: 1, 2: 3, 3: 1, 6: 4}[color]
+    row_bytes = (width * channels * depth + 7) // 8
+    expected_len = (row_bytes + 1) * height
+    if expected_len > 4 * 1024 * 1024:
+        raise ValueError("invalid image")
+    decoder = zlib.decompressobj()
+    pixels = decoder.decompress(payload, expected_len + 1)
+    if not decoder.eof or decoder.unused_data or len(pixels) != expected_len:
+        raise ValueError("invalid image")
+    if any(pixels[i] > 4 for i in range(0, len(pixels), row_bytes + 1)):
         raise ValueError("invalid image")
     return raw
 
@@ -176,24 +208,54 @@ class LoginSessions:
         self.stopping = threading.Event()
         self.owner = uid()
 
-    def capabilities(self):
+    def _platform_login_status(self, platform: str) -> dict:
         reason = None
         try:
-            capability = self.accounts.deployment().capabilities().get("login_interaction", {})
-            if capability != {
-                "version": 1,
-                "modes": ["terminal", "machine"],
-                "image_type": "image/png",
-            }:
+            capability = (
+                self.accounts.deployment(platform).capabilities().get("login_interaction", {})
+            )
+            if platform == "bilibili":
+                ok = capability == {
+                    "version": 1,
+                    "modes": ["terminal", "machine"],
+                    "image_type": "image/png",
+                }
+            else:
+                ok = (
+                    isinstance(capability, dict)
+                    and capability.get("version") == 1
+                    and isinstance(capability.get("modes"), list)
+                    and "machine" in capability.get("modes", [])
+                    and capability.get("image_type") == "image/png"
+                )
+            if not ok:
                 reason = "engine_interaction_incompatible"
         except Problem as exc:
             reason = exc.code
+        return {"available": reason is None, "reason": reason}
+
+    def capabilities(self):
+        by_platform = {
+            platform: self._platform_login_status(platform) for platform in ("bilibili", "baidu")
+        }
+        available_platforms = [p for p, st in by_platform.items() if st["available"]]
+        any_available = bool(available_platforms)
+        if any_available:
+            reason = None
+        elif (
+            by_platform["bilibili"]["reason"] == "engine_not_configured"
+            and by_platform["baidu"]["reason"] != "engine_not_configured"
+        ):
+            reason = by_platform["baidu"]["reason"]
+        else:
+            reason = by_platform["bilibili"]["reason"]
         return {
             "gui_login": {
                 "version": 1,
-                "available": reason is None,
+                "available": any_available,
                 "reason": reason,
-                "platforms": ["bilibili"],
+                "platforms": available_platforms or ["bilibili"],
+                "by_platform": by_platform,
             }
         }
 
@@ -254,6 +316,7 @@ class LoginSessions:
         return LoginView(
             session_id=identifier,
             operation_id=identifier,
+            platform=operation.get("platform", "bilibili"),
             account_id=operation["account_id"],
             revision=meta["revision"],
             phase=phase,
@@ -294,12 +357,25 @@ class LoginSessions:
         return {"items": [self.view(i) for i in identifiers]}
 
     def create(self, key, body):
-        if not self.capabilities()["gui_login"]["available"]:
+        platform = body.platform
+        if body.account_id:
+            with self.database.read() as conn:
+                acct = db.get(conn, db.accounts, body.account_id)
+            if "platform" in body.model_fields_set and body.platform != acct["platform"]:
+                raise Problem("invalid_account", "请求平台与目标账号所属平台不符", 409)
+            platform = acct["platform"]
+        caps = self.capabilities()["gui_login"]
+        platform_status = (caps.get("by_platform") or {}).get(platform)
+        if not platform_status or not platform_status["available"]:
             raise Problem(
-                "engine_interaction_incompatible", "当前引擎不支持界面扫码，请升级对应版本", 409
+                "engine_interaction_incompatible",
+                f"当前 {platform} 引擎不支持界面扫码，请配置或升级对应版本",
+                409,
             )
         status, receipt = self.accounts.create(
-            key, MaintenanceRequest(account_id=body.account_id), login_session=True
+            key,
+            MaintenanceRequest(platform=platform, account_id=body.account_id),
+            login_session=True,
         )
         self.kick(receipt["session_id"])
         return status, self.view(receipt["session_id"])
@@ -444,7 +520,8 @@ class LoginSessions:
                 "cancelled"
                 if meta["cancel_requested"]
                 else "expired"
-                if code == "LOGIN_LOCAL_TIMEOUT" or meta.get("error") == "login_local_timeout"
+                if code in ("LOGIN_LOCAL_TIMEOUT", "QR_EXPIRED")
+                or meta.get("error") == "login_local_timeout"
                 else "failed"
             )
         )
@@ -458,11 +535,13 @@ class LoginSessions:
                 in {
                     "QR_REQUEST_FAILED",
                     "QR_UNAVAILABLE",
+                    "QR_EXPIRED",
                     "LOGIN_PLATFORM_ERROR",
                     "LOGIN_NETWORK_FAILED",
                     "LOGIN_PROTOCOL_ERROR",
                     "LOGIN_LOCAL_TIMEOUT",
                     "MID_MISMATCH",
+                    "UID_MISMATCH",
                     "IDENTITY_QUERY_FAILED",
                     "CREDENTIAL_INVALID",
                 }
@@ -546,9 +625,11 @@ class LoginSessions:
         value = json.loads(line)
         operation = self._operation(identifier)
         if value.get("type") == "account_identified":
+            platform = operation.get("platform", "bilibili")
+            id_key = "verified_uid" if platform == "baidu" else "verified_mid"
             if (
                 set(value)
-                != {"type", "protocol_version", "engine_build_id", "operation_id", "verified_mid"}
+                != {"type", "protocol_version", "engine_build_id", "operation_id", id_key}
                 or type(value["protocol_version"]) is not int
                 or value["protocol_version"] != 1
                 or value["operation_id"] != identifier
@@ -569,7 +650,7 @@ class LoginSessions:
                         {
                             "type": "maintenance_ready",
                             "operation_id": identifier,
-                            "verified_mid": answer["verified_mid"],
+                            id_key: answer[id_key],
                         }
                     )
                     self._set(identifier, generation, phase="verifying_identity")

@@ -9,12 +9,12 @@ import sys
 import traceback
 
 from upload_platform.domain.core import Problem
-from upload_platform.portable import Portable, is_deployment_id
+from upload_platform.portable import ADDRESS, Portable, is_deployment_id, validate_profile
 
 
 class Arguments(argparse.ArgumentParser):
     def error(self, message):
-        raise Problem("invalid_arguments", "启停参数无效，请核对动作、绝对目录和部署编号")
+        raise Problem("invalid_arguments", "启停参数无效，请核对动作、绝对目录、隔离配置和部署编号")
 
 
 MESSAGES = {
@@ -23,6 +23,11 @@ MESSAGES = {
     "repaired": "已补齐缺少的后台进程，上传后台已就绪",
     "stopped": "上传后台已正常退出",
     "already_stopped": "此部署的上传后台已经退出",
+    "upgraded": "数据库已从 0.2.0（格式 v5）一步升级至新版（格式 v6）并完成校验",
+    "finalized": "已安全收尾中断的数据库升级并完成校验",
+    "already_upgraded": "数据库已是新版（格式 v6），无需重复升级",
+    "rolled_back": "已将数据库与配套配置恢复到升级前的 0.2.0（格式 v5）备份",
+    "already_rolled_back": "此部署此前已完成升级回退",
 }
 
 
@@ -36,25 +41,59 @@ def main():
         "control_log": None,
     }
     diagnostic = None
+    explicit_profile = any(
+        arg == "--profile" or arg.startswith("--profile=") for arg in sys.argv[1:]
+    )
     try:
-        home = Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform/MuMu"
-        result["control_log"] = str(home / "control.log")
+        if not explicit_profile:
+            default_home = Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform/MuMu"
+            result["control_log"] = str(default_home / "control.log")
         parser = Arguments(add_help=False, allow_abbrev=False)
-        parser.add_argument("action", choices=("start", "stop"))
+        parser.add_argument("action", choices=("start", "stop", "upgrade", "rollback"))
         parser.add_argument("--bundle", required=True, type=Path)
         parser.add_argument("--data-dir", required=True, type=Path)
         parser.add_argument("--expected-deployment")
+        parser.add_argument("--profile", default="MuMu")
+        parser.add_argument("--api-url", default=ADDRESS)
+        parser.add_argument("--no-worker", action="store_true")
         args = parser.parse_args()
+        profile = validate_profile(args.profile)
+        home = Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform" / profile
+        result["control_log"] = str(home / "control.log")
         result["data_dir"] = str(args.data_dir)
         result["log_dir"] = str(args.data_dir / "logs")
         if not args.bundle.is_absolute() or not args.data_dir.is_absolute():
             raise Problem("invalid_arguments", "程序目录和上传数据目录必须是绝对路径")
+        if args.no_worker:
+            if args.action != "start":
+                raise Problem("invalid_arguments", "--no-worker 仅支持与 start 动作配合使用")
+            if profile == "MuMu":
+                raise Problem(
+                    "invalid_arguments",
+                    "日常 MuMu 配置不支持 --no-worker；副本演练请指定独立的 --profile 与空闲 --api-url",
+                )
         expected = args.expected_deployment
-        if (expected is not None or args.action == "stop") and not is_deployment_id(expected):
+        if (expected is not None or args.action in ("stop", "rollback")) and not is_deployment_id(
+            expected
+        ):
             raise Problem("invalid_arguments", "请提供当前工作区绑定的有效部署编号")
-        manager = Portable(args.bundle, home)
-        action = manager.start if args.action == "start" else manager.stop
-        result.update(action(data_dir=args.data_dir, expected_deployment=expected))
+        manager = Portable(args.bundle, home, api_url=args.api_url)
+        result["profile"] = profile
+        result["api_url"] = manager.api_url
+        if args.action == "start":
+            outcome = manager.start(
+                data_dir=args.data_dir,
+                expected_deployment=expected,
+                worker=not args.no_worker,
+            )
+        else:
+            dispatch = {
+                "stop": manager.stop,
+                "upgrade": manager.upgrade,
+                "rollback": manager.rollback,
+            }
+            outcome = dispatch[args.action](data_dir=args.data_dir, expected_deployment=expected)
+        result.update(outcome)
         result.update(ok=True, message=MESSAGES[result["status"]])
         exit_code = 0
     except Problem as exc:
@@ -66,7 +105,9 @@ def main():
             "portable_binding": 3,
             "portable_port": 4,
             "portable_conflict": 4,
+            "migration_active_worker": 4,
             "portable_busy": 5,
+            "migration_busy": 5,
         }.get(exc.code, 1)
     except Exception:
         result.update(

@@ -63,15 +63,20 @@ python tools/export_contracts.py
 
 ## Dashboard 与统一投稿
 
-浏览器 E2E 拆分为 4 份职责清晰的套件，分别覆盖独立面板核心流程与跨源投稿（`test_dashboard.py`）、作品草稿与丢回执/跨工作区恢复（`test_dashboard_works.py`）、B 站扫码 UI 与 601 提示（`test_dashboard_bilibili.py`），以及完整嵌入 `/embed/app/*`、旧单页 `/embed/*` 协议与端口接管拦截（`test_full_embed.py`）（未设置 `UPLOAD_PLATFORM_TEST_CHROME` 或未安装 Playwright 时显式跳过）：
+浏览器 E2E 拆分为 5 份职责清晰的套件，分别覆盖独立面板核心流程与跨源投稿（`test_dashboard.py`）、作品草稿与丢回执/跨工作区恢复（`test_dashboard_works.py`）、B 站扫码 UI 与 601 提示（`test_dashboard_bilibili.py`）、百度网盘扫码账号/网页手动上传/不可变批次详情（`test_dashboard_baidu.py`），以及完整嵌入 `/embed/app/*`、旧单页 `/embed/*` 协议与端口接管拦截（`test_full_embed.py`）（未设置 `UPLOAD_PLATFORM_TEST_CHROME` 或未安装 Playwright 时显式跳过）：
 
 ```powershell
 npm --prefix web ci
 npm --prefix web run build
 python -m pip install playwright
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路径>'
-python -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_full_embed.py -q
+python -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_dashboard_baidu.py tests/e2e/test_full_embed.py -q
 ```
+
+## 百度网盘独立引擎、跨进程恢复与 P5 便携隔离/升级
+
+- **跨仓受监督协议与恢复测试**：在同级引擎仓构建夹具版 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，设置 `BAIDU_FIXTURE_ENGINE_EXE` 后运行 `tests/integration/test_baidu_real_engine_p2.py` 与 `tests/recovery/test_baidu_upload_recovery_p3.py`（覆盖多平台扫码、共享名额租约、强杀分片续传、同大小内容篡改 `SOURCE_CHANGED`、0 字节、秒传、冲突 `fail`、`precreate`/`create`/`mkdir` 失联与只读远端查验）；纯主仓契约、草稿与迁移验证见 `tests/integration/test_v6_schema_and_migration.py` 与 `tests/integration/test_baidu_manual_drafts_and_dashboard_p4.py`。
+- **P5 正式生产引擎、A/B 隔离与 0.2.0(v5) 副本升级回退**：构建生产版 `cargo build --release --locked -p baidu-upload-engine` 并产出 `capabilities.json`，设置 `BAIDU_RELEASE_ENGINE_DIR` 后运行 `tests/e2e/test_p5_portable_isolation_and_upgrade.py`（覆盖生产 `baidu-upload-engine.exe` 能力核验、A/B 同机双实例隔离、v5→v6 便携升级/中断拦截/回退复原及 A33 三路 POST 重放）。
 
 如需用成品解压目录验证完整嵌入、端口接管防误写和跨工作区切换，另设 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 指向解压后的包根目录（内含 `runtime` 与 `dashboard`），运行 `python -m pytest tests/e2e/test_full_embed.py tests/e2e/test_dashboard_works.py::test_works_restores_only_current_deployment -q`。原生目录选择器需在交互式 Windows 会话中人工核对选择目录与取消。
 

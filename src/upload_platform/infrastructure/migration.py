@@ -28,7 +28,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from upload_platform.domain.core import ATTEMPT_TRANSITIONS, Problem, canonical, now, uid
 from upload_platform.infrastructure import database as db
-from upload_platform.infrastructure.files import write_json
+from upload_platform.infrastructure.files import is_reparse_point, lexical_root, write_json
 
 
 MIGRATION_STATE_FILENAME = "migration-state.json"
@@ -455,25 +455,54 @@ _V6_EXPECTED_DDL = _ddl_map_for(db.metadata)
 
 @contextmanager
 def _migration_lock(data_dir: Path):
-    """升级与回退独占文件锁，避免与并发升级或重复执行冲突。"""
+    """升级与回退 OS 内核托管独占文件锁（进程强杀/断电后由内核自动释放，不会永久残留锁死）。"""
     data_dir.mkdir(parents=True, exist_ok=True)
     lock_path = data_dir / MIGRATION_LOCK_FILENAME
+    stream = lock_path.open("a+b")
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise Problem("migration_busy", "已有升级或回退操作正在进行，请稍后重试", 409) from exc
-    try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        yield
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise Problem(
+                    "migration_busy",
+                    f"已有升级或回退操作正在进行，请稍后重试\n{lock_path}",
+                    409,
+                ) from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise Problem(
+                    "migration_busy",
+                    f"已有升级或回退操作正在进行，请稍后重试\n{lock_path}",
+                    409,
+                ) from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
     finally:
-        os.close(fd)
-        lock_path.unlink(missing_ok=True)
+        stream.close()
 
 
 def _check_no_active_v5_executions(
     database_path: Path, *, lease_window_seconds: float = 30.0
 ) -> None:
-    """升级前核查原库不存在活跃运行中的 Worker 心跳或未释放有效租约。"""
+    """升级前核查原库不存在活跃运行中的 Worker、租约、账号维护、远端查询、定时派发或合集归集。"""
     current_time = now()
     cutoff = current_time - lease_window_seconds
     with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -495,6 +524,43 @@ def _check_no_active_v5_executions(
             raise Problem(
                 "migration_active_worker",
                 f"检测到尚未释放的活跃执行租约（{active_lease[1]}），请先停止所有旧执行后再升级",
+                409,
+            )
+        active_maint = conn.execute(
+            "SELECT id, kind FROM account_maintenance WHERE status IN ('STARTING','RUNNING','VERIFYING') LIMIT 1"
+        ).fetchone()
+        if active_maint:
+            raise Problem(
+                "migration_active_worker",
+                f"检测到仍在进行的账号维护操作（{active_maint[1]}），请先等待退出后再升级",
+                409,
+            )
+        active_query = conn.execute(
+            "SELECT id FROM remote_queries WHERE status IN ('STARTING','RUNNING') LIMIT 1"
+        ).fetchone()
+        if active_query:
+            raise Problem(
+                "migration_active_worker",
+                "检测到仍在进行的远端状态查询，请先等待退出后再升级",
+                409,
+            )
+        active_schedule = conn.execute(
+            "SELECT id FROM schedule_runs WHERE status = 'DISPATCHING' AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+            (current_time,),
+        ).fetchone()
+        if active_schedule:
+            raise Problem(
+                "migration_active_worker",
+                "检测到仍在派发中的定时任务轮次，请先停止旧调度并等待退出后再升级",
+                409,
+            )
+        active_collection = conn.execute(
+            "SELECT id FROM collection_jobs WHERE owner IS NOT NULL LIMIT 1"
+        ).fetchone()
+        if active_collection:
+            raise Problem(
+                "migration_active_worker",
+                "检测到仍有归集任务被旧执行者占用，请先停止旧后台后再升级",
                 409,
             )
 
@@ -520,64 +586,248 @@ def _database_content_fingerprint(database_path: Path) -> str:
     return hasher.hexdigest()
 
 
+def read_migration_state(data_dir: Path) -> dict | None:
+    """只读读取升级状态文件；不存在返回 None，文件损坏或格式无效抛出 migration_incomplete。"""
+    state_path = Path(data_dir) / MIGRATION_STATE_FILENAME
+    if not state_path.exists():
+        return None
+    try:
+        value = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Problem("migration_incomplete", "升级状态文件损坏，请先人工核查", 503) from exc
+    if not isinstance(value, dict):
+        raise Problem("migration_incomplete", "升级状态文件格式无效，请先人工核查", 503)
+    return value
+
+
 def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
-    """备份同部署配套文件与 Bilibili 私有目录（支持失败时完整还原）。"""
+    """备份同部署配套引擎配置、Core 请求与证据子目录及各平台私有目录（支持失败时完整还原）。"""
     companions = []
     companion_root = backup_dir / "companions"
+    resolved_backup = backup_dir.resolve()
     seen_files: set[Path] = set()
-    for idx, engine_file in enumerate(
-        (config.data_dir / "engine.json", config.data_dir.parent / "engine.json")
-    ):
-        if engine_file.is_file():
+    seen_dirs: set[Path] = set()
+    discovered_state_roots: list[tuple[str, Path]] = []
+    is_portable_layout = config.data_dir.name.lower() == "core"
+
+    def _validate_private_dir(candidate: Path, *, required: bool) -> Path | None:
+        if not candidate.exists():
+            if required:
+                raise Problem(
+                    "migration_failed",
+                    f"引擎配置引用的私有目录不存在，请先核查\n{candidate}",
+                    503,
+                )
+            return None
+        if is_reparse_point(candidate):
+            raise Problem(
+                "migration_failed",
+                f"配套私有目录不能为符号链接或目录联接\n{candidate}",
+                503,
+            )
+        if not candidate.is_dir():
+            if required:
+                raise Problem(
+                    "migration_failed",
+                    f"引擎配置引用的私有路径不是目录\n{candidate}",
+                    503,
+                )
+            return None
+        resolved = candidate.resolve()
+        if resolved.parent == resolved:
+            raise Problem(
+                "migration_failed",
+                f"配套私有目录不能指向盘符根目录\n{candidate}",
+                503,
+            )
+        if resolved.is_relative_to(resolved_backup) or resolved_backup.is_relative_to(resolved):
+            return None
+        for existing in seen_dirs:
+            if resolved == existing:
+                return None
+            if resolved.is_relative_to(existing) or existing.is_relative_to(resolved):
+                raise Problem(
+                    "migration_failed",
+                    f"配套私有目录存在嵌套包含关系，请先核查配置\n{candidate}\n{existing}",
+                    503,
+                )
+        return resolved
+
+    config_files = [
+        ("engine", config.data_dir / "engine.json"),
+        ("engine", config.data_dir.parent / "engine.json"),
+        ("baidu-engine", config.data_dir / "baidu-engine.json"),
+        ("baidu-engine", config.data_dir.parent / "baidu-engine.json"),
+    ]
+    for idx, (prefix, engine_file) in enumerate(config_files):
+        if engine_file.exists():
+            if is_reparse_point(engine_file) or not engine_file.is_file():
+                raise Problem(
+                    "migration_failed",
+                    f"配套引擎配置文件无效或为链接\n{engine_file}",
+                    503,
+                )
             resolved = engine_file.resolve()
             if resolved in seen_files:
                 continue
             seen_files.add(resolved)
-            dst = companion_root / f"engine-{idx}.json"
+            dst = companion_root / f"{prefix}-{idx}.json"
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(engine_file, dst)
             companions.append({"kind": "file", "source": str(engine_file), "backup": str(dst)})
+            # 严格解析并复验配置文件声明的外部私有根，损坏或指向无效路径时立即阻断
+            try:
+                parsed = json.loads(engine_file.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("Expected JSON object")
+            except (OSError, ValueError) as exc:
+                raise Problem(
+                    "migration_failed",
+                    f"现有引擎配置文件损坏，请先核查\n{engine_file}",
+                    503,
+                ) from exc
+            if "state_root" in parsed and parsed["state_root"] is not None:
+                raw_state_root = parsed["state_root"]
+                if not isinstance(raw_state_root, str) or not raw_state_root.strip():
+                    raise Problem(
+                        "migration_failed",
+                        f"引擎配置文件中的 state_root 无效\n{engine_file}",
+                        503,
+                    )
+                try:
+                    normalized_root = Path(lexical_root(raw_state_root))
+                except Problem as exc:
+                    raise Problem(
+                        "migration_failed",
+                        f"引擎配置文件中的外部私有目录不受支持（拒绝 UNC/相对路径/重解析点）\n{raw_state_root}",
+                        503,
+                    ) from exc
+                discovered_state_roots.append((f"{prefix}-ext", normalized_root))
+        elif is_portable_layout and engine_file.parent == config.data_dir.parent:
+            # 便携布局下记录升级前原本不存在的同级引擎配置，回退时清理本次升级新建的配置
+            companions.append({"kind": "absent_file", "source": str(engine_file), "backup": None})
 
-    bili_dirs: list[Path] = []
+    dir_candidates: list[tuple[str, Path, bool]] = [
+        ("core-requests", config.request_logs, False),
+        ("core-executions", config.data_dir / "executions", False),
+        ("core-maintenance", config.data_dir / "maintenance", False),
+        ("core-queries", config.data_dir / "queries", False),
+        ("core-collections", config.data_dir / "collections", False),
+    ]
     if config.bilibili is not None:
-        bili_dirs.append(config.bilibili.state_root)
+        dir_candidates.append(("bilibili-private", config.bilibili.state_root, False))
+    if config.baidu is not None:
+        dir_candidates.append(("baidu-private", config.baidu.state_root, False))
     sibling_bili = config.data_dir.parent / "bilibili-private"
-    if sibling_bili.is_dir() and sibling_bili.resolve() not in {p.resolve() for p in bili_dirs}:
-        bili_dirs.append(sibling_bili)
-    for idx, bili_dir in enumerate(bili_dirs):
-        if bili_dir.is_dir():
-            dst = companion_root / f"bilibili-private-{idx}"
-            shutil.copytree(bili_dir, dst)
-            companions.append({"kind": "dir", "source": str(bili_dir), "backup": str(dst)})
+    sibling_baidu = config.data_dir.parent / "baidu-private"
+    dir_candidates.append(("bilibili-private", sibling_bili, False))
+    dir_candidates.append(("baidu-private", sibling_baidu, False))
+    if is_portable_layout:
+        for absent_dir in (sibling_bili, sibling_baidu):
+            if not absent_dir.exists():
+                companions.append({"kind": "absent_dir", "source": str(absent_dir), "backup": None})
+    for label, ext_root in discovered_state_roots:
+        dir_candidates.append((label, ext_root, True))
+
+    for idx, (label, private_dir, required) in enumerate(dir_candidates):
+        resolved = _validate_private_dir(private_dir, required=required)
+        if resolved is not None:
+            seen_dirs.add(resolved)
+            dst = companion_root / f"{label}-{idx}"
+            shutil.copytree(private_dir, dst)
+            companions.append({"kind": "dir", "source": str(private_dir), "backup": str(dst)})
+    return companions
+
+
+def _verify_companion_backups(companions) -> list[dict]:
+    """回退写库前预检所有配套备份条目完整性，缺失或损坏直接阻止回退。"""
+    if not isinstance(companions, list):
+        raise Problem("rollback_unavailable", "升级状态中的配套备份清单无效，已阻止回退", 409)
+    for item in companions:
+        if not isinstance(item, dict):
+            raise Problem("rollback_unavailable", "升级状态中的配套备份项无效，已阻止回退", 409)
+        kind = item.get("kind")
+        source = item.get("source")
+        backup = item.get("backup")
+        if (
+            kind not in ("file", "dir", "absent_file", "absent_dir")
+            or not isinstance(source, str)
+            or not source
+        ):
+            raise Problem("rollback_unavailable", "升级状态中的配套备份条目损坏，已阻止回退", 409)
+        if kind == "file":
+            if not isinstance(backup, str) or not Path(backup).is_file():
+                raise Problem(
+                    "rollback_unavailable",
+                    f"升级前配套配置文件备份缺失，已阻止回退以保护当前数据\n{source}",
+                    409,
+                )
+        elif kind == "dir":
+            if not isinstance(backup, str) or not Path(backup).is_dir():
+                raise Problem(
+                    "rollback_unavailable",
+                    f"升级前配套私有目录备份缺失，已阻止回退以保护当前数据\n{source}",
+                    409,
+                )
     return companions
 
 
 def _restore_companions(companions: list[dict]) -> None:
-    """在回退时按清单恢复升级前的配套配置文件与私有目录。"""
+    """在回退时按清单原子恢复升级前的配套配置文件与私有目录，绝不静默跳过缺失备份或误删原目录。"""
     for item in companions:
+        kind = item["kind"]
         src = Path(item["source"])
+        if kind == "absent_file":
+            if src.is_file() or src.is_symlink():
+                src.unlink(missing_ok=True)
+            continue
+        if kind == "absent_dir":
+            if (
+                src.exists()
+                and not is_reparse_point(src)
+                and src.is_dir()
+                and not any(src.iterdir())
+            ):
+                src.rmdir()
+            continue
         bkp = Path(item["backup"])
-        if item["kind"] == "file" and bkp.is_file():
+        if kind == "file":
+            if not bkp.is_file():
+                raise Problem("rollback_unavailable", f"配套文件备份缺失\n{bkp}", 409)
+            src.parent.mkdir(parents=True, exist_ok=True)
             tmp = src.with_name(f".{src.name}.{uid()}.restore.tmp")
-            shutil.copy2(bkp, tmp)
-            os.replace(tmp, src)
-        elif item["kind"] == "dir" and bkp.is_dir():
-            staging = src.with_name(f".{src.name}.{uid()}.restore.tmp")
-            shutil.copytree(bkp, staging)
-            old_dir = src.with_name(f".{src.name}.{uid()}.old.tmp")
-            if src.exists():
-                src.rename(old_dir)
             try:
+                shutil.copy2(bkp, tmp)
+                os.replace(tmp, src)
+            finally:
+                tmp.unlink(missing_ok=True)
+        elif kind == "dir":
+            if not bkp.is_dir():
+                raise Problem("rollback_unavailable", f"配套目录备份缺失\n{bkp}", 409)
+            src.parent.mkdir(parents=True, exist_ok=True)
+            staging = src.with_name(f".{src.name}.{uid()}.restore.tmp")
+            old_dir = src.with_name(f".{src.name}.{uid()}.old.tmp")
+            replaced = False
+            try:
+                shutil.copytree(bkp, staging)
+                if src.exists():
+                    src.rename(old_dir)
                 staging.rename(src)
+                replaced = True
             except BaseException:
                 if old_dir.exists() and not src.exists():
-                    old_dir.rename(src)
+                    try:
+                        old_dir.rename(src)
+                    except OSError:
+                        pass
                 raise
             finally:
                 if staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
-                if old_dir.exists():
+                if replaced and old_dir.exists():
                     shutil.rmtree(old_dir, ignore_errors=True)
+        else:
+            raise Problem("rollback_unavailable", f"未知的配套备份类型：{kind}", 409)
 
 
 def _valid_deployment_id(value) -> bool:
@@ -588,8 +838,16 @@ def _valid_deployment_id(value) -> bool:
         return False
 
 
+def _has_nonempty_wal(database_path: Path) -> bool:
+    wal = Path(str(database_path) + "-wal")
+    try:
+        return wal.is_file() and wal.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def inspect_database(database_path: Path) -> dict:
-    """严格只读识别数据库：区分空库、v5 可升级、v6 现行与不受支持库，绝不写盘或产生 WAL。"""
+    """严格只读识别数据库：区分空库、v5 可升级、v6 现行、未收尾 WAL 与不受支持库，绝不写盘或产生 WAL。"""
     path = Path(database_path)
     if not path.exists() or path.stat().st_size == 0:
         return {"status": "empty", "version": None, "deployment_id": None}
@@ -632,7 +890,8 @@ def inspect_database(database_path: Path) -> dict:
                         "deployment_id": ver_rows[0][2],
                     }
     except sqlite3.DatabaseError:
-        pass
+        if _has_nonempty_wal(path):
+            return {"status": "wal_recovery_required", "version": None, "deployment_id": None}
     return {"status": "unsupported", "version": None, "deployment_id": None}
 
 
@@ -876,29 +1135,95 @@ def _execute_v5_to_v6_sql(database_path: Path) -> None:
             raise Problem("migration_failed", "升级提交后完整性复核失败", 503)
 
 
-def upgrade_v5_to_v6(config, *, fault=None) -> dict:
+def upgrade_v5_to_v6(config, *, fault=None, companion_finalizer=None) -> dict:
     """将 0.2.0 正式版（格式 v5）数据库一步升级到 v6，含独占锁、一致备份、配套目录快照、崩溃续跑与全量校验。"""
     fault = fault or (lambda _stage: None)
     with _migration_lock(config.data_dir):
-        return _upgrade_v5_to_v6_locked(config, fault=fault)
+        return _upgrade_v5_to_v6_locked(
+            config, fault=fault, companion_finalizer=companion_finalizer
+        )
 
 
-def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
+def _verify_v6_integrity(database_path: Path) -> None:
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as verify:
+        verify.execute("PRAGMA foreign_keys=ON")
+        if verify.execute("PRAGMA foreign_key_check").fetchall():
+            raise Problem("migration_failed", "升级后数据库外键复核失败", 503)
+        integrity = verify.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise Problem("migration_failed", "升级后数据库完整性复核失败", 503)
+
+
+def _verify_post_upgrade_references(config) -> None:
+    """升级标记完成前核查关键业务记录、凭据引用及配套引擎配置可读性。"""
+    with closing(sqlite3.connect(config.database.as_uri() + "?mode=ro", uri=True)) as conn:
+        fake_row = conn.execute(
+            "SELECT id FROM accounts WHERE reference = 'fake-default' AND platform = 'fake'"
+        ).fetchone()
+        if fake_row is None:
+            raise Problem("migration_failed", "升级后缺少默认 fake-default 系统账号记录", 503)
+        platform_accounts = conn.execute(
+            "SELECT id, platform, credential_reference FROM accounts WHERE platform IN ('bilibili','baidu')"
+        ).fetchall()
+
+    bili_root = config.bilibili.state_root if config.bilibili is not None else None
+    baidu_root = config.baidu.state_root if config.baidu is not None else None
+    if config.data_dir.name.lower() == "core":
+        bili_cfg_file = config.data_dir.parent / "engine.json"
+        if bili_cfg_file.is_file():
+            from upload_platform.adapters.bilibili.config import EngineConfig
+
+            loaded_bili = EngineConfig.load(bili_cfg_file)
+            bili_root = loaded_bili.state_root
+        baidu_cfg_file = config.data_dir.parent / "baidu-engine.json"
+        if baidu_cfg_file.is_file():
+            from upload_platform.adapters.baidu.config import BaiduEngineConfig
+
+            loaded_baidu = BaiduEngineConfig.load(baidu_cfg_file)
+            baidu_root = loaded_baidu.state_root
+
+    for _acct_id, platform, cred_ref in platform_accounts:
+        if not isinstance(cred_ref, str) or not cred_ref.strip():
+            raise Problem("migration_failed", f"升级后 {platform} 账号缺少有效凭据引用", 503)
+        root = bili_root if platform == "bilibili" else baidu_root
+        if root is not None and root.is_dir():
+            ref_path = Path(cred_ref)
+            if not ref_path.is_absolute():
+                ref_path = root / cred_ref
+            if not ref_path.is_file():
+                raise Problem(
+                    "migration_failed",
+                    f"升级后找不到 {platform} 账号引用的凭据文件，请核对私有目录\n{ref_path}",
+                    503,
+                )
+
+
+def _upgrade_v5_to_v6_locked(config, *, fault, companion_finalizer=None) -> dict:
     state_path = config.data_dir / MIGRATION_STATE_FILENAME
-    existing_state = None
-    if state_path.exists():
-        try:
-            existing_state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise Problem("migration_incomplete", "升级状态文件损坏，请先人工核查", 503) from exc
+    existing_state = read_migration_state(config.data_dir)
+    if existing_state is not None and existing_state.get("stage") not in (
+        "backup_verified",
+        "db_upgraded",
+        "completed",
+        "rolled_back",
+    ):
+        raise Problem("migration_incomplete", "升级状态文件包含未知阶段，请先人工核查", 503)
 
     info = inspect_database(config.database)
 
-    # 场景 1：上次在 SQL COMMIT 后、落盘 completed（甚至 db_upgraded）前中断，安全执行收尾
+    # 场景 1：上次在 SQL COMMIT 后、配套配置收尾或落盘 completed 前中断，安全执行收尾
     if existing_state and existing_state.get("stage") in ("backup_verified", "db_upgraded"):
         if info["status"] == "v6_current" and info["deployment_id"] == existing_state.get(
             "deployment_id"
         ):
+            backup_str = existing_state.get("backup_database")
+            if not isinstance(backup_str, str) or not backup_str:
+                raise Problem("migration_incomplete", "中断的升级状态缺少备份路径，请人工核查", 503)
+            _verify_v6_integrity(config.database)
+            if companion_finalizer is not None:
+                companion_finalizer()
+            _verify_post_upgrade_references(config)
+            fault("after_companion_finalized")
             final_state = {
                 **existing_state,
                 "stage": "completed",
@@ -910,7 +1235,7 @@ def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
             return {
                 "status": "finalized",
                 "deployment_id": info["deployment_id"],
-                "backup_database": final_state["backup_database"],
+                "backup_database": backup_str,
             }
         if existing_state.get("stage") == "db_upgraded":
             raise Problem("migration_incomplete", "中断的升级状态与当前数据库不符", 503)
@@ -925,7 +1250,15 @@ def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
             "backup_database": existing_state.get("backup_database") if existing_state else None,
         }
 
-    # 场景 3：拒绝任何非 0.2.0 v5 精确结构的库（含 v1、v4、损坏库或陌生库），原库零修改
+    # 场景 3a：存在未收尾的非空 WAL 侧车导致只读打开受阻，明确提示先用 0.2.0 正常收尾
+    if info["status"] == "wal_recovery_required":
+        raise Problem(
+            "migration_wal_unclean",
+            "检测到未收尾的 SQLite WAL 事务日志，请先用原 0.2.0 程序正常启动并退出以完成 WAL 收尾后再升级",
+            409,
+        )
+
+    # 场景 3b：拒绝任何非 0.2.0 v5 精确结构的库（含 v1、v4、损坏库或陌生库），原库零修改
     if info["status"] != "v5_upgradeable":
         raise Problem(
             "unsupported_database",
@@ -963,6 +1296,11 @@ def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
     write_json(state_path, state)
     fault("after_db_upgraded")
 
+    if companion_finalizer is not None:
+        companion_finalizer()
+    _verify_post_upgrade_references(config)
+    fault("after_companion_finalized")
+
     # 升级后用严格校验确认结构 100% 匹配新版 v6
     post_info = inspect_database(config.database)
     if post_info["status"] != "v6_current" or post_info["deployment_id"] != deployment_id:
@@ -980,29 +1318,44 @@ def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
     }
 
 
-def rollback_v5_upgrade(config) -> dict:
+def rollback_v5_upgrade(config, *, expected_deployment=None) -> dict:
     """将升级后的数据库与配套文件原子恢复到升级前 v5 一致备份；若新版已有任何写入或变更则拒绝静默回退。"""
+    # 不存在升级状态时不提前创建目录或锁文件，防止污染未初始化空目录
+    if not (config.data_dir / MIGRATION_STATE_FILENAME).is_file():
+        raise Problem("rollback_unavailable", "未找到升级状态记录，无法自动回退", 409)
     with _migration_lock(config.data_dir):
-        return _rollback_v5_upgrade_locked(config)
+        return _rollback_v5_upgrade_locked(config, expected_deployment=expected_deployment)
 
 
-def _rollback_v5_upgrade_locked(config) -> dict:
+def _rollback_v5_upgrade_locked(config, *, expected_deployment=None) -> dict:
     state_path = config.data_dir / MIGRATION_STATE_FILENAME
     if not state_path.exists():
         raise Problem("rollback_unavailable", "未找到升级状态记录，无法自动回退", 409)
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Expected JSON object")
     except (OSError, ValueError) as exc:
         raise Problem("rollback_unavailable", "升级状态文件损坏，无法自动回退", 409) from exc
+    if expected_deployment is not None and state.get("deployment_id") != expected_deployment:
+        raise Problem("portable_binding", f"升级状态中的部署编号与预期不符\n{config.database}", 409)
     if state.get("stage") == "rolled_back":
         return {"status": "already_rolled_back", "deployment_id": state.get("deployment_id")}
-    backup_db = Path(state["backup_database"])
+    raw_backup = state.get("backup_database")
+    if not isinstance(raw_backup, str) or not raw_backup:
+        raise Problem("rollback_unavailable", "升级状态缺少 v5 备份路径，无法自动回退", 409)
+    backup_db = Path(raw_backup)
     if not backup_db.is_file() or inspect_database(backup_db)["status"] != "v5_upgradeable":
         raise Problem("rollback_unavailable", "升级前 v5 备份缺失或已损坏", 409)
+    companions = _verify_companion_backups(state.get("companion_backups", []))
 
     info = inspect_database(config.database)
     if info["status"] == "v6_current":
         expected_fp = state.get("post_upgrade_fingerprint")
+        if state.get("stage") == "completed" and not expected_fp:
+            raise Problem(
+                "rollback_unavailable", "升级完成记录缺少数据指纹，无法确认是否安全回退", 409
+            )
         if expected_fp and _database_content_fingerprint(config.database) != expected_fp:
             raise Problem(
                 "rollback_blocked",
@@ -1019,12 +1372,19 @@ def _rollback_v5_upgrade_locked(config) -> dict:
                 409,
             )
 
-    # 先将备份还原到同目录临时文件并完成完整性校验，再原子替换主库并清理旧 WAL/SHM 旁路文件
+    # 先将备份还原到同目录临时文件并完成完整性校验；若当前库处于 WAL 模式则先安全切回 DELETE 清除侧车再原子替换
     temp_restore = config.database.with_name(f".{config.database.name}.{uid()}.restore.tmp")
     try:
         _consistent_sqlite_backup(backup_db, temp_restore)
         if inspect_database(temp_restore)["status"] != "v5_upgradeable":
             raise Problem("rollback_unavailable", "临时还原快照未通过 v5 结构校验", 503)
+        if config.database.is_file() and (
+            Path(str(config.database) + "-wal").exists()
+            or Path(str(config.database) + "-shm").exists()
+        ):
+            with closing(sqlite3.connect(config.database)) as live_conn:
+                live_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                live_conn.execute("PRAGMA journal_mode=DELETE")
         os.replace(temp_restore, config.database)
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(config.database) + suffix)
@@ -1034,7 +1394,7 @@ def _rollback_v5_upgrade_locked(config) -> dict:
         if temp_restore.exists():
             temp_restore.unlink(missing_ok=True)
 
-    _restore_companions(state.get("companion_backups", []))
+    _restore_companions(companions)
 
     state["stage"] = "rolled_back"
     state["rolled_back_at"] = now()

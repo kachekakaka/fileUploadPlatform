@@ -1,5 +1,4 @@
 from contextlib import closing, contextmanager
-import json
 from pathlib import Path
 import re
 import sqlite3
@@ -750,15 +749,11 @@ class Database:
                 conn.rollback()
 
     def _check_migration_state(self):
-        state_file = self.config.data_dir / "migration-state.json"
-        if not state_file.exists():
+        from upload_platform.infrastructure.migration import read_migration_state
+
+        state = read_migration_state(self.config.data_dir)
+        if state is None:
             return
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise Problem(
-                "migration_incomplete", "升级状态文件损坏，请先核查或回退升级", 503
-            ) from exc
         if state.get("stage") not in ("completed", "rolled_back"):
             raise Problem(
                 "migration_incomplete",

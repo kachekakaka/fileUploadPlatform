@@ -2,7 +2,7 @@
 
 目标是独立运行的上传应用，提供 REST API、Python SDK、CLI 和 Web Dashboard，首批支持 Bilibili 与百度网盘。
 
-当前已落地 Windows 本机 Core、Dashboard 六页面、统一投稿 API 与 MuMu 无窗口配套启停，并已交付 0.2.0 Windows x64 便携正式包（见[0.2.0 正式版归档](archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)与[便携版说明](docs/operations/dashboard.md#windows-便携版)）。Bilibili 普通入口支持单 P 与多 P 的公开、仅自己可见和空间列表隐藏设置，以及扫码登录、主动审核查询和按名称归入合集（真实账号合集创建待验证）；Fake 回执为模拟结果。百度网盘、Python SDK、网页文件接收、Cron 与远程认证部署仍在后续范围。各阶段验收记录见[归档入口](archive/README.md)。
+当前已落地 Windows 本机 Core（数据库格式 v6）、Dashboard 独立面板与 MuMu 嵌入六栏视图、统一投稿 API、MuMu 无窗口配套启停与 0.2.0（v5）→ v6 一步升级/回退引导，并已交付 0.2.0 Windows x64 便携正式包（见[0.2.0 正式版归档](archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)与[便携版说明](docs/operations/dashboard.md#windows-便携版)）。Bilibili 普通入口支持单 P 与多 P 的公开、仅自己可见和空间列表隐藏设置，以及扫码登录、主动审核查询和按名称归入合集（真实账号合集创建待验证）；百度网盘已实现独立 Rust 引擎（`baidu-upload-engine`）、受监督执行/恢复协议、网页手动文件与文件夹上传、不可变批次与 A/B 隔离便携运行（已完成引擎 P0 真号实证、全量自动化恢复与真实 Chrome 面板测试，完整应用真号端到端实证与日常 0.2.0 部署 B 的真实副本升级切换待用户门禁确认后完成）；Fake 回执为模拟结果。Python SDK、网页文件接收、Cron 与远程认证部署仍在后续范围。各阶段验收记录见[归档入口](archive/README.md)。
 
 ## 按任务查阅
 
@@ -12,6 +12,7 @@
 | 用 MuMu 启动、退出后台或更换便携包 | [无窗口启停命令](docs/operations/mumu-control.md#调用) · [首次启动与换包](docs/operations/mumu-control.md#首次启动与换包) |
 | 在面板投稿，或让其他程序、网页交单并查回 | [面板操作](docs/operations/dashboard.md#面板操作) · [公开投稿和查询](docs/operations/dashboard.md#程序和网页投稿) |
 | 管理 B 站账号、指定合集、补办归集 | [扫码登录](docs/operations/bilibili.md#界面扫码接口core--引擎侧) · [合集和分 P](docs/operations/bilibili.md#指定合集和分-p-标题) |
+| 管理百度网盘账号、手动上传、A/B 隔离与 0.2.0 升级回退 | [百度网盘运行与操作](docs/operations/baidu.md#扫码登录与账号管理) · [一步升级与回退](docs/operations/baidu.md#从-020格式-v5一步升级与回退) |
 | 协作、授权、工具和数据红线 | [AGENTS.md](AGENTS.md) |
 | 确认当前产品范围、业务规则与验收目标 | [需求说明](docs/需求说明.md) |
 | 理解模块职责、关键流程和设计边界 | [设计说明](docs/设计说明.md) |

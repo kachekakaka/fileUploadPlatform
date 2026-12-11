@@ -1,6 +1,6 @@
 # 本机 Dashboard 与统一提交
 
-Dashboard 与 API 共用 `http://127.0.0.1:8765`，Worker 作为独立进程共用同一数据目录。直接打开面板即可使用，管理 Bilibili 账号在「账号」页发起扫码；Bilibili 引擎配置见 [Bilibili 操作说明](bilibili.md)。
+Dashboard 与 API 共用 `http://127.0.0.1:8765`（便携隔离模式支持 `--api-url` 指定独立回环端口），Worker 作为独立进程共用同一数据目录。直接打开面板即可使用，在「账号」页按平台管理 Bilibili 与百度网盘扫码登录；引擎配置见 [Bilibili 操作说明](bilibili.md) 与 [百度网盘操作说明](baidu.md)。
 
 ## Windows 联调包
 
@@ -10,9 +10,9 @@ Windows x64 联调 ZIP 内置后端、嵌入式 Python、已构建的 Dashboard 
 
 ### Windows 便携版
 
-含 `release.json` 的 Windows x64 便携版 ZIP（0.2.0 正式版见[归档记录](../../archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)）一并打包正式 B 站引擎；Windows 默认路径长度限制下，请解压到较短的新目录。日常由 MuMu 无窗口启停命令管理后台并在 MuMu 网页内嵌打开，命令与返回约定见 [MuMu 后台启停](mumu-control.md)。
+含 `release.json` 的 Windows x64 便携版 ZIP（0.2.0 正式版见[归档记录](../../archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)）按配置打包正式 B 站和/或百度网盘引擎；Windows 默认路径长度限制下，请解压到较短的新目录。日常由 MuMu 无窗口启停命令管理后台并在 MuMu 网页内嵌打开，命令与返回约定见 [MuMu 后台启停](mumu-control.md)。
 
-构建便携版 ZIP 时，在同一打包脚本追加 `-EngineDirectory`、`-EngineNoticesDirectory`、`-EngineBuildId`、`-EngineSourceRevision`、`-MuMuSourceRevision`（两个源码版本参数传完整 40 位提交号）及可选 `-PortableRevision`（如 `portable`）。[便携验包入口](../../tests/README.md#mumu-便携版验收)
+构建便携版 ZIP 时，在同一打包脚本追加 Bilibili 引擎参数（`-EngineDirectory`、`-EngineNoticesDirectory`、`-EngineBuildId`、`-EngineSourceRevision`、`-MuMuSourceRevision`）和/或百度引擎参数（`-BaiduEngineDirectory`、`-BaiduEngineNoticesDirectory`、`-BaiduEngineBuildId`、`-BaiduEngineSourceRevision`），源码版本参数传完整 40 位提交号，另可选 `-PortableRevision`（如 `portable`）。[便携验包入口](../../tests/README.md#mumu-便携版验收)
 
 内嵌页面沿用 MuMu 传入的部署编号，获取会话或刷新后继续核对，错配返回 `409 binding`。
 
@@ -29,13 +29,14 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 python -m upload_platform server
 ```
 
-另开 PowerShell 设置同一个 `UPLOAD_PLATFORM_DATA_DIR`（使用 B 站时同时设置相同的 `UPLOAD_PLATFORM_BILIBILI_CONFIG`）并运行 `python -m upload_platform worker`。首次使用空目录会初始化数据库结构版本 5，发现旧版本结构时拒绝启动并保留原库；可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
+另开 PowerShell 设置同一个 `UPLOAD_PLATFORM_DATA_DIR`（使用 B 站时设置 `UPLOAD_PLATFORM_BILIBILI_CONFIG`，使用百度网盘时设置 `UPLOAD_PLATFORM_BAIDU_CONFIG`）并运行 `python -m upload_platform worker`。首次使用空目录会初始化数据库结构版本 6，发现未升级的 0.2.0（v5）或更早旧版本结构时拒绝启动并保留原库（0.2.0 升级步骤见 [百度网盘操作说明](baidu.md#从-020格式-v5一步升级与回退)）；可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
 
 ## 面板操作
 
 - **概览**：查看数据库、平台能力、Worker 心跳，以及排队、执行、重试与待核验任务。
-- **账号**：管理 Bilibili 投稿账号与扫码登录；扫码进行中刷新页面可恢复显示活动会话。
-- **作品**：填写素材根目录（清单分离存放时另填清单绝对路径）并预览 `upload.yaml`。尚无启用目标时可点「仅登记作品」，启用目标后重新预览再点「提交上传任务」。等待回执时离开或刷新页面，回到同一工作区作品页可选择「查回原请求」或「重试原请求」；切换其他工作区互不干扰。原生目录选择器需从交互式 Windows 会话启动 API，不可用时可手动输入路径。
+- **账号**：按平台管理 Bilibili 与百度网盘账号及扫码登录；扫码进行中刷新页面可恢复显示活动会话，百度账号支持配置默认远端目录偏好。
+- **网盘上传**（仅独立面板显示，不改变 MuMu 嵌入 6 栏导航）：选择本机文件或文件夹、百度账号与云端父目录，在 Core 私有区生成固定草稿并预览层级/空目录/0 字节/路径冲突，再统一提交生成不可变批次。
+- **作品与批次**：填写素材根目录（清单分离存放时另填清单绝对路径）并预览 `upload.yaml`；提交百度 `file_set` 后进入批次详情页查看文件任务与目录操作逐项状态、远端只读查验与局部重试。尚无启用目标时可点「仅登记作品」，启用目标后重新预览再点「提交上传任务」。等待回执时离开或刷新页面，回到同一工作区可选择「查回原请求」或「重试原请求」；切换其他工作区互不干扰。原生文件/目录选择器需从交互式 Windows 会话启动 API，不可用时可手动输入路径。
 - **任务**：支持筛选、事件时间线、回执、取消、重提、远端查询、人工核验与合集补办。
 - **定时规则**：创建、修改和启停每日/每周扫描规则并查看每轮运行摘要。
 - **设置**：查看数据目录、Worker 心跳与引擎诊断信息。

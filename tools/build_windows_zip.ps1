@@ -10,6 +10,11 @@ param(
     [string]$EngineBuildId,
     [string]$EngineSourceRevision,
     [string[]]$EngineDependencies = @(),
+    [string]$BaiduEngineDirectory,
+    [string]$BaiduEngineNoticesDirectory,
+    [string]$BaiduEngineBuildId,
+    [string]$BaiduEngineSourceRevision,
+    [string[]]$BaiduEngineDependencies = @(),
     [string]$MuMuSourceRevision,
     [ValidatePattern('^[a-z0-9][a-z0-9.-]*$')]
     [string]$PortableRevision = 'mumu-portable.1'
@@ -21,16 +26,41 @@ $repository = Split-Path $PSScriptRoot -Parent
 $pythonRelease = '3.13.17'
 $pythonAbi = '313'
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$portable = [bool]($EngineDirectory -or $EngineNoticesDirectory -or $EngineBuildId -or
-    $EngineSourceRevision -or $MuMuSourceRevision -or $EngineDependencies.Count)
-if ($portable) {
+$hasBilibili = [bool]($EngineDirectory -or $EngineNoticesDirectory -or $EngineBuildId -or
+    $EngineSourceRevision -or $EngineDependencies.Count)
+$hasBaidu = [bool]($BaiduEngineDirectory -or $BaiduEngineNoticesDirectory -or $BaiduEngineBuildId -or
+    $BaiduEngineSourceRevision -or $BaiduEngineDependencies.Count)
+$portable = [bool]($hasBilibili -or $hasBaidu -or $MuMuSourceRevision)
+if ($portable -and !$hasBilibili -and !$hasBaidu) {
+    throw 'Portable packaging needs at least one production engine (Bilibili or Baidu).'
+}
+function Assert-NoReparsePoint([string]$Path, [string]$Label) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "$Label cannot be a reparse point: $Path"
+    }
+}
+
+function Assert-NoReparseSubdirs([string]$Root, [string]$Label) {
+    Assert-NoReparsePoint -Path $Root -Label $Label
+    foreach ($dir in (Get-ChildItem -LiteralPath $Root -Recurse -Directory -Force)) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "$Label contains a reparse point directory: $($dir.FullName)"
+        }
+    }
+}
+
+if ($hasBilibili) {
     if (!$EngineDirectory -or !$EngineNoticesDirectory -or
-        $EngineBuildId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or $EngineBuildId -like '*-fixture' -or
+        $EngineBuildId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or
+        $EngineBuildId -like '*-fixture' -or $EngineBuildId.EndsWith('.') -or
         $EngineSourceRevision -cnotmatch '^[0-9a-f]{40}$' -or $MuMuSourceRevision -cnotmatch '^[0-9a-f]{40}$') {
-        throw 'Portable packaging needs a production engine directory, license directory, build ID, and full engine and MuMu Git revisions.'
+        throw 'Portable Bilibili packaging needs a production engine directory, license directory, build ID, and full engine and MuMu Git revisions.'
     }
     $engineSource = (Resolve-Path -LiteralPath $EngineDirectory).Path
     $noticesSource = (Resolve-Path -LiteralPath $EngineNoticesDirectory).Path
+    Assert-NoReparsePoint -Path $engineSource -Label 'EngineDirectory'
+    Assert-NoReparseSubdirs -Root $noticesSource -Label 'EngineNoticesDirectory'
     $engineNames = @('bilibili-upload-engine.exe', 'capabilities.json') + $EngineDependencies
     foreach ($dependency in $EngineDependencies) {
         if ($dependency -notmatch '^[A-Za-z0-9_.-]+\.dll$') { throw "Invalid engine dependency: $dependency" }
@@ -41,8 +71,55 @@ if ($portable) {
             throw "Engine input is not a regular file: $name"
         }
     }
-    foreach ($name in @('ENGINE.md', 'LICENSE.engine', 'LICENSE.biliup', 'rust-dependencies.json', 'rust')) {
-        if (!(Test-Path -LiteralPath (Join-Path $noticesSource $name))) { throw "Missing engine notice: $name" }
+    foreach ($name in @('ENGINE.md', 'LICENSE.engine', 'LICENSE.biliup', 'rust-dependencies.json')) {
+        $leaf = Join-Path $noticesSource $name
+        if (!(Test-Path -LiteralPath $leaf -PathType Leaf)) { throw "Missing engine notice: $name" }
+        Assert-NoReparsePoint -Path $leaf -Label "Engine notice $name"
+    }
+    $rustNoticeDir = Join-Path $noticesSource 'rust'
+    if (!(Test-Path -LiteralPath $rustNoticeDir -PathType Container)) { throw 'Missing engine notice: rust' }
+    Assert-NoReparsePoint -Path $rustNoticeDir -Label 'Engine notice rust'
+}
+if ($hasBaidu) {
+    if (!$BaiduEngineDirectory -or !$BaiduEngineNoticesDirectory -or
+        $BaiduEngineBuildId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or
+        $BaiduEngineBuildId -like '*-fixture' -or $BaiduEngineBuildId.EndsWith('.') -or
+        $BaiduEngineSourceRevision -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'Portable Baidu packaging needs a production engine directory, notice directory, build ID, and full 40-char engine Git revision.'
+    }
+    if ($MuMuSourceRevision -and $MuMuSourceRevision -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'MuMuSourceRevision must be a full 40-char Git revision.'
+    }
+    if ($hasBilibili -and $BaiduEngineBuildId.ToLowerInvariant() -eq $EngineBuildId.ToLowerInvariant()) {
+        throw "Bilibili and Baidu engine build IDs must be distinct: $BaiduEngineBuildId"
+    }
+    $baiduEngineSource = (Resolve-Path -LiteralPath $BaiduEngineDirectory).Path
+    $baiduNoticesSource = (Resolve-Path -LiteralPath $BaiduEngineNoticesDirectory).Path
+    Assert-NoReparsePoint -Path $baiduEngineSource -Label 'BaiduEngineDirectory'
+    Assert-NoReparseSubdirs -Root $baiduNoticesSource -Label 'BaiduEngineNoticesDirectory'
+    $baiduEngineNames = @('baidu-upload-engine.exe', 'capabilities.json') + $BaiduEngineDependencies
+    foreach ($dependency in $BaiduEngineDependencies) {
+        if ($dependency -notmatch '^[A-Za-z0-9_.-]+\.dll$') { throw "Invalid Baidu engine dependency: $dependency" }
+    }
+    foreach ($name in $baiduEngineNames) {
+        $item = Get-Item -LiteralPath (Join-Path $baiduEngineSource $name)
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Baidu engine input is not a regular file: $name"
+        }
+    }
+    foreach ($name in @('ENGINE.md', 'LICENSE', 'NOTICE', 'Cargo.lock')) {
+        $leaf = Join-Path $baiduNoticesSource $name
+        if (!(Test-Path -LiteralPath $leaf -PathType Leaf)) { throw "Missing Baidu engine notice: $name" }
+        Assert-NoReparsePoint -Path $leaf -Label "Baidu engine notice $name"
+    }
+    $depLicDirect = Join-Path $baiduNoticesSource 'dependency-licenses.json'
+    $depLicNested = Join-Path $baiduNoticesSource 'docs/import/dependency-licenses.json'
+    if (Test-Path -LiteralPath $depLicDirect -PathType Leaf) {
+        Assert-NoReparsePoint -Path $depLicDirect -Label 'Baidu engine notice dependency-licenses.json'
+    } elseif (Test-Path -LiteralPath $depLicNested -PathType Leaf) {
+        Assert-NoReparsePoint -Path $depLicNested -Label 'Baidu engine notice docs/import/dependency-licenses.json'
+    } else {
+        throw 'Missing Baidu engine notice: dependency-licenses.json'
     }
 }
 
@@ -112,34 +189,68 @@ try {
     }
     & (Join-Path $runtime 'python.exe') -B -c "import sqlite3, win32file; from upload_platform import __version__; assert __version__ == '$version'; print(__version__)"
     if ($portable) {
-        $engine = Join-Path $stage "engines/$EngineBuildId"
-        [void](New-Item -ItemType Directory -Path $engine)
-        foreach ($entry in $engineNames) {
-            Copy-Item -LiteralPath (Join-Path $engineSource $entry) -Destination $engine
+        $manifest = [ordered]@{
+            release = $name
+            platform_version = $version
+            platform_revision = (git rev-parse HEAD)
+            platform_working_tree = [bool](git status --porcelain)
+            python_version = $pythonRelease
+            architecture = 'windows-x64'
         }
-        & (Join-Path $runtime 'python.exe') -B -m upload_platform.portable --inspect-engine $engine --build-id $EngineBuildId
-        $engineNotices = Join-Path $stage 'licenses/engine'
-        [void](New-Item -ItemType Directory -Path $engineNotices)
-        foreach ($entry in (Get-ChildItem -LiteralPath $noticesSource -Recurse -File)) {
-            $relative = [IO.Path]::GetRelativePath($noticesSource, $entry.FullName)
-            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                $entry.Name -notmatch '^(ENGINE\.md|LICENSE[.\w-]*|LICENCE[.\w-]*|COPYING[.\w-]*|COPYRIGHT[.\w-]*|NOTICE[.\w-]*|rust-dependencies\.json|Cargo\.lock)$') {
-                throw "Unexpected engine notice input: $relative"
+        if ($hasBilibili) {
+            $engine = Join-Path $stage "engines/$EngineBuildId"
+            [void](New-Item -ItemType Directory -Path $engine -Force)
+            foreach ($entry in $engineNames) {
+                Copy-Item -LiteralPath (Join-Path $engineSource $entry) -Destination $engine
             }
-            $destination = Join-Path $engineNotices $relative
-            [void](New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force)
-            Copy-Item -LiteralPath $entry.FullName -Destination $destination
+            & (Join-Path $runtime 'python.exe') -B -m upload_platform.portable --inspect-engine $engine --build-id $EngineBuildId
+            $engineNotices = Join-Path $stage 'licenses/engine'
+            [void](New-Item -ItemType Directory -Path $engineNotices -Force)
+            foreach ($entry in (Get-ChildItem -LiteralPath $noticesSource -Recurse -File)) {
+                $relative = [IO.Path]::GetRelativePath($noticesSource, $entry.FullName)
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $entry.Name -notmatch '^(ENGINE\.md|LICENSE[.\w-]*|LICENCE[.\w-]*|COPYING[.\w-]*|COPYRIGHT[.\w-]*|NOTICE[.\w-]*|rust-dependencies\.json|Cargo\.lock)$') {
+                    throw "Unexpected engine notice input: $relative"
+                }
+                $destination = Join-Path $engineNotices $relative
+                [void](New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force)
+                Copy-Item -LiteralPath $entry.FullName -Destination $destination
+            }
+            if (!(Get-ChildItem -LiteralPath (Join-Path $engineNotices 'rust') -Recurse -File)) {
+                throw 'Rust dependency notices are required.'
+            }
+            $manifest['engine_build_id'] = $EngineBuildId
+            $manifest['engine_revision'] = $EngineSourceRevision
+            $manifest['engine_dependencies'] = $EngineDependencies
+            $manifest['mumu_revision'] = $MuMuSourceRevision
         }
-        if (!(Get-ChildItem -LiteralPath (Join-Path $engineNotices 'rust') -Recurse -File)) {
-            throw 'Rust dependency notices are required.'
+        if ($hasBaidu) {
+            $baiduEngine = Join-Path $stage "engines/$BaiduEngineBuildId"
+            [void](New-Item -ItemType Directory -Path $baiduEngine -Force)
+            foreach ($entry in $baiduEngineNames) {
+                Copy-Item -LiteralPath (Join-Path $baiduEngineSource $entry) -Destination $baiduEngine
+            }
+            & (Join-Path $runtime 'python.exe') -B -m upload_platform.portable --inspect-baidu-engine $baiduEngine --baidu-build-id $BaiduEngineBuildId
+            $baiduNotices = Join-Path $stage 'licenses/baidu-engine'
+            [void](New-Item -ItemType Directory -Path $baiduNotices -Force)
+            foreach ($entry in (Get-ChildItem -LiteralPath $baiduNoticesSource -Recurse -File)) {
+                $relative = [IO.Path]::GetRelativePath($baiduNoticesSource, $entry.FullName)
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $entry.Name -notmatch '^(ENGINE\.md|README\.md|LICENSE[.\w-]*|LICENCE[.\w-]*|COPYING[.\w-]*|COPYRIGHT[.\w-]*|NOTICE[.\w-]*|dependency-licenses\.json|rust-dependencies\.json|Cargo\.lock)$') {
+                    throw "Unexpected Baidu engine notice input: $relative"
+                }
+                $destination = Join-Path $baiduNotices $relative
+                [void](New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force)
+                Copy-Item -LiteralPath $entry.FullName -Destination $destination
+            }
+            $manifest['baidu_engine_build_id'] = $BaiduEngineBuildId
+            $manifest['baidu_engine_revision'] = $BaiduEngineSourceRevision
+            $manifest['baidu_engine_dependencies'] = $BaiduEngineDependencies
+            if (!$hasBilibili -and $MuMuSourceRevision) {
+                $manifest['mumu_revision'] = $MuMuSourceRevision
+            }
         }
-        @{ release = $name; platform_version = $version
-           platform_revision = (git rev-parse HEAD)
-           platform_working_tree = [bool](git status --porcelain)
-           engine_build_id = $EngineBuildId; engine_revision = $EngineSourceRevision
-           engine_dependencies = $EngineDependencies; mumu_revision = $MuMuSourceRevision
-           python_version = $pythonRelease; architecture = 'windows-x64' } |
-            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'release.json') -Encoding utf8NoBOM
+        $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'release.json') -Encoding utf8NoBOM
     }
     Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
     Write-Output $zip

@@ -22,12 +22,26 @@ from upload_platform.config import Config
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.database import SCHEMA_VERSION, Database
 from upload_platform.infrastructure.files import lexical_root
+from upload_platform.infrastructure.migration import (
+    V5_SCHEMA_VERSION,
+    inspect_database,
+    read_migration_state,
+    rollback_v5_upgrade,
+    upgrade_v5_to_v6,
+)
 from upload_platform.infrastructure.windows import process_creation
 
 ADDRESS = "http://127.0.0.1:8765"
 ROLES = ("server", "worker")
 ENGINE = "bilibili-upload-engine.exe"
+BAIDU_ENGINE = "baidu-upload-engine.exe"
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 FILE_BUSY_ERRORS = {5, 32, 33}  # access denied, sharing violation, lock violation
 FILE_RETRIES = 20
 FILE_RETRY_DELAY = 0.25
@@ -44,13 +58,17 @@ def fail(message):
 
 
 def owner_conflict(message, record):
+    data_dir = record.get("data", "")
+    bundle = record.get("bundle", "")
+    deployment_id = record.get("deployment_id", "")
     raise Problem(
         "portable_conflict",
-        f"{message}\n当前数据目录：{record['data']}\n运行程序目录：{record['bundle']}",
+        f"{message}\n当前数据目录：{data_dir}\n运行程序目录：{bundle}",
         details={
-            "data_dir": record["data"],
-            "bundle": record["bundle"],
-            "deployment_id": record["deployment_id"],
+            "data_dir": data_dir,
+            "bundle": bundle,
+            "deployment_id": deployment_id,
+            "api_url": record.get("api_url", ADDRESS),
         },
     )
 
@@ -179,19 +197,40 @@ def stable_directory(value, *, exists):
     return path
 
 
+def validate_profile(profile):
+    if (
+        not isinstance(profile, str)
+        or not PROFILE_NAME.fullmatch(profile)
+        or profile.endswith(".")
+        or profile.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES
+    ):
+        raise Problem(
+            "invalid_arguments",
+            "隔离配置名仅允许字母、数字及 . _ -，不能以点号结尾或使用 Windows 保留设备名（最长 40 位）",
+        )
+    return profile
+
+
+def _verify_pe_x64_executable(executable: Path):
+    st = executable.lstat()
+    if (st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) or not executable.is_file():
+        raise ValueError("Expected a regular Windows executable")
+    with executable.open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise ValueError("Expected a Windows executable")
+        stream.seek(0x3C)
+        stream.seek(int.from_bytes(stream.read(4), "little"))
+        if stream.read(6) != b"PE\0\0\x64\x86":
+            raise ValueError("Expected an x64 engine")
+
+
 def engine_capabilities(directory, build_id):
     if not BUILD_ID.fullmatch(build_id) or build_id.lower().endswith("-fixture"):
         fail("便携版需要正式 B 站引擎构建号")
     try:
         expected = load_json(directory / "capabilities.json")
         executable = directory / ENGINE
-        with executable.open("rb") as stream:
-            if stream.read(2) != b"MZ":
-                raise ValueError("Expected a Windows executable")
-            stream.seek(0x3C)
-            stream.seek(int.from_bytes(stream.read(4), "little"))
-            if stream.read(6) != b"PE\0\0\x64\x86":
-                raise ValueError("Expected an x64 engine")
+        _verify_pe_x64_executable(executable)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         actual = json.loads(
             subprocess.check_output(
@@ -228,6 +267,55 @@ def engine_capabilities(directory, build_id):
         raise Problem("portable_engine", f"B 站引擎缺失、无法运行或能力不符\n{directory}") from exc
 
 
+def baidu_engine_capabilities(directory, build_id):
+    if not BUILD_ID.fullmatch(build_id) or build_id.lower().endswith("-fixture"):
+        fail("便携版需要正式百度网盘引擎构建号")
+    try:
+        expected = load_json(directory / "capabilities.json")
+        executable = directory / BAIDU_ENGINE
+        _verify_pe_x64_executable(executable)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        actual = json.loads(
+            subprocess.check_output(
+                [str(executable), "capabilities"],
+                cwd=directory,
+                timeout=10,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                encoding="utf-8",
+            )
+        )
+        login_interaction = actual.get("login_interaction") if isinstance(actual, dict) else None
+        if (
+            not isinstance(actual, dict)
+            or actual != expected
+            or actual.get("engine_build_id") != build_id
+            or type(actual.get("protocol_version")) is not int
+            or actual["protocol_version"] != 1
+            or actual.get("fixture_mode") is not False
+            or actual.get("supervised_exec") is not True
+            or type(actual.get("chunk_concurrency")) is not int
+            or actual["chunk_concurrency"] != 1
+            or actual.get("implemented_conflict_fail") is not True
+            or actual.get("implemented_zero_byte") is not True
+            or actual.get("implemented_empty_dir") is not True
+            or not isinstance(actual.get("auth_routes"), list)
+            or "qr" not in actual["auth_routes"]
+            or not isinstance(login_interaction, dict)
+            or type(login_interaction.get("version")) is not int
+            or login_interaction["version"] != 1
+            or not isinstance(login_interaction.get("modes"), list)
+            or "machine" not in login_interaction["modes"]
+            or login_interaction.get("image_type") != "image/png"
+        ):
+            raise ValueError("Incompatible baidu capability output")
+        return actual
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise Problem(
+            "portable_engine", f"百度网盘引擎缺失、无法运行或能力不符\n{directory}"
+        ) from exc
+
+
 @contextmanager
 def exclusive(path, *, wait=False):
     import msvcrt
@@ -251,8 +339,20 @@ def live_process(record):
     import win32event
     import win32process
 
+    pid = record.get("pid")
+    creation_time = record.get("creation_time")
+    bundle = record.get("bundle")
+    if (
+        type(pid) is not int
+        or pid <= 0
+        or not isinstance(creation_time, str)
+        or not creation_time
+        or not isinstance(bundle, str)
+        or not bundle
+    ):
+        fail("后台进程记录缺少必要字段")
     try:
-        process = win32api.OpenProcess(0x00100000 | 0x1000, False, record["pid"])
+        process = win32api.OpenProcess(0x00100000 | 0x1000, False, pid)
     except pywintypes.error as exc:
         if exc.winerror in (87, 1168):
             return False
@@ -260,12 +360,12 @@ def live_process(record):
     try:
         alive = (
             win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT
-            and process_creation(process) == record["creation_time"]
+            and process_creation(process) == creation_time
         )
         if (
             alive
             and Path(win32process.GetModuleFileNameEx(process, 0))
-            != Path(record["bundle"]) / "runtime/python.exe"
+            != Path(bundle) / "runtime/python.exe"
         ):
             raise Problem("portable_process", "后台进程与记录的程序目录不符，请核对运行记录")
         return alive
@@ -284,37 +384,174 @@ class Portable:
 
         self.bundle = bundle.resolve(strict=True)
         self.home = stable_directory(home, exists=False)
-        parsed = urlsplit(api_url)
-        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port:
-            fail(f"便携服务地址必须为 http://127.0.0.1:<端口>\n{api_url}")
-        self.api_url = f"http://127.0.0.1:{parsed.port}"
-        self.api_port = parsed.port
+        try:
+            if not isinstance(api_url, str):
+                raise ValueError("Expected string URL")
+            parsed = urlsplit(api_url)
+            port = parsed.port
+        except ValueError as exc:
+            raise Problem(
+                "invalid_arguments", f"便携服务地址必须为 http://127.0.0.1:<端口>\n{api_url}"
+            ) from exc
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in ("", "/")
+            or type(port) is not int
+            or not (1 <= port <= 65535)
+        ):
+            raise Problem(
+                "invalid_arguments", f"便携服务地址必须为 http://127.0.0.1:<端口>\n{api_url}"
+            )
+        self.api_url = f"http://127.0.0.1:{port}"
+        self.api_port = port
         self.opener = build_opener(ProxyHandler({}))
 
     @classmethod
+    def for_profile(cls, bundle, profile="MuMu", *, api_url=ADDRESS):
+        name = validate_profile(profile)
+        return cls(
+            bundle,
+            Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform" / name,
+            api_url=api_url,
+        )
+
+    @classmethod
     def for_user(cls, bundle):
-        return cls(bundle, Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform" / "MuMu")
+        return cls.for_profile(bundle, "MuMu")
 
     def data_directory(self, value):
         data = stable_directory(value, exists=False)
-        if within_either(data, self.bundle) or self.home.is_relative_to(data):
+        if within_either(data, self.bundle) or within_either(data, self.home):
             fail(f"程序、启动设置和私有数据须使用分开的目录\n{data}")
         stable_directory(data / "core", exists=False)
         stable_directory(data / "bilibili-private", exists=False)
+        stable_directory(data / "baidu-private", exists=False)
         stable_directory(data / "logs", exists=False)
         return data
 
-    def bundle_engine(self):
+    def bundle_engines(self):
         try:
             manifest = load_json(self.bundle / "release.json")
-            build_id = manifest["engine_build_id"]
-            if not isinstance(build_id, str) or not BUILD_ID.fullmatch(build_id):
-                raise ValueError()
+            release = manifest["release"]
+            if not isinstance(release, str) or not release.strip():
+                raise ValueError("Missing release")
+            bili_build_id = manifest.get("engine_build_id")
+            if bili_build_id is not None and (
+                not isinstance(bili_build_id, str)
+                or not BUILD_ID.fullmatch(bili_build_id)
+                or bili_build_id.endswith(".")
+            ):
+                raise ValueError("Invalid engine_build_id")
+            baidu_build_id = manifest.get("baidu_engine_build_id")
+            if baidu_build_id is not None and (
+                not isinstance(baidu_build_id, str)
+                or not BUILD_ID.fullmatch(baidu_build_id)
+                or baidu_build_id.endswith(".")
+            ):
+                raise ValueError("Invalid baidu_engine_build_id")
+            if bili_build_id is None and baidu_build_id is None:
+                raise ValueError("No engines declared")
+            if (
+                bili_build_id is not None
+                and baidu_build_id is not None
+                and bili_build_id.lower() == baidu_build_id.lower()
+            ):
+                raise ValueError("Duplicate engine build IDs")
         except (OSError, ValueError, KeyError) as exc:
             raise Problem("portable_release", "便携包版本清单缺失或损坏，请完整解压") from exc
-        engine = self.bundle / "engines" / build_id
-        engine_capabilities(engine, build_id)
-        return build_id, engine, manifest["release"]
+        bilibili = None
+        if bili_build_id is not None:
+            engine = self.bundle / "engines" / bili_build_id
+            engine_capabilities(engine, bili_build_id)
+            bilibili = (bili_build_id, engine)
+        baidu = None
+        if baidu_build_id is not None:
+            engine = self.bundle / "engines" / baidu_build_id
+            baidu_engine_capabilities(engine, baidu_build_id)
+            baidu = (baidu_build_id, engine)
+        return {"release": release, "bilibili": bilibili, "baidu": baidu}
+
+    def bundle_engine(self):
+        info = self.bundle_engines()
+        if info["bilibili"] is None:
+            raise Problem("portable_release", "便携包版本清单缺少 B 站引擎声明，请完整解压")
+        build_id, engine = info["bilibili"]
+        return build_id, engine, info["release"]
+
+    def _preserved_engine_state_root(
+        self, config_path: Path, default_root: Path, forbidden: list[Path]
+    ) -> tuple[Path, dict]:
+        existing: dict = {}
+        if config_path.is_file():
+            try:
+                loaded = load_json(config_path)
+                existing = loaded
+            except (OSError, ValueError):
+                existing = {}
+        raw_root = existing.get("state_root")
+        if isinstance(raw_root, str) and raw_root.strip():
+            try:
+                candidate = stable_directory(raw_root, exists=True)
+                if candidate.parent != candidate and not any(
+                    within_either(candidate, other) for other in forbidden
+                ):
+                    return candidate, existing
+            except Problem:
+                pass
+        default_root.mkdir(parents=True, exist_ok=True)
+        return default_root, existing
+
+    def _write_engine_configs(self, data, bundle_info):
+        (data / "logs").mkdir(parents=True, exist_ok=True)
+        core_dir = (data / "core").resolve() if (data / "core").exists() else (data / "core")
+        if bundle_info["bilibili"] is not None:
+            from upload_platform.adapters.bilibili.config import EngineConfig
+
+            bili_id, bili_dir = bundle_info["bilibili"]
+            bili_cfg_path = data / "engine.json"
+            bili_root, prev = self._preserved_engine_state_root(
+                bili_cfg_path,
+                data / "bilibili-private",
+                [core_dir, data / "baidu-private"],
+            )
+            payload = {
+                "executable": str(bili_dir / ENGINE),
+                "build_id": bili_id,
+                "capabilities_file": str(bili_dir / "capabilities.json"),
+                "state_root": str(bili_root),
+                "allow_self_only": (
+                    prev["allow_self_only"] if type(prev.get("allow_self_only")) is bool else True
+                ),
+            }
+            if type(prev.get("allow_hide_in_space")) is bool:
+                payload["allow_hide_in_space"] = prev["allow_hide_in_space"]
+            save_json(bili_cfg_path, payload)
+            EngineConfig.load(bili_cfg_path)
+        if bundle_info["baidu"] is not None:
+            from upload_platform.adapters.baidu.config import BaiduEngineConfig
+
+            baidu_id, baidu_dir = bundle_info["baidu"]
+            baidu_cfg_path = data / "baidu-engine.json"
+            baidu_root, _ = self._preserved_engine_state_root(
+                baidu_cfg_path,
+                data / "baidu-private",
+                [core_dir, data / "bilibili-private"],
+            )
+            save_json(
+                baidu_cfg_path,
+                {
+                    "executable": str(baidu_dir / BAIDU_ENGINE),
+                    "build_id": baidu_id,
+                    "capabilities_file": str(baidu_dir / "capabilities.json"),
+                    "state_root": str(baidu_root),
+                },
+            )
+            BaiduEngineConfig.load(baidu_cfg_path)
 
     @contextmanager
     def operation(self):
@@ -328,16 +565,27 @@ class Portable:
     def record(self, role, deployment, data=None):
         path = self.record_path(role)
         value = read_record(path)
-        if value is not None and (type(value["pid"]) is not int or value["pid"] <= 0):
+        if value is not None and (type(value.get("pid")) is not int or value["pid"] <= 0):
             fail(f"后台进程记录无效\n{path}")
         if value is None or not live_process(value):
             return None
-        if value["role"] != role or not re.fullmatch(r"[0-9a-f]{32}", value["token"]):
+        token = value.get("token")
+        rec_data = value.get("data")
+        if (
+            value.get("role") != role
+            or not isinstance(token, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", token)
+            or not isinstance(rec_data, str)
+            or not rec_data
+        ):
             fail(f"后台进程记录无效\n{path}")
-        if deployment != value["deployment_id"] or (
-            data is not None and Path(value["data"]) != data
+        if deployment != value.get("deployment_id") or (
+            data is not None and Path(rec_data) != data
         ):
             owner_conflict(f"后台 {role} 正在使用其他部署", value)
+        recorded_url = value.get("api_url", ADDRESS)
+        if recorded_url != self.api_url:
+            owner_conflict(f"后台 {role} 正在使用其他服务地址（{recorded_url}）", value)
         return value
 
     def marker(self, token):
@@ -410,13 +658,20 @@ class Portable:
         owned.append((process, token))
         return StartedRole(process, startup_error_path(data, role, token))
 
-    def start(self, *, data_dir, expected_deployment=None):
+    def start(self, *, data_dir, expected_deployment=None, worker=True):
         with self.operation():
             data = self.data_directory(data_dir)
             db_file = data / "core/core.sqlite3"
             expected = expected_deployment
             if (data / "core-v2").exists():
                 fail(f"此目录属于旧上传部署，请使用原上传程序打开\n{data / 'core-v2'}")
+            mig_state = read_migration_state(data / "core")
+            if mig_state is not None and mig_state.get("stage") not in ("completed", "rolled_back"):
+                raise Problem(
+                    "migration_incomplete",
+                    "检测到未收尾的数据库升级，请先执行 upgrade 收尾或 rollback 回退，当前禁止启动后台",
+                    503,
+                )
             if expected is not None or db_file.exists():
                 deployment = existing_deployment(db_file)
                 if expected is not None and expected != deployment:
@@ -425,9 +680,15 @@ class Portable:
                 check_initial_directory(data)
                 deployment = None
             server = self.record("server", deployment, data)
-            worker = self.record("worker", deployment, data)
-            build_id, engine, release = self.bundle_engine()
-            for record in (server, worker):
+            worker_record = self.record("worker", deployment, data)
+            if not worker and worker_record is not None:
+                owner_conflict(
+                    "此配置已有运行中的 Worker，副本演练模式（--no-worker）禁止在有 Worker 运行时启动",
+                    worker_record,
+                )
+            bundle_info = self.bundle_engines()
+            release = bundle_info["release"]
+            for record in (server, worker_record):
                 if record and (
                     Path(record["bundle"]) != self.bundle or record.get("release") != release
                 ):
@@ -440,7 +701,7 @@ class Portable:
                 check_port(self.api_port)
             if deployment is None:
                 staged = data / INITIAL_CORE
-                database = Database(Config(staged))
+                database = Database(Config(staged, api_url=self.api_url))
                 try:
                     deployment = database.initialize()
                 finally:
@@ -448,19 +709,15 @@ class Portable:
                 # On Windows rename publishes the complete database without replacing an existing core.
                 staged.rename(db_file.parent)
             (data / "logs").mkdir(parents=True, exist_ok=True)
-            engine_file = data / "engine.json"
-            if server is None and worker is None:
-                save_json(
-                    engine_file,
-                    {
-                        "executable": str(engine / ENGINE),
-                        "build_id": build_id,
-                        "capabilities_file": str(engine / "capabilities.json"),
-                        "state_root": str(data / "bilibili-private"),
-                        "allow_self_only": True,
-                    },
-                )
-            env = process_env(self.bundle, data, api_url=self.api_url)
+            if server is None and worker_record is None:
+                self._write_engine_configs(data, bundle_info)
+            env = process_env(
+                self.bundle,
+                data,
+                api_url=self.api_url,
+                has_bilibili=bundle_info["bilibili"] is not None,
+                has_baidu=bundle_info["baidu"] is not None,
+            )
             before = activity_count(db_file)
             owned = []
             try:
@@ -475,39 +732,61 @@ class Portable:
                     return self.health(deployment)
 
                 self.wait(server_ready, server_process, "API 或数据库")
-                (platform,) = (
-                    entry
-                    for entry in self.diagnostics("platforms")["items"]
-                    if entry["id"] == "bilibili"
-                )
-                if (
-                    not platform["enabled"]
-                    or platform["engine_build"] != build_id
-                    or not all(
-                        platform["capabilities"].get(key)
-                        for key in ("login", "multipart", "self_only", "remote_query")
-                    )
-                ):
-                    fail("API 报告的 B 站引擎构建或能力不符")
-                worker_process = None
-                if worker is None:
-                    worker_process = self.spawn("worker", deployment, data, env, owned)
-
-                def worker_ready():
-                    role = self.record("worker", deployment, data)
-                    health = self.health(deployment)
-                    return (
-                        role
-                        and health
-                        and any(
-                            row["pid"] == role["pid"]
-                            and row["id"] == role["worker_id"]
-                            and row["active"]
-                            for row in health["workers"]
+                platforms = {entry["id"]: entry for entry in self.diagnostics("platforms")["items"]}
+                if bundle_info["bilibili"] is not None:
+                    bili_id = bundle_info["bilibili"][0]
+                    platform = platforms.get("bilibili")
+                    if (
+                        not platform
+                        or not platform["enabled"]
+                        or platform["engine_build"] != bili_id
+                        or not all(
+                            platform["capabilities"].get(key)
+                            for key in ("login", "multipart", "self_only", "remote_query")
                         )
-                    )
+                    ):
+                        fail("API 报告的 B 站引擎构建或能力不符")
+                if bundle_info["baidu"] is not None:
+                    baidu_id = bundle_info["baidu"][0]
+                    baidu_platform = platforms.get("baidu")
+                    if (
+                        not baidu_platform
+                        or not baidu_platform["enabled"]
+                        or baidu_platform["engine_build"] != baidu_id
+                        or not all(
+                            baidu_platform["capabilities"].get(key)
+                            for key in (
+                                "login",
+                                "file_set",
+                                "empty_dir",
+                                "zero_byte",
+                                "conflict_fail",
+                                "remote_query",
+                                "remote_directory_browse",
+                            )
+                        )
+                    ):
+                        fail("API 报告的百度网盘引擎构建或能力不符")
+                if worker:
+                    worker_process = None
+                    if worker_record is None:
+                        worker_process = self.spawn("worker", deployment, data, env, owned)
 
-                self.wait(worker_ready, worker_process, "Worker 心跳")
+                    def worker_ready():
+                        role = self.record("worker", deployment, data)
+                        health = self.health(deployment)
+                        return (
+                            role
+                            and health
+                            and any(
+                                row["pid"] == role["pid"]
+                                and row["id"] == role["worker_id"]
+                                and row["active"]
+                                for row in health["workers"]
+                            )
+                        )
+
+                    self.wait(worker_ready, worker_process, "Worker 心跳")
             except Exception:
                 if owned and activity_count(db_file) == before:
                     for process, token in reversed(owned):
@@ -518,9 +797,95 @@ class Portable:
                             except subprocess.TimeoutExpired:
                                 break  # Leave any draining process and its dependency running.
                 raise
-            started = [role for role, previous in zip(ROLES, (server, worker)) if previous is None]
-            status = "started" if len(started) == 2 else "repaired" if started else "reused"
-            return {"status": status, "deployment_id": deployment, "started_roles": started}
+            if worker:
+                started = [
+                    role
+                    for role, previous in zip(ROLES, (server, worker_record))
+                    if previous is None
+                ]
+                status = "started" if len(started) == 2 else "repaired" if started else "reused"
+                return {
+                    "status": status,
+                    "deployment_id": deployment,
+                    "started_roles": started,
+                    "worker_enabled": True,
+                }
+            started = ["server"] if server is None else []
+            status = "started" if started else "reused"
+            return {
+                "status": status,
+                "deployment_id": deployment,
+                "started_roles": started,
+                "worker_enabled": False,
+            }
+
+    def _ensure_stopped(self, *, deployment=None, data=None):
+        for role in ("worker", "server"):
+            path = self.record_path(role)
+            value = read_record(path)
+            if value is not None:
+                if type(value.get("pid")) is not int or value["pid"] <= 0:
+                    fail(f"后台进程记录无效\n{path}")
+                if live_process(value):
+                    if (
+                        deployment is not None
+                        and value.get("deployment_id") == deployment
+                        and (data is None or Path(value.get("data", "")) == data)
+                    ):
+                        raise Problem(
+                            "migration_active_worker",
+                            f"检测到本部署的后台 {role}（pid={value['pid']}）仍在运行，请先执行 stop 退出后再操作",
+                            409,
+                        )
+                    owner_conflict(f"后台 {role} 正在使用其他部署，请先停止对应实例", value)
+            lock = self.home / f"{role}.lock"
+            if lock.exists():
+                with exclusive(lock):
+                    pass
+        check_port(self.api_port)
+
+    def upgrade(self, *, data_dir, expected_deployment=None):
+        with self.operation():
+            data = self.data_directory(data_dir)
+            if (data / "core-v2").exists():
+                fail(f"此目录属于旧上传部署，请使用原上传程序打开\n{data / 'core-v2'}")
+            db_file = data / "core/core.sqlite3"
+            bundle_info = self.bundle_engines()
+            mig_state = read_migration_state(data / "core")
+            info = inspect_database(db_file)
+            if expected_deployment is not None:
+                if mig_state is not None and mig_state.get("deployment_id") not in (
+                    None,
+                    expected_deployment,
+                ):
+                    raise Problem("portable_binding", f"升级状态中的部署编号不符\n{db_file}")
+                if (
+                    info["deployment_id"] is not None
+                    and info["deployment_id"] != expected_deployment
+                ):
+                    raise Problem("portable_binding", f"原数据库的部署编号不符\n{db_file}")
+            if info["status"] == "empty":
+                raise Problem("portable_database", f"原数据库丢失或为空\n{db_file}")
+            self._ensure_stopped(
+                deployment=expected_deployment or info.get("deployment_id"), data=data
+            )
+            cfg = Config(data / "core", api_url=self.api_url)
+            result = upgrade_v5_to_v6(
+                cfg,
+                companion_finalizer=lambda: self._write_engine_configs(data, bundle_info),
+            )
+            if existing_deployment(db_file) != result["deployment_id"]:
+                raise Problem("migration_failed", f"升级后部署编号复核失败\n{db_file}", 503)
+            return result
+
+    def rollback(self, *, data_dir, expected_deployment):
+        with self.operation():
+            data = self.data_directory(data_dir)
+            if not (data / "core" / "migration-state.json").is_file():
+                raise Problem("rollback_unavailable", "未找到升级状态记录，无法自动回退", 409)
+            self._ensure_stopped(deployment=expected_deployment, data=data)
+            cfg = Config(data / "core", api_url=self.api_url)
+            return rollback_v5_upgrade(cfg, expected_deployment=expected_deployment)
 
     def stop(self, *, data_dir, expected_deployment):
         with self.operation():
@@ -575,9 +940,16 @@ def existing_deployment(file):
             row = conn.execute(
                 "SELECT version, deployment_id FROM schema_version WHERE id='core'"
             ).fetchone()
+            if row is not None and row[0] == V5_SCHEMA_VERSION and is_deployment_id(row[1]):
+                raise Problem(
+                    "portable_database",
+                    f"检测到 0.2.0（格式 v5）数据库，请先执行 upgrade 一步升级后再启动\n{file}",
+                )
             if row is None or row[0] != SCHEMA_VERSION or not is_deployment_id(row[1]):
                 raise ValueError("Unsupported database")
             return row[1]
+    except Problem:
+        raise
     except (sqlite3.DatabaseError, ValueError) as exc:
         raise Problem("portable_database", f"原数据库格式不受支持，请保留原库\n{file}") from exc
 
@@ -586,22 +958,33 @@ def activity_count(file):
     with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as conn:
         return tuple(
             conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-            for table in ("tasks", "attempts", "account_maintenance", "remote_queries")
+            for table in (
+                "tasks",
+                "attempts",
+                "directory_operations",
+                "directory_attempts",
+                "account_maintenance",
+                "remote_queries",
+            )
         )
 
 
-def process_env(bundle, data, *, api_url=ADDRESS):
-    return {
+def process_env(bundle, data, *, api_url=ADDRESS, has_bilibili=True, has_baidu=False):
+    env = {
         **{
             key: value
             for key, value in os.environ.items()
-            if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "PYTHON"))
+            if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "BDU_", "BAIDU_", "PYTHON"))
         },
         "UPLOAD_PLATFORM_API_URL": api_url,
         "UPLOAD_PLATFORM_DATA_DIR": str(data / "core"),
         "UPLOAD_PLATFORM_DASHBOARD_DIR": str(bundle / "dashboard"),
-        "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(data / "engine.json"),
     }
+    if has_bilibili:
+        env["UPLOAD_PLATFORM_BILIBILI_CONFIG"] = str(data / "engine.json")
+    if has_baidu:
+        env["UPLOAD_PLATFORM_BAIDU_CONFIG"] = str(data / "baidu-engine.json")
+    return env
 
 
 def startup_error_path(data, role, token):
@@ -625,6 +1008,7 @@ def serve(portable, role, deployment, token):
             "bundle": str(portable.bundle),
             "release": load_json(portable.bundle / "release.json")["release"],
             "data": str(config.database.parent.parent),
+            "api_url": portable.api_url,
             "creation_time": process_creation(win32api.GetCurrentProcess()),
             "deployment_id": deployment,
             "token": token,
@@ -753,6 +1137,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--inspect-engine", type=Path)
     parser.add_argument("--build-id")
+    parser.add_argument("--inspect-baidu-engine", type=Path)
+    parser.add_argument("--baidu-build-id")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--home", type=Path)
     parser.add_argument("--role", choices=ROLES)
@@ -763,6 +1149,14 @@ def main():
     try:
         if args.inspect_engine is not None and args.build_id:
             print(json.dumps(engine_capabilities(args.inspect_engine.resolve(), args.build_id)))
+        elif args.inspect_baidu_engine is not None and args.baidu_build_id:
+            print(
+                json.dumps(
+                    baidu_engine_capabilities(
+                        args.inspect_baidu_engine.resolve(), args.baidu_build_id
+                    )
+                )
+            )
         elif (
             args.bundle
             and args.home

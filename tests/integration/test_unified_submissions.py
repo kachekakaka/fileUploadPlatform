@@ -94,7 +94,7 @@ def test_public_submission_with_manually_disabled_fake_account(service, database
                 headers={**headers(), "X-Upload-Platform-Client": "cli-v1"},
             )
             assert response.status_code == 200, response.text
-            assert response.json()["status"] == "ACTIVE" and response.json()["enabled"] is False
+            assert "status" not in response.json() and response.json()["enabled"] is False
 
         inputs = paths(path, directory)
         old = client.post(PREVIEW, json=inputs)
@@ -138,7 +138,6 @@ def test_public_submission_with_manually_disabled_fake_account(service, database
                     platform="fake",
                     reference="other",
                     display_name="其他账号",
-                    status="ACTIVE",
                     concurrency_limit=1,
                 )
             )
@@ -533,7 +532,6 @@ def test_unselected_unavailable_account_preserved_in_manual_submission(setup):
                 reference="bilibili:72",
                 display_name="备用账号",
                 platform="bilibili",
-                status="ACTIVE",
                 enabled=False,
                 concurrency_limit=1,
                 remote_user_id="72",
@@ -578,7 +576,6 @@ def test_independent_and_multipart_expand_across_enabled_targets(setup):
                 platform="fake",
                 reference="second-target",
                 display_name="second",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )
@@ -775,7 +772,6 @@ def test_mumu_generated_single_and_session_yaml_contract(tmp_path, config):
                     platform="bilibili",
                     reference="mumu-contract",
                     display_name="Synthetic Bilibili",
-                    status="ACTIVE",
                     concurrency_limit=1,
                     remote_user_id="42",
                     credential_reference="local-fixture-unused",

@@ -1,4 +1,5 @@
 from contextlib import closing, contextmanager
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -27,11 +28,18 @@ from sqlalchemy import (
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateTable, CreateIndex
 
-from upload_platform.domain.core import Problem, uid, now, TASK_TRANSITIONS, ATTEMPT_TRANSITIONS
+from upload_platform.domain.core import (
+    ATTEMPT_TRANSITIONS,
+    DIRECTORY_TRANSITIONS,
+    Problem,
+    TASK_TRANSITIONS,
+    now,
+    uid,
+)
 
 
 metadata = MetaData()
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def col(name, kind=String, **kw):
@@ -56,17 +64,20 @@ accounts = table(
     col("platform", nullable=False),
     col("reference", nullable=False, unique=True),
     col("display_name", nullable=False),
-    col("status", nullable=False),
     col("concurrency_limit", Integer, nullable=False),
     col("remote_user_id"),
     col("credential_reference"),
     col("enabled", Boolean, nullable=False, server_default="1"),
     col("version", Integer, nullable=False, server_default="1"),
+    col("preferences", JSON, nullable=False, default=dict, server_default="{}"),
     CheckConstraint("concurrency_limit > 0"),
     UniqueConstraint("platform", "remote_user_id"),
-    CheckConstraint("platform IN ('fake','bilibili')"),
+    CheckConstraint("platform IN ('fake','bilibili','baidu')"),
     CheckConstraint(
         "platform != 'bilibili' OR (concurrency_limit <= 3 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND remote_user_id NOT GLOB '*[^0-9]*' AND substr(remote_user_id,1,1) != '0' AND credential_reference IS NOT NULL)"
+    ),
+    CheckConstraint(
+        "platform != 'baidu' OR (concurrency_limit = 1 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND remote_user_id NOT GLOB '*[^0-9]*' AND substr(remote_user_id,1,1) != '0' AND credential_reference IS NOT NULL)"
     ),
 )
 account_blocks = table(
@@ -80,6 +91,7 @@ account_blocks = table(
 account_maintenance = table(
     "account_maintenance",
     ref("account_id", "accounts.id"),
+    col("platform", nullable=False, default="bilibili", server_default="bilibili"),
     col("kind", nullable=False),
     col("status", nullable=False),
     col("generation", Integer, nullable=False),
@@ -91,6 +103,7 @@ account_maintenance = table(
     col("error"),
     col("created_at", Float, nullable=False),
     col("updated_at", Float, nullable=False),
+    CheckConstraint("platform IN ('bilibili','baidu')"),
     CheckConstraint("generation > 0"),
     CheckConstraint("kind IN ('login','renew','validate')"),
     CheckConstraint(
@@ -116,13 +129,24 @@ works = table(
     col("created_at", Float, nullable=False),
     col("updated_at", Float, nullable=False),
 )
+upload_drafts = table(
+    "upload_drafts",
+    col("work_id", nullable=False),
+    ref("root_id", "source_roots.id", nullable=False),
+    col("manifest_path", nullable=False),
+    col("config_version", nullable=False),
+    col("manifest", JSON, nullable=False),
+    col("source", JSON),
+    col("created_at", Float, nullable=False),
+    col("updated_at", Float, nullable=False),
+)
 units = table(
     "upload_units",
     ref("work_id", "upload_works.id", nullable=False),
     col("logical_id", nullable=False),
     col("mode", nullable=False),
     col("snapshot", JSON, nullable=False),
-    CheckConstraint("mode IN ('multipart','independent')"),
+    CheckConstraint("mode IN ('multipart','independent','file_set')"),
 )
 assets = table(
     "assets",
@@ -150,6 +174,62 @@ targets = table(
     col("enabled", Boolean, nullable=False),
     col("options", JSON, nullable=False),
 )
+directory_ledgers = table(
+    "directory_ledgers",
+    ref("work_id", "upload_works.id", nullable=False),
+    col("unit_logical_id", nullable=False),
+    col("directory_logical_id", nullable=False),
+    col("platform", nullable=False),
+    ref("account_id", "accounts.id", nullable=False),
+    ref("current_operation_id", "directory_operations.id"),
+    col("round", Integer, nullable=False),
+    CheckConstraint("round >= 0"),
+    UniqueConstraint(
+        "work_id", "unit_logical_id", "directory_logical_id", "platform", "account_id"
+    ),
+)
+directory_operations = table(
+    "directory_operations",
+    ref("work_id", "upload_works.id", nullable=False),
+    ref("unit_id", "upload_units.id", nullable=False),
+    ref("target_id", "upload_targets.id", nullable=False),
+    ref("ledger_id", "directory_ledgers.id", nullable=False),
+    ref("account_id", "accounts.id", nullable=False),
+    ref("parent_operation_id", "directory_operations.id"),
+    ref("previous_operation_id", "directory_operations.id"),
+    col("submission_round", Integer, nullable=False),
+    col("logical_id", nullable=False),
+    col("remote_path", nullable=False),
+    col("status", nullable=False),
+    col("result_source"),
+    col("remote_fs_id"),
+    col("blocked_reason"),
+    col("version", Integer, nullable=False),
+    col("snapshot", JSON, nullable=False),
+    col("execution_type", nullable=False),
+    col("scheduled_at", Float, nullable=False),
+    col("max_lateness_seconds", Integer, nullable=False),
+    col("retry_policy", JSON, nullable=False),
+    col("attempt_count", Integer, nullable=False),
+    col("next_attempt_at", Float, nullable=False),
+    ref("current_attempt_id", "directory_attempts.id"),
+    col("fence", Integer, nullable=False),
+    col("cancel_requested_at", Float),
+    col("evidence", JSON),
+    col("last_observation", JSON),
+    col("created_at", Float, nullable=False),
+    col("updated_at", Float, nullable=False),
+    col("completed_at", Float),
+    UniqueConstraint("ledger_id", "submission_round"),
+    CheckConstraint(
+        "submission_round > 0 AND version > 0 AND attempt_count >= 0 AND fence >= 0 AND max_lateness_seconds >= 0"
+    ),
+    CheckConstraint("execution_type IN ('immediate','scheduled')"),
+    CheckConstraint(
+        "result_source IS NULL OR result_source IN ('created','already_exists_dir','manual')"
+    ),
+    CheckConstraint("status IN (" + ",".join(repr(x) for x in DIRECTORY_TRANSITIONS) + ")"),
+)
 ledgers = table(
     "submission_ledger",
     ref("work_id", "upload_works.id", nullable=False),
@@ -171,6 +251,7 @@ tasks = table(
     ref("ledger_id", "submission_ledger.id", nullable=False),
     ref("account_id", "accounts.id", nullable=False),
     ref("previous_task_id", "tasks.id"),
+    ref("parent_directory_operation_id", "directory_operations.id"),
     col("submission_round", Integer, nullable=False),
     col("status", nullable=False),
     col("version", Integer, nullable=False),
@@ -202,6 +283,35 @@ task_assets = table(
     col("role", nullable=False),
     col("video_id"),
     UniqueConstraint("task_id", "position"),
+)
+submission_batches = table(
+    "submission_batches",
+    ref("work_id", "upload_works.id", nullable=False),
+    ref("root_id", "source_roots.id", nullable=False),
+    col("config_version"),
+    col("manifest_snapshot", JSON, nullable=False),
+    col("source", JSON),
+    col("kind", nullable=False),
+    col("execution_type", nullable=False),
+    col("created_at", Float, nullable=False),
+    CheckConstraint("kind IN ('video','file_set','mixed')"),
+    CheckConstraint("execution_type IN ('immediate','scheduled')"),
+)
+batch_members = table(
+    "batch_members",
+    ref("batch_id", "submission_batches.id", nullable=False),
+    col("member_kind", nullable=False),
+    ref("task_id", "tasks.id"),
+    ref("directory_operation_id", "directory_operations.id"),
+    col("ownership", nullable=False),
+    col("position", Integer, nullable=False),
+    UniqueConstraint("batch_id", "position"),
+    CheckConstraint("member_kind IN ('task','directory_operation')"),
+    CheckConstraint("ownership IN ('owned','referenced_terminal')"),
+    CheckConstraint(
+        "(member_kind = 'task' AND task_id IS NOT NULL AND directory_operation_id IS NULL) "
+        "OR (member_kind = 'directory_operation' AND directory_operation_id IS NOT NULL AND task_id IS NULL)"
+    ),
 )
 workers = table(
     "workers",
@@ -244,6 +354,78 @@ Index(
     unique=True,
     sqlite_where=attempts.c.status.in_(["CREATED", "STARTING", "RUNNING"]),
 )
+directory_attempts = table(
+    "directory_attempts",
+    ref("operation_id", "directory_operations.id", nullable=False),
+    col("attempt_number", Integer, nullable=False),
+    ref("worker_id", "workers.id", nullable=False),
+    col("status", nullable=False),
+    col("phase", nullable=False),
+    col("execution_id", nullable=False, unique=True),
+    col("fence", Integer, nullable=False),
+    col("execution", JSON, nullable=False),
+    col("permission_at", Float),
+    col("exit_confirmed", Boolean, nullable=False),
+    col("host_sequence", Integer, nullable=False),
+    col("result", JSON),
+    col("error"),
+    col("recovery_owner"),
+    col("recovery_generation", Integer, nullable=False),
+    col("recovery_expires", Float),
+    col("started_at", Float, nullable=False),
+    col("heartbeat_at", Float, nullable=False),
+    col("ended_at", Float),
+    UniqueConstraint("operation_id", "attempt_number"),
+    CheckConstraint(
+        "attempt_number > 0 AND fence > 0 AND host_sequence >= 0 AND recovery_generation >= 0"
+    ),
+    CheckConstraint("status IN (" + ",".join(repr(x) for x in ATTEMPT_TRANSITIONS) + ")"),
+)
+Index(
+    "one_active_directory_attempt",
+    directory_attempts.c.operation_id,
+    unique=True,
+    sqlite_where=directory_attempts.c.status.in_(["CREATED", "STARTING", "RUNNING"]),
+)
+engine_operations = table(
+    "engine_operations",
+    col("platform", nullable=False),
+    col("owner_kind", nullable=False),
+    ref("task_id", "tasks.id"),
+    ref("directory_operation_id", "directory_operations.id"),
+    col("submission_round", Integer, nullable=False),
+    ref("account_id", "accounts.id", nullable=False),
+    col("remote_user_id", nullable=False),
+    col("input_digest", nullable=False),
+    col("frozen_input", JSON, nullable=False),
+    col("engine_build_id"),
+    col("checkpoint_ref"),
+    col("accepted_at", Float),
+    col("finalize_intent", JSON),
+    col("created_at", Float, nullable=False),
+    col("updated_at", Float, nullable=False),
+    CheckConstraint("platform IN ('baidu','bilibili','fake')"),
+    CheckConstraint("owner_kind IN ('task','directory_operation')"),
+    CheckConstraint("submission_round > 0"),
+    CheckConstraint(
+        "(owner_kind = 'task' AND task_id IS NOT NULL AND directory_operation_id IS NULL) "
+        "OR (owner_kind = 'directory_operation' AND directory_operation_id IS NOT NULL AND task_id IS NULL)"
+    ),
+)
+Index(
+    "one_engine_op_per_task_round",
+    engine_operations.c.task_id,
+    engine_operations.c.submission_round,
+    unique=True,
+    sqlite_where=engine_operations.c.task_id.is_not(None),
+)
+Index(
+    "one_engine_op_per_dir_round",
+    engine_operations.c.directory_operation_id,
+    engine_operations.c.submission_round,
+    unique=True,
+    sqlite_where=engine_operations.c.directory_operation_id.is_not(None),
+)
 counters = table(
     "fencing_counters",
     col("scope", nullable=False),
@@ -255,7 +437,8 @@ counters = table(
 remote_queries = table(
     "remote_queries",
     ref("account_id", "accounts.id", nullable=False),
-    ref("task_id", "tasks.id", nullable=False),
+    ref("task_id", "tasks.id"),
+    ref("directory_operation_id", "directory_operations.id"),
     col("status", nullable=False),
     col("generation", Integer, nullable=False),
     col("execution", JSON, nullable=False),
@@ -265,17 +448,41 @@ remote_queries = table(
     col("ended_at", Float),
     CheckConstraint("status IN ('STARTING','RUNNING','FINISHED','UNCERTAIN')"),
     CheckConstraint("generation > 0"),
-    UniqueConstraint("task_id", "generation"),
+    CheckConstraint(
+        "(task_id IS NOT NULL AND directory_operation_id IS NULL) "
+        "OR (directory_operation_id IS NOT NULL AND task_id IS NULL)"
+    ),
+)
+Index(
+    "one_task_remote_query_gen",
+    remote_queries.c.task_id,
+    remote_queries.c.generation,
+    unique=True,
+    sqlite_where=remote_queries.c.task_id.is_not(None),
+)
+Index(
+    "one_dir_remote_query_gen",
+    remote_queries.c.directory_operation_id,
+    remote_queries.c.generation,
+    unique=True,
+    sqlite_where=remote_queries.c.directory_operation_id.is_not(None),
 )
 leases = table(
     "leases",
     col("scope", nullable=False),
     col("slot", Integer, nullable=False),
-    ref("attempt_id", "attempts.id", nullable=False),
+    col("owner_kind", nullable=False, default="task", server_default="task"),
+    ref("attempt_id", "attempts.id"),
+    ref("directory_attempt_id", "directory_attempts.id"),
     col("generation", Integer, nullable=False),
     col("expires_at", Float, nullable=False),
     col("released_at", Float),
     CheckConstraint("slot >= 0 AND generation > 0"),
+    CheckConstraint("owner_kind IN ('task','directory_operation')"),
+    CheckConstraint(
+        "(owner_kind = 'task' AND attempt_id IS NOT NULL AND directory_attempt_id IS NULL) "
+        "OR (owner_kind = 'directory_operation' AND directory_attempt_id IS NOT NULL AND attempt_id IS NULL)"
+    ),
 )
 Index(
     "one_occupied_slot",
@@ -290,6 +497,8 @@ events = table(
     col("sequence", Integer, nullable=False),
     ref("task_id", "tasks.id"),
     ref("attempt_id", "attempts.id"),
+    ref("directory_operation_id", "directory_operations.id"),
+    ref("directory_attempt_id", "directory_attempts.id"),
     col("type", nullable=False),
     col("payload", JSON, nullable=False),
     col("created_at", Float, nullable=False),
@@ -338,13 +547,19 @@ collection_creations = table(
 )
 resolutions = table(
     "resolutions",
-    ref("task_id", "tasks.id", nullable=False),
-    ref("attempt_id", "attempts.id", nullable=False),
+    ref("task_id", "tasks.id"),
+    ref("attempt_id", "attempts.id"),
+    ref("directory_operation_id", "directory_operations.id"),
+    ref("directory_attempt_id", "directory_attempts.id"),
     col("conclusion", nullable=False),
     col("reason", nullable=False),
     col("evidence_refs", JSON, nullable=False),
     col("source", nullable=False),
     col("created_at", Float, nullable=False),
+    CheckConstraint(
+        "(task_id IS NOT NULL AND attempt_id IS NOT NULL AND directory_operation_id IS NULL AND directory_attempt_id IS NULL) "
+        "OR (directory_operation_id IS NOT NULL AND directory_attempt_id IS NOT NULL AND task_id IS NULL AND attempt_id IS NULL)"
+    ),
 )
 idempotency = table(
     "idempotency_keys",
@@ -408,6 +623,14 @@ run_tasks = table(
     col("created", Boolean, nullable=False),
     UniqueConstraint("run_work_id", "task_id"),
 )
+run_directory_operations = table(
+    "schedule_run_directory_operations",
+    ref("run_id", "schedule_runs.id", nullable=False),
+    ref("run_work_id", "schedule_run_works.id", nullable=False),
+    ref("directory_operation_id", "directory_operations.id", nullable=False),
+    col("created", Boolean, nullable=False),
+    UniqueConstraint("run_work_id", "directory_operation_id"),
+)
 
 
 def one(conn, statement):
@@ -426,7 +649,18 @@ def get(conn, relation, identifier):
     return result
 
 
-def add_event(conn, aggregate_id, kind, payload=None, *, task_id=None, attempt_id=None, at=None):
+def add_event(
+    conn,
+    aggregate_id,
+    kind,
+    payload=None,
+    *,
+    task_id=None,
+    attempt_id=None,
+    directory_operation_id=None,
+    directory_attempt_id=None,
+    at=None,
+):
     sequence = (
         conn.execute(
             select(func.coalesce(func.max(events.c.sequence), 0)).where(
@@ -443,6 +677,8 @@ def add_event(conn, aggregate_id, kind, payload=None, *, task_id=None, attempt_i
             sequence=sequence,
             task_id=task_id,
             attempt_id=attempt_id,
+            directory_operation_id=directory_operation_id,
+            directory_attempt_id=directory_attempt_id,
             type=kind,
             payload=payload or {},
             created_at=now() if at is None else at,
@@ -452,8 +688,23 @@ def add_event(conn, aggregate_id, kind, payload=None, *, task_id=None, attempt_i
     return event_id
 
 
-def _sql_normalize(sql):
+def normalize_sql(sql):
     return re.sub(r"\s+", " ", sql.replace('"', "")).strip().lower()
+
+
+def expected_ddl_map(engine, target_metadata=None):
+    source = metadata if target_metadata is None else target_metadata
+    expected = {
+        t.name: normalize_sql(str(CreateTable(t).compile(engine))) for t in source.tables.values()
+    }
+    for relation in source.tables.values():
+        expected.update(
+            {
+                index.name: normalize_sql(str(CreateIndex(index).compile(engine)))
+                for index in relation.indexes
+            }
+        )
+    return expected
 
 
 class Database:
@@ -498,7 +749,25 @@ class Database:
             finally:
                 conn.rollback()
 
+    def _check_migration_state(self):
+        state_file = self.config.data_dir / "migration-state.json"
+        if not state_file.exists():
+            return
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Problem(
+                "migration_incomplete", "升级状态文件损坏，请先核查或回退升级", 503
+            ) from exc
+        if state.get("stage") not in ("completed", "rolled_back"):
+            raise Problem(
+                "migration_incomplete",
+                "数据库升级尚未完成收尾，禁止启动服务或 Worker；请先完成或回退升级",
+                503,
+            )
+
     def initialize(self):
+        self._check_migration_state()
         # Inspect an existing file through a read-only connection before any write transaction
         # or journal configuration. Revalidate under the initialization transaction for races.
         if self.config.database.exists() and self.config.database.stat().st_size:
@@ -517,7 +786,7 @@ class Database:
                         if versions != [("core", SCHEMA_VERSION)]:
                             raise Problem(
                                 "unsupported_database",
-                                "数据库版本不受支持；请使用新的独立运行目录",
+                                "数据库版本不受支持；请先执行 v5 升级或使用新的独立运行目录",
                                 503,
                             )
             except sqlite3.DatabaseError as exc:
@@ -542,7 +811,6 @@ class Database:
                         platform="fake",
                         reference="fake-default",
                         display_name="Fake Account",
-                        status="ACTIVE",
                         concurrency_limit=1,
                     )
                 )
@@ -587,18 +855,8 @@ class Database:
         return deployment_id
 
     def _validate_structure(self, existing):
-        actual = {name: _sql_normalize(sql) for name, sql in existing if sql}
-        expected = {
-            t.name: _sql_normalize(str(CreateTable(t).compile(self.engine)))
-            for t in metadata.tables.values()
-        }
-        for relation in metadata.tables.values():
-            expected.update(
-                {
-                    index.name: _sql_normalize(str(CreateIndex(index).compile(self.engine)))
-                    for index in relation.indexes
-                }
-            )
+        actual = {name: normalize_sql(sql) for name, sql in existing if sql}
+        expected = expected_ddl_map(self.engine)
         if actual != expected:
             raise Problem(
                 "unsupported_database", "数据库不是受支持的完整 Core schema；保留原库并停止", 503

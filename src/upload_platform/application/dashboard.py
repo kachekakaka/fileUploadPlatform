@@ -1,3 +1,5 @@
+from typing import Literal
+
 from sqlalchemy import func, select, tuple_
 from pydantic import Field
 
@@ -16,6 +18,7 @@ class TaskRow(StrictModel):
     ledger_id: str
     account_id: str
     previous_task_id: str | None
+    parent_directory_operation_id: str | None = None
     submission_round: int
     status: str
     version: int
@@ -52,6 +55,119 @@ class TaskPage(StrictModel):
     next_cursor: str | None
 
 
+class DirectoryOperationRow(StrictModel):
+    id: str
+    work_id: str
+    unit_id: str
+    target_id: str
+    ledger_id: str
+    account_id: str
+    parent_operation_id: str | None = None
+    previous_operation_id: str | None = None
+    submission_round: int
+    logical_id: str
+    remote_path: str
+    status: str
+    result_source: str | None = None
+    remote_fs_id: str | None = None
+    blocked_reason: str | None = None
+    evidence: dict | None = None
+    last_observation: dict | None = None
+    version: int
+    snapshot: dict
+    execution_type: str
+    scheduled_at: float
+    max_lateness_seconds: int
+    retry_policy: dict
+    attempt_count: int
+    next_attempt_at: float
+    current_attempt_id: str | None = None
+    fence: int
+    cancel_requested_at: float | None = None
+    created_at: float = Field(description="Unix time in seconds")
+    updated_at: float
+    completed_at: float | None = None
+
+
+class DirectoryOperationDetail(DirectoryOperationRow):
+    attempt: dict | None = None
+    engine_operation: dict | None = None
+    available_actions: dict[str, TaskAction]
+
+
+class DirectoryOperationCancelResponse(StrictModel):
+    directory_operation_id: str
+    status: str
+    message: str
+
+
+class DirectoryOperationResubmitResponse(StrictModel):
+    work_id: str
+    batch_id: str
+    directory_operation_id: str
+    previous_operation_id: str
+    submission_round: int
+    status: str
+    engine_operation_id: str
+
+
+class DirectoryResolutionResponse(StrictModel):
+    resolution_id: str
+    directory_operation_id: str
+    status: str
+
+
+class EventRow(StrictModel):
+    id: str
+    sequence: int
+    aggregate_id: str
+    task_id: str | None = None
+    attempt_id: str | None = None
+    directory_operation_id: str | None = None
+    directory_attempt_id: str | None = None
+    type: str
+    payload: dict
+    created_at: float
+
+
+class DirectoryEventPage(StrictModel):
+    items: list[EventRow]
+    next_sequence: int
+
+
+class BatchMemberRow(StrictModel):
+    id: str
+    batch_id: str
+    member_kind: Literal["task", "directory_operation"]
+    task_id: str | None = None
+    directory_operation_id: str | None = None
+    ownership: Literal["owned", "referenced_terminal"]
+    position: int
+
+
+class BatchDetail(StrictModel):
+    id: str
+    work_id: str
+    root_id: str
+    config_version: str | None = None
+    manifest_snapshot: dict
+    source: dict | None = None
+    kind: Literal["file_set", "mixed"]
+    execution_type: Literal["immediate", "scheduled"]
+    created_at: float
+    status: str
+    counts: dict[str, int]
+    members: list[BatchMemberRow]
+    tasks: list[TaskRow]
+    directory_operations: list[DirectoryOperationRow]
+
+
+class BatchCancelResponse(StrictModel):
+    batch_id: str
+    cancelled_task_ids: list[str]
+    cancelled_directory_operation_ids: list[str]
+
+
 class Dashboard:
     def __init__(self, service, login):
         self.service = service
@@ -60,79 +176,19 @@ class Dashboard:
         self.login = login
 
     def platforms(self):
-        deployment = self.config.bilibili
-        login = self.login.capabilities()["gui_login"]
-        engine, error = {}, None
-        if deployment is None:
-            error = "engine_not_configured"
-        else:
-            try:
-                engine = deployment.capabilities()
-                if engine.get("upload_ready") is not True or not (
-                    engine.get("verified_publish_modes")
-                    or (deployment.allow_self_only and engine.get("supports_self_only") is True)
-                ):
-                    error = "upload_not_open"
-            except Problem as exc:
-                error = exc.code
+        from upload_platform.adapters.registry import list_platform_descriptors
+
+        login = self.login.capabilities()
         with self.database.read() as conn:
             accounts = db.many(conn, select(db.accounts))
             blocks = set(conn.execute(select(db.account_blocks.c.account_id)).scalars())
 
-        def available(platform):
-            return sum(
-                account["platform"] == platform
-                and account["enabled"]
-                and account["status"] == "ACTIVE"
-                and account["id"] not in blocks
-                for account in accounts
-            )
+        available = {}
+        for account in accounts:
+            if account["enabled"] and account["id"] not in blocks:
+                available[account["platform"]] = available.get(account["platform"], 0) + 1
 
-        return [
-            {
-                "id": "bilibili",
-                "implemented": True,
-                "configured": deployment is not None,
-                "enabled": error is None,
-                "reason": error,
-                "available_accounts": available("bilibili"),
-                "engine_build": engine.get("engine_build_id"),
-                "capabilities": {
-                    "login": login["available"],
-                    "login_reason": login["reason"],
-                    "multipart": True,
-                    "self_only": bool(
-                        deployment
-                        and not error
-                        and engine.get("supports_self_only") is True
-                        and (
-                            deployment.allow_self_only
-                            or "self_only" in engine.get("verified_publish_modes", [])
-                        )
-                    ),
-                    "hide_in_space": bool(
-                        deployment
-                        and not error
-                        and engine.get("supports_hide_in_space") is True
-                        and (
-                            deployment.allow_hide_in_space
-                            or engine.get("verified_hide_in_space") is True
-                        )
-                    ),
-                    "remote_query": True,
-                },
-            },
-            {
-                "id": "fake",
-                "implemented": True,
-                "configured": True,
-                "enabled": True,
-                "reason": None,
-                "available_accounts": available("fake"),
-                "engine_build": None,
-                "capabilities": {"login": False, "multipart": True, "remote_query": False},
-            },
-        ]
+        return list_platform_descriptors(self.config, login, available)
 
     def workers(self, conn):
         at = self.service.clock()

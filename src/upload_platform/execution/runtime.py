@@ -25,12 +25,20 @@ from upload_platform.scheduling.runtime import Scheduler
 logger = logging.getLogger(__name__)
 
 
-def read_result(attempt):
+def read_result(attempt, *, platform=None):
     path = attempt["execution"].get("result_path")
     if not path or not Path(path).exists():
         return None
     try:
-        if attempt["execution"].get("adapter") == "bilibili":
+        recorded_adapter = attempt["execution"].get("adapter")
+        if recorded_adapter and platform and recorded_adapter != platform:
+            raise Problem(
+                "unsupported_platform",
+                f"执行记录适配器 {recorded_adapter} 与任务平台 {platform} 不一致",
+                409,
+            )
+        adapter = recorded_adapter or platform
+        if adapter == "bilibili":
             import json
             from upload_platform.adapters.bilibili.protocol import verify_result
 
@@ -42,11 +50,13 @@ def read_result(attempt):
             if len(content) > 4 * 1024 * 1024:
                 raise Problem("invalid_result", "引擎结果超过大小限制", 409)
             return verify_result(json.loads(content), attempt).model_dump()
-        result = HostResult.model_validate_json(Path(path).read_text(encoding="utf-8"))
-        verify_identity(result, attempt)
-        if attempt["permission_at"] is None or result.host_sequence < attempt["host_sequence"]:
-            raise Problem("invalid_result", "结果阶段或序号无效", 409)
-        return result.model_dump()
+        if adapter == "fake":
+            result = HostResult.model_validate_json(Path(path).read_text(encoding="utf-8"))
+            verify_identity(result, attempt)
+            if attempt["permission_at"] is None or result.host_sequence < attempt["host_sequence"]:
+                raise Problem("invalid_result", "结果阶段或序号无效", 409)
+            return result.model_dump()
+        raise Problem("unsupported_platform", f"不支持读取未知适配器结果: {adapter}", 409)
     except (ValueError, ValidationError, OSError) as exc:
         raise Problem("invalid_result", "结果文件结构无效", 409) from exc
 
@@ -66,10 +76,22 @@ class Supervisor:
         host = None
         try:
             attempt, task = self.current(original)
-            if task["snapshot"]["target"]["platform"] == "bilibili":
+            platform = task["snapshot"]["target"]["platform"]
+            from upload_platform.adapters.registry import get_platform
+
+            get_platform(platform)
+            if platform == "bilibili":
                 from upload_platform.adapters.bilibili.runtime import execute
 
                 execute(self, original)
+                return
+            if platform != "fake":
+                self.store.finish(
+                    original,
+                    "permanent",
+                    proof="no_execution_intent",
+                    error="platform_execution_not_implemented",
+                )
                 return
             if task["cancel_requested_at"]:
                 self.store.finish(original, "cancelled", proof="no_execution_intent")
@@ -185,7 +207,7 @@ class Supervisor:
             attempt, task = self.current(original)
             result = None
             try:
-                result = read_result(attempt)
+                result = read_result(attempt, platform="fake")
             except Problem:
                 error = "invalid_result"
                 write_json(
@@ -242,25 +264,36 @@ class Supervisor:
             if proof != "no_execution_intent":
                 self.store.confirm_exit(original, proof, recovery=True)
             attempt, task = self.current(original)
+            platform = task["snapshot"]["target"]["platform"]
+            from upload_platform.adapters.registry import get_platform
+
+            get_platform(platform)
             error, result = None, None
-            try:
-                result = read_result(attempt)
-            except Problem:
-                error = "invalid_result"
-            if result:
-                outcome = result["outcome"]
-            elif (
-                attempt["handed_off_at"]
-                if task["snapshot"]["target"]["platform"] == "bilibili"
-                else attempt["permission_at"]
-            ) is None:
-                outcome = "cancelled" if task["cancel_requested_at"] else "retryable"
+            if platform in ("bilibili", "fake"):
+                try:
+                    result = read_result(attempt, platform=platform)
+                except Problem:
+                    error = "invalid_result"
+                authorized = (
+                    attempt["handed_off_at"] if platform == "bilibili" else attempt["permission_at"]
+                )
+                if result:
+                    outcome = result["outcome"]
+                elif authorized is None:
+                    outcome = "cancelled" if task["cancel_requested_at"] else "retryable"
+                else:
+                    outcome = "uncertain"
             else:
-                outcome = "uncertain"
+                # 尚未接入正式执行协议的平台（如 P1 阶段 baidu）不落入 Fake 恢复路径
+                error = "platform_execution_not_implemented"
+                if proof == "no_execution_intent":
+                    outcome = "cancelled" if task["cancel_requested_at"] else "permanent"
+                else:
+                    outcome = "uncertain"
             self.store.finish(
                 original, outcome, proof=proof, result=result, error=error, recovery=True
             )
-            if outcome == "uncertain" and task["snapshot"]["target"]["platform"] == "bilibili":
+            if outcome == "uncertain" and platform == "bilibili":
                 from upload_platform.application.remote_queries import RemoteQueries
 
                 try:

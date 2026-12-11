@@ -82,7 +82,6 @@ def bilibili_api(config, tmp_path, work_factory, monkeypatch):
                 platform="bilibili",
                 reference="bilibili:42",
                 display_name="fixture",
-                status="ACTIVE",
                 concurrency_limit=3,
                 remote_user_id="42",
                 credential_reference="42-00000000-0000-0000-0000-000000000001.json",

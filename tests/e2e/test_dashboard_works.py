@@ -80,7 +80,8 @@ def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, 
                 json={"enabled": enabled},
                 headers={"Idempotency-Key": str(uuid4())},
             )
-            assert changed.status_code == 200 and changed.json()["status"] == "ACTIVE"
+            assert changed.status_code == 200 and changed.json()["enabled"] is enabled
+            assert "status" not in changed.json()
 
         set_account_enabled(False)
         open_form()

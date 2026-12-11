@@ -1,0 +1,690 @@
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import insert, select, update
+
+from conftest import save_manifest
+from upload_platform.adapters.baidu.config import BaiduEngineConfig
+from upload_platform.api.app import create_app
+from upload_platform.application.contracts import Empty, Registration, ScheduleRequest, Submission
+from upload_platform.application.service import Service
+from upload_platform.application.submissions import version
+from upload_platform.config import Config
+from upload_platform.domain.core import Problem, uid
+from upload_platform.infrastructure import database as db
+from upload_platform.scheduling.runtime import ScheduleService, Scheduler
+
+
+def _baidu_env(tmp_path: Path, clock):
+    exe = tmp_path / "baidu-upload-engine.exe"
+    exe.write_bytes(b"MZstub")
+    caps = tmp_path / "baidu-caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "engine_build_id": "bdu-0.1.0-p0",
+                "protocol_version": 1,
+                "fixture_mode": False,
+                "auth_routes": ["qr"],
+                "chunk_concurrency": 1,
+                "implemented_conflict_fail": True,
+                "implemented_zero_byte": True,
+                "implemented_empty_dir": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    baidu_cfg = BaiduEngineConfig(
+        executable=exe,
+        build_id="bdu-0.1.0-p0",
+        capabilities_file=caps,
+        state_root=tmp_path / "baidu-private",
+    )
+    cfg = Config(tmp_path / "core-runtime", baidu=baidu_cfg)
+    database = db.Database(cfg)
+    database.initialize()
+    baidu_account_id = uid()
+    with database.transaction() as conn:
+        conn.execute(
+            insert(db.accounts).values(
+                id=baidu_account_id,
+                platform="baidu",
+                reference="baidu:1516492853",
+                display_name="百度测试号",
+                concurrency_limit=1,
+                remote_user_id="1516492853",
+                credential_reference="1516492853-v1.json",
+            )
+        )
+    service = Service(database, clock)
+    return cfg, database, service, baidu_account_id
+
+
+def _post(api, route, body, key=None):
+    return api.post("/api/v1" + route, json=body, headers={"Idempotency-Key": key or uid()})
+
+
+def test_directory_only_batch_accepted_queried_and_cancelled_via_api(tmp_path, clock):
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        work_dir = tmp_path / "dir-only-work"
+        (work_dir / "空根" / "子空目录").mkdir(parents=True)
+        manifest = {
+            "version": 2,
+            "work": {"id": uid(), "ready": True, "title": "纯空目录批次"},
+            "assets": {"files": []},
+            "upload_units": [
+                {
+                    "id": "dirs_only",
+                    "mode": "file_set",
+                    "files": [],
+                    "directories": [
+                        {"id": "d_root", "relative_path": "空根"},
+                        {"id": "d_sub", "relative_path": "空根/子空目录"},
+                    ],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/备份", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        save_manifest(work_dir, manifest)
+        manifest_file = work_dir / "upload.yaml"
+        rev = version(manifest_file.read_bytes())
+
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            # Preview succeeds even with 0 files!
+            prev = api.post(
+                "/api/v1/submissions/preview",
+                json={"manifest_path": str(manifest_file), "asset_root": str(work_dir)},
+            )
+            assert prev.status_code == 200, prev.text
+
+            sub_key = uid()
+            sub = api.post(
+                "/api/v1/submissions",
+                headers={"Idempotency-Key": sub_key},
+                json={
+                    "manifest_path": str(manifest_file),
+                    "asset_root": str(work_dir),
+                    "expected_version": rev,
+                },
+            )
+            assert sub.status_code == 201, sub.text
+            receipt = sub.json()
+            assert receipt["task_ids"] == []
+            assert receipt["batch_id"]
+            assert len(receipt["directory_operation_ids"]) == 3
+
+            # GET /submissions/result & /submissions/status work for directory-only batches
+            res = api.get("/api/v1/submissions/result", headers={"Idempotency-Key": sub_key})
+            assert res.status_code == 200 and res.json() == receipt
+            st = api.get("/api/v1/submissions/status", headers={"Idempotency-Key": sub_key})
+            assert st.status_code == 200
+            assert st.json()["tasks"] == []
+            assert len(st.json()["directory_operations"]) == 3
+
+            # GET /batches/{batch_id} shows IN_PROGRESS and exact dependency statuses
+            batch = api.get(f"/api/v1/batches/{receipt['batch_id']}").json()
+            assert batch["status"] == "IN_PROGRESS"
+            assert batch["kind"] == "file_set"
+            dir_ops = batch["directory_operations"]
+            assert [(d["remote_path"], d["status"]) for d in dir_ops] == [
+                ("/备份", "QUEUED"),
+                ("/备份/空根", "WAITING_DEPENDENCY"),
+                ("/备份/空根/子空目录", "WAITING_DEPENDENCY"),
+            ]
+            assert dir_ops[1]["parent_operation_id"] == dir_ops[0]["id"]
+            assert dir_ops[2]["parent_operation_id"] == dir_ops[1]["id"]
+
+            # Stable engine_operations rows persisted for every directory operation
+            with database.read() as conn:
+                eng_ops = db.many(conn, select(db.engine_operations))
+            assert len(eng_ops) == 3
+            assert all(op["owner_kind"] == "directory_operation" for op in eng_ops)
+            assert all(op["remote_user_id"] == "1516492853" for op in eng_ops)
+
+            # Query single directory operation
+            d0 = api.get(f"/api/v1/directory-operations/{dir_ops[0]['id']}").json()
+            assert d0["remote_path"] == "/备份"
+            assert d0["engine_operation"]["id"]
+
+            # Cancel batch cancels all owned directory operations
+            cancelled = _post(api, f"/batches/{receipt['batch_id']}/cancel", {})
+            assert cancelled.status_code == 200, cancelled.text
+            after_batch = api.get(f"/api/v1/batches/{receipt['batch_id']}").json()
+            assert after_batch["status"] == "FINISHED_WITHOUT_SUCCESS"
+            assert all(d["status"] == "CANCELLED" for d in after_batch["directory_operations"])
+    finally:
+        database.close()
+
+
+def test_file_set_dependencies_and_single_file_cancel_keeps_shared_parent_dir(tmp_path, clock):
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        work_dir = tmp_path / "folder-work"
+        (work_dir / "项目A").mkdir(parents=True)
+        (work_dir / "项目A" / "说明.txt").write_bytes(b"hello")
+        (work_dir / "项目A" / "空文件.txt").write_bytes(b"")
+        manifest = {
+            "version": 2,
+            "work": {"id": uid(), "ready": True, "title": "文件夹上传"},
+            "assets": {
+                "files": [
+                    {"id": "f_notes", "path": "项目A/说明.txt"},
+                    {"id": "f_empty", "path": "项目A/空文件.txt"},
+                ]
+            },
+            "upload_units": [
+                {
+                    "id": "u_backup",
+                    "mode": "file_set",
+                    "files": [
+                        {"asset": "f_notes", "relative_path": "项目A/说明.txt"},
+                        {"asset": "f_empty", "relative_path": "项目A/空文件.txt"},
+                    ],
+                    "directories": [{"id": "d_a", "relative_path": "项目A"}],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/备份", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        service.registration(uid(), Registration(directory=str(work_dir), manifest=manifest))
+        _, submitted = service.submit(
+            manifest["work"]["id"],
+            uid(),
+            Submission(directory=str(work_dir), manifest=manifest),
+        )
+        assert not (work_dir / "upload.yaml").exists()
+        assert len(submitted["tasks"]) == 2
+        assert len(submitted["directory_operations"]) == 2
+
+        d_a = next(
+            d for d in submitted["directory_operations"] if d["remote_path"] == "/备份/项目A"
+        )
+        t_notes = next(t for t in submitted["tasks"] if t["snapshot"]["item_key"] == "f_notes")
+        t_empty = next(t for t in submitted["tasks"] if t["snapshot"]["item_key"] == "f_empty")
+        # File tasks depend on d_a and wait in WAITING_DEPENDENCY (zero slot deadlock!)
+        assert t_notes["status"] == "WAITING_DEPENDENCY"
+        assert t_empty["status"] == "WAITING_DEPENDENCY"
+        assert (
+            service.task(t_notes["task_id"])["parent_directory_operation_id"]
+            == d_a["directory_operation_id"]
+        )
+
+        # Cancel ONLY f_notes: sibling f_empty and shared parent dir d_a stay untouched!
+        _, cancel_res = service.cancel(t_notes["task_id"], uid(), Empty())
+        assert cancel_res["status"] == "CANCELLED"
+        assert service.task(t_empty["task_id"])["status"] == "WAITING_DEPENDENCY"
+        assert (
+            service.directory_operation(d_a["directory_operation_id"])["status"]
+            == "WAITING_DEPENDENCY"
+        )
+    finally:
+        database.close()
+
+
+def test_cross_batch_inflight_blocked_same_manifest_reused_and_terminal_readonly(tmp_path, clock):
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        work_dir = tmp_path / "a36-work"
+        (work_dir / "项目A").mkdir(parents=True)
+        (work_dir / "项目A" / "f1.txt").write_bytes(b"one")
+        (work_dir / "项目A" / "f2.txt").write_bytes(b"two")
+        work_id = uid()
+        manifest_b1 = {
+            "version": 2,
+            "work": {"id": work_id, "ready": True, "title": "批次测试"},
+            "assets": {"files": [{"id": "f1", "path": "项目A/f1.txt"}]},
+            "upload_units": [
+                {
+                    "id": "u1",
+                    "mode": "file_set",
+                    "files": [{"asset": "f1", "relative_path": "项目A/f1.txt"}],
+                    "directories": [{"id": "d_a", "relative_path": "项目A"}],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/备份", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        service.registration(uid(), Registration(directory=str(work_dir), manifest=manifest_b1))
+        _, b1 = service.submit(
+            work_id, uid(), Submission(directory=str(work_dir), manifest=manifest_b1)
+        )
+        b1_id = b1["batch_id"]
+
+        # 1. Ordinary replay with new Idempotency-Key and identical manifest reuses B1 even in-flight
+        _, replay_b1 = service.submit(
+            work_id, uid(), Submission(directory=str(work_dir), manifest=manifest_b1)
+        )
+        assert replay_b1["batch_id"] == b1_id
+        assert replay_b1["tasks"][0]["created"] is False
+        assert all(d["created"] is False for d in replay_b1["directory_operations"])
+
+        # 2. Edited manifest adding f2 while B1 items are still in-flight -> REJECTED 409 (zero half-batch!)
+        manifest_b2 = {
+            **manifest_b1,
+            "assets": {
+                "files": [
+                    {"id": "f1", "path": "项目A/f1.txt"},
+                    {"id": "f2", "path": "项目A/f2.txt"},
+                ]
+            },
+            "upload_units": [
+                {
+                    **manifest_b1["upload_units"][0],
+                    "files": [
+                        {"asset": "f1", "relative_path": "项目A/f1.txt"},
+                        {"asset": "f2", "relative_path": "项目A/f2.txt"},
+                    ],
+                }
+            ],
+        }
+        with pytest.raises(Problem) as blocked:
+            service.submit(
+                work_id, uid(), Submission(directory=str(work_dir), manifest=manifest_b2)
+            )
+        assert blocked.value.status == 409
+        assert blocked.value.code == "batch_reuse_inflight_blocked"
+        with database.read() as conn:
+            assert len(db.many(conn, select(db.submission_batches))) == 1
+            assert len(db.many(conn, select(db.tasks))) == 1
+
+        # 3. Mark all B1 items SUCCEEDED (definite terminal), then submit B2 -> succeeds!
+        with database.transaction() as conn:
+            conn.execute(
+                update(db.directory_operations).values(status="SUCCEEDED", result_source="created")
+            )
+            conn.execute(update(db.tasks).values(status="SUCCEEDED"))
+
+        _, b2 = service.submit(
+            work_id, uid(), Submission(directory=str(work_dir), manifest=manifest_b2)
+        )
+        b2_id = b2["batch_id"]
+        assert b2_id != b1_id
+        detail_b2 = service.batch(b2_id)
+        ownership_by_item = {
+            (m["member_kind"], m["task_id"] or m["directory_operation_id"]): m["ownership"]
+            for m in detail_b2["members"]
+        }
+        f1_task_id = b1["tasks"][0]["task_id"]
+        f2_task = next(t for t in b2["tasks"] if t["snapshot"]["item_key"] == "f2")
+        assert ownership_by_item[("task", f1_task_id)] == "referenced_terminal"
+        assert ownership_by_item[("task", f2_task["task_id"])] == "owned"
+        # Parent directory is already SUCCEEDED -> new file task f2 starts directly in QUEUED!
+        assert f2_task["status"] == "QUEUED"
+
+        # 4. Cancelling B2 cancels ONLY owned f2; referenced_terminal f1 & B1 remain SUCCEEDED!
+        service.cancel_batch(b2_id, uid(), Empty())
+        assert service.task(f2_task["task_id"])["status"] == "CANCELLED"
+        assert service.task(f1_task_id)["status"] == "SUCCEEDED"
+        assert service.batch(b1_id)["status"] == "SUCCEEDED"
+    finally:
+        database.close()
+
+
+def test_scheduled_dispatch_records_directory_only_file_set_batch(tmp_path, clock):
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        parent = tmp_path / "watch-parent"
+        work_dir = parent / "work-dir-only"
+        (work_dir / "纯空目录").mkdir(parents=True)
+        manifest = {
+            "version": 2,
+            "work": {"id": uid(), "ready": True, "title": "定时空目录"},
+            "assets": {"files": []},
+            "upload_units": [
+                {
+                    "id": "u_sched",
+                    "mode": "file_set",
+                    "files": [],
+                    "directories": [{"id": "d1", "relative_path": "纯空目录"}],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/定时备份", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        save_manifest(work_dir, manifest)
+        sched_svc = ScheduleService(service)
+        _, created = sched_svc.create(
+            uid(),
+            ScheduleRequest(
+                parent_directory=str(parent),
+                kind="daily",
+                local_time="08:00:00",
+                timezone="UTC",
+            ),
+        )
+        # Advance clock past next_fire_at
+        clock.value = created["next_fire_at"] + 1
+        scheduler = Scheduler(service, "worker-sched")
+        run = scheduler.tick()
+        assert run is not None
+        detail = sched_svc.run_detail(run["id"])
+        assert detail["status"] == "COMPLETED"
+        assert detail["works"][0]["status"] == "DISPATCHED"
+        assert detail["tasks"] == []
+        assert len(detail["directory_operations"]) == 2
+        assert detail["summary"]["created_directory_operations"] == 2
+    finally:
+        database.close()
+
+
+def test_file_set_resubmit_preserves_parent_dir_cancel_skips_terminal_and_dir_resolve_events(
+    tmp_path, clock
+):
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        work_dir = tmp_path / "resubmit-dir-work"
+        (work_dir / "项目A").mkdir(parents=True)
+        (work_dir / "项目A" / "a.txt").write_bytes(b"aaa")
+        work_id = uid()
+        manifest = {
+            "version": 2,
+            "work": {"id": work_id, "ready": True, "title": "重提与人工处置"},
+            "assets": {"files": [{"id": "f_a", "path": "项目A/a.txt"}]},
+            "upload_units": [
+                {
+                    "id": "u1",
+                    "mode": "file_set",
+                    "files": [{"asset": "f_a", "relative_path": "项目A/a.txt"}],
+                    "directories": [{"id": "d_a", "relative_path": "项目A"}],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/备份", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        save_manifest(work_dir, manifest)
+        manifest_file = work_dir / "upload.yaml"
+        rev = version(manifest_file.read_bytes())
+
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            # Verify OpenAPI has concrete non-empty schemas on all batch/directory routes
+            openapi = api.get("/openapi.json").json()
+            for route, method in [
+                ("/api/v1/batches/{batch_id}", "get"),
+                ("/api/v1/batches/{batch_id}/cancel", "post"),
+                ("/api/v1/directory-operations/{operation_id}", "get"),
+                ("/api/v1/directory-operations/{operation_id}/cancel", "post"),
+                ("/api/v1/directory-operations/{operation_id}/resubmit", "post"),
+                ("/api/v1/directory-operations/{operation_id}/resolve", "post"),
+                ("/api/v1/directory-operations/{operation_id}/events", "get"),
+            ]:
+                ok_status = "201" if route.endswith("/resubmit") else "200"
+                schema = openapi["paths"][route][method]["responses"][ok_status]["content"][
+                    "application/json"
+                ]["schema"]
+                assert schema and "$ref" in schema, (route, method, schema)
+
+            # Submit via unified submissions and check owned/referenced breakdown
+            sub = api.post(
+                "/api/v1/submissions",
+                headers={"Idempotency-Key": uid()},
+                json={
+                    "manifest_path": str(manifest_file),
+                    "asset_root": str(work_dir),
+                    "expected_version": rev,
+                },
+            )
+            assert sub.status_code == 201, sub.text
+            rc = sub.json()
+            assert rc["owned_task_ids"] == rc["task_ids"]
+            assert rc["referenced_task_ids"] == []
+            assert rc["owned_directory_operation_ids"] == rc["directory_operation_ids"]
+            assert rc["referenced_directory_operation_ids"] == []
+
+            # Same-manifest ordinary replay keeps original batch's owned breakdown intact
+            replay = api.post(
+                "/api/v1/submissions",
+                headers={"Idempotency-Key": uid()},
+                json={
+                    "manifest_path": str(manifest_file),
+                    "asset_root": str(work_dir),
+                    "expected_version": rev,
+                },
+            )
+            assert replay.status_code == 201, replay.text
+            assert replay.json()["batch_id"] == rc["batch_id"]
+            assert replay.json()["owned_task_ids"] == rc["owned_task_ids"]
+            assert replay.json()["referenced_task_ids"] == []
+
+            # Service.preview(work_id) enriches expanded_directories
+            preview = service.preview(work_id)
+            assert len(preview["expanded_directories"]) == 2
+            assert all(
+                d["submission_action"] == "reuse_current" and d["existing_directory_operation"]
+                for d in preview["expanded_directories"]
+            )
+
+            batch = api.get(f"/api/v1/batches/{rc['batch_id']}").json()
+            d_root = next(d for d in batch["directory_operations"] if d["remote_path"] == "/备份")
+            d_a = next(
+                d for d in batch["directory_operations"] if d["remote_path"] == "/备份/项目A"
+            )
+            t_a_id = rc["task_ids"][0]
+
+            # Mark d_root SUCCEEDED and d_a FAILED, task BLOCKED
+            with database.transaction() as conn:
+                conn.execute(
+                    update(db.directory_operations)
+                    .where(db.directory_operations.c.id == d_root["id"])
+                    .values(status="SUCCEEDED", result_source="created")
+                )
+                conn.execute(
+                    update(db.directory_operations)
+                    .where(db.directory_operations.c.id == d_a["id"])
+                    .values(status="FAILED")
+                )
+                conn.execute(
+                    update(db.tasks).where(db.tasks.c.id == t_a_id).values(status="BLOCKED")
+                )
+
+            # 1. cancel_batch must NOT report already-terminal directory operations as cancelled!
+            cb = _post(api, f"/batches/{rc['batch_id']}/cancel", {})
+            assert cb.status_code == 200, cb.text
+            assert cb.json()["cancelled_directory_operation_ids"] == []
+            assert cb.json()["cancelled_task_ids"] == []
+
+            # 2. Resubmitting file task while parent d_a is FAILED keeps parent link and stays BLOCKED!
+            resub_blocked = _post(api, f"/tasks/{t_a_id}/resubmit", {})
+            assert resub_blocked.status_code == 201, resub_blocked.text
+            t_a_r2 = resub_blocked.json()["tasks"][0]
+            assert t_a_r2["status"] == "BLOCKED"
+            t_a_r2_detail = api.get(f"/api/v1/tasks/{t_a_r2['task_id']}").json()
+            assert t_a_r2_detail["parent_directory_operation_id"] == d_a["id"]
+
+            # 3. Single-task resubmit batch must NOT be reused as a full-manifest ordinary batch!
+            # Since t_a_r2 is BLOCKED (DEFINITE) and d_a is FAILED (DEFINITE), submitting full manifest
+            # creates a new batch referencing current terminal items instead of reusing the 1-task batch!
+            after_resub = api.post(
+                "/api/v1/submissions",
+                headers={"Idempotency-Key": uid()},
+                json={
+                    "manifest_path": str(manifest_file),
+                    "asset_root": str(work_dir),
+                    "expected_version": rev,
+                },
+            )
+            assert after_resub.status_code == 201, after_resub.text
+            assert after_resub.json()["batch_id"] != resub_blocked.json()["batch_id"]
+            assert after_resub.json()["batch_id"] != rc["batch_id"]
+
+            # 4. Resubmit failed directory d_a -> new round 2 starts QUEUED (since d_root SUCCEEDED)
+            d_resub = _post(api, f"/directory-operations/{d_a['id']}/resubmit", {})
+            assert d_resub.status_code == 201, d_resub.text
+            d_a_r2_id = d_resub.json()["directory_operation_id"]
+            assert d_resub.json()["submission_round"] == 2
+            assert d_resub.json()["status"] == "QUEUED"
+
+            # 5. Simulate d_a_r2 entering UNCERTAIN with an exit-confirmed directory_attempt,
+            #    then manually resolve to SUCCEEDED -> result_source='manual' and event logged!
+            dir_att_id = uid()
+            worker_id = uid()
+            with database.transaction() as conn:
+                conn.execute(
+                    insert(db.workers).values(
+                        id=worker_id, boot_id="boot", pid=9, heartbeat_at=clock(), status="RUNNING"
+                    )
+                )
+                conn.execute(
+                    insert(db.directory_attempts).values(
+                        id=dir_att_id,
+                        operation_id=d_a_r2_id,
+                        attempt_number=1,
+                        worker_id=worker_id,
+                        status="UNCERTAIN",
+                        phase="finished",
+                        execution_id=uid(),
+                        fence=1,
+                        execution={},
+                        exit_confirmed=True,
+                        host_sequence=1,
+                        recovery_generation=0,
+                        started_at=clock(),
+                        heartbeat_at=clock(),
+                        ended_at=clock(),
+                    )
+                )
+                conn.execute(
+                    update(db.directory_operations)
+                    .where(db.directory_operations.c.id == d_a_r2_id)
+                    .values(status="UNCERTAIN", current_attempt_id=dir_att_id, version=2)
+                )
+            resolved = _post(
+                api,
+                f"/directory-operations/{d_a_r2_id}/resolve",
+                {
+                    "conclusion": "succeeded",
+                    "reason": "网盘确认目录已创建",
+                    "evidence_refs": ["baidu://fs_id/642509813012511"],
+                    "expected_version": 2,
+                },
+            )
+            assert resolved.status_code == 200, resolved.text
+            assert resolved.json()["status"] == "SUCCEEDED"
+            d_a_r2_detail = api.get(f"/api/v1/directory-operations/{d_a_r2_id}").json()
+            assert d_a_r2_detail["result_source"] == "manual"
+            ev_page = api.get(f"/api/v1/directory-operations/{d_a_r2_id}/events").json()
+            assert any(e["type"] == "directory_operation.resolved" for e in ev_page["items"])
+
+            # 6. Now resubmit file task again -> binds to d_a_r2 (SUCCEEDED) and starts in QUEUED!
+            resub_ok = _post(api, f"/tasks/{t_a_r2['task_id']}/resubmit", {})
+            assert resub_ok.status_code == 201, resub_ok.text
+            t_a_r3 = resub_ok.json()["tasks"][0]
+            assert t_a_r3["status"] == "QUEUED"
+            t_a_r3_detail = api.get(f"/api/v1/tasks/{t_a_r3['task_id']}").json()
+            assert t_a_r3_detail["parent_directory_operation_id"] == d_a_r2_id
+    finally:
+        database.close()
+
+
+def test_execution_store_and_read_result_never_fall_back_to_fake_for_baidu(tmp_path, clock):
+    from upload_platform.execution.leases import ExecutionStore
+    from upload_platform.execution.runtime import read_result
+
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    try:
+        work_dir = tmp_path / "exec-guard"
+        work_dir.mkdir()
+        (work_dir / "file.txt").write_bytes(b"hello")
+        manifest = {
+            "version": 2,
+            "work": {"id": uid(), "ready": True, "title": "执行兜底拦截"},
+            "assets": {"files": [{"id": "f1", "path": "file.txt"}]},
+            "upload_units": [
+                {
+                    "id": "u1",
+                    "mode": "file_set",
+                    "files": [{"asset": "f1", "relative_path": "file.txt"}],
+                    "directories": [],
+                    "targets": [
+                        {
+                            "platform": "baidu",
+                            "account": "baidu:1516492853",
+                            "enabled": True,
+                            "options": {"remote_directory": "/", "conflict_policy": "fail"},
+                        }
+                    ],
+                }
+            ],
+        }
+        service.registration(uid(), Registration(directory=str(work_dir), manifest=manifest))
+        _, submitted = service.submit(
+            manifest["work"]["id"],
+            uid(),
+            Submission(directory=str(work_dir), manifest=manifest),
+        )
+        assert submitted["tasks"][0]["status"] == "QUEUED"
+
+        store = ExecutionStore(database, clock=clock)
+        store.register()
+        attempt = store.claim()
+        assert attempt is not None
+
+        # Attempting to finish a Baidu task with Fake HostResult or succeeded MUST be rejected!
+        with pytest.raises(Problem) as exc:
+            store.finish(
+                attempt,
+                "succeeded",
+                proof="job_empty_and_host_exited",
+                result={"outcome": "succeeded", "receipt": {"fake": True}},
+            )
+        assert exc.value.code == "platform_execution_not_implemented"
+
+        # Clean permanent finish (no_execution_intent) succeeds without writing any fake receipt
+        store.finish(
+            attempt,
+            "permanent",
+            proof="no_execution_intent",
+            error="platform_execution_not_implemented",
+        )
+        assert service.task(submitted["tasks"][0]["task_id"])["status"] == "FAILED"
+        assert service.task(submitted["tasks"][0]["task_id"])["receipt"] is None
+
+        # read_result refuses unknown/baidu adapter instead of parsing as Fake HostResult
+        fake_res_file = tmp_path / "res.json"
+        fake_res_file.write_text("{}", encoding="utf-8")
+        with pytest.raises(Problem) as rr_exc:
+            read_result({"execution": {"adapter": "baidu", "result_path": str(fake_res_file)}})
+        assert rr_exc.value.code == "unsupported_platform"
+    finally:
+        database.close()

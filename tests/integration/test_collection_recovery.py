@@ -265,7 +265,6 @@ def test_unresolved_creation_in_another_account(real_bilibili, bilibili_work, or
                 reference="bilibili:43",
                 platform="bilibili",
                 display_name="另一账号",
-                status="ACTIVE",
                 concurrency_limit=1,
                 remote_user_id="43",
                 credential_reference="fixture:other",

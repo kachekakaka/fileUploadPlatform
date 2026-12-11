@@ -279,9 +279,16 @@ def live_process(record):
 
 
 class Portable:
-    def __init__(self, bundle, home):
+    def __init__(self, bundle, home, *, api_url=ADDRESS):
+        from urllib.parse import urlsplit
+
         self.bundle = bundle.resolve(strict=True)
         self.home = stable_directory(home, exists=False)
+        parsed = urlsplit(api_url)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port:
+            fail(f"便携服务地址必须为 http://127.0.0.1:<端口>\n{api_url}")
+        self.api_url = f"http://127.0.0.1:{parsed.port}"
+        self.api_port = parsed.port
         self.opener = build_opener(ProxyHandler({}))
 
     @classmethod
@@ -337,7 +344,7 @@ class Portable:
         return self.home / f"{token}.stop"
 
     def diagnostics(self, route):
-        with self.opener.open(ADDRESS + "/api/v1/" + route, timeout=2) as response:
+        with self.opener.open(self.api_url + "/api/v1/" + route, timeout=2) as response:
             return json.load(response)
 
     def health(self, deployment):
@@ -346,7 +353,7 @@ class Portable:
         except (URLError, OSError, ValueError):
             return None
         if value.get("deployment_id") != deployment:
-            fail("本机 8765 端口由其他部署使用")
+            fail(f"本机 {self.api_port} 端口由其他部署使用")
         return value if value.get("api") == value.get("database") == "ready" else None
 
     def wait(self, status, child, label):
@@ -388,6 +395,8 @@ class Portable:
                         deployment,
                         "--token",
                         token,
+                        "--api-url",
+                        self.api_url,
                     ],
                     cwd=self.bundle,
                     env=env,
@@ -428,7 +437,7 @@ class Portable:
                 if record and self.marker(record["token"]).exists():
                     fail("上传平台正在退出，请稍后再启动")
             if server is None:
-                check_port()
+                check_port(self.api_port)
             if deployment is None:
                 staged = data / INITIAL_CORE
                 database = Database(Config(staged))
@@ -451,7 +460,7 @@ class Portable:
                         "allow_self_only": True,
                     },
                 )
-            env = process_env(self.bundle, data)
+            env = process_env(self.bundle, data, api_url=self.api_url)
             before = activity_count(db_file)
             owned = []
             try:
@@ -529,7 +538,7 @@ class Portable:
                     with exclusive(lock):
                         pass
             if server is None:
-                check_port()
+                check_port(self.api_port)
             for record in (worker, server):
                 if record:
                     self.marker(record["token"]).touch()
@@ -541,13 +550,13 @@ class Portable:
             }
 
 
-def check_port():
+def check_port(port=8765):
     try:
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            probe.bind(("127.0.0.1", 8765))
+            probe.bind(("127.0.0.1", port))
     except OSError as exc:
-        raise Problem("portable_port", "本机 8765 端口已被占用，请检查正在运行的程序") from exc
+        raise Problem("portable_port", f"本机 {port} 端口已被占用，请检查正在运行的程序") from exc
 
 
 def is_deployment_id(value):
@@ -581,14 +590,14 @@ def activity_count(file):
         )
 
 
-def process_env(bundle, data):
+def process_env(bundle, data, *, api_url=ADDRESS):
     return {
         **{
             key: value
             for key, value in os.environ.items()
             if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "PYTHON"))
         },
-        "UPLOAD_PLATFORM_API_URL": ADDRESS,
+        "UPLOAD_PLATFORM_API_URL": api_url,
         "UPLOAD_PLATFORM_DATA_DIR": str(data / "core"),
         "UPLOAD_PLATFORM_DASHBOARD_DIR": str(bundle / "dashboard"),
         "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(data / "engine.json"),
@@ -699,11 +708,14 @@ def serve_api(config, database, stop):
             with guard:
                 writes -= 1
 
+    from urllib.parse import urlsplit
+
+    port = urlsplit(config.api_url).port or 8765
     server = uvicorn.Server(
         uvicorn.Config(
             managed_app,
             host="127.0.0.1",
-            port=8765,
+            port=port,
             proxy_headers=False,
             access_log=False,
             lifespan="on",
@@ -746,6 +758,7 @@ def main():
     parser.add_argument("--role", choices=ROLES)
     parser.add_argument("--deployment")
     parser.add_argument("--token")
+    parser.add_argument("--api-url", default=ADDRESS)
     args = parser.parse_args()
     try:
         if args.inspect_engine is not None and args.build_id:
@@ -757,7 +770,12 @@ def main():
             and is_deployment_id(args.deployment)
             and (args.token and re.fullmatch(r"[0-9a-f]{32}", args.token))
         ):
-            serve(Portable(args.bundle, args.home), args.role, args.deployment, args.token)
+            serve(
+                Portable(args.bundle, args.home, api_url=args.api_url),
+                args.role,
+                args.deployment,
+                args.token,
+            )
         else:
             parser.error("supply the engine or managed role arguments")
     except Problem as exc:

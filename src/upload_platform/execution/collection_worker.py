@@ -184,7 +184,6 @@ class CollectionWorker:
                 return False
             if (
                 not account["enabled"]
-                or account["status"] != "ACTIVE"
                 or db.one(
                     conn,
                     select(db.account_blocks.c.id).where(

@@ -40,7 +40,6 @@ def test_new_database_identity_unique_and_concurrency_bounded(database):
         platform="bilibili",
         reference="bilibili:42",
         display_name="first",
-        status="ACTIVE",
         remote_user_id="42",
         credential_reference="42-version.json",
         concurrency_limit=3,

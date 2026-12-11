@@ -1,12 +1,15 @@
+from hashlib import blake2b
 import json
 from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import select, insert, update
 
+from upload_platform.adapters.registry import get_platform
 from upload_platform.application.contracts import (
     Registration,
     CollectionRetry,
+    DirectoryResolutionRequest,
     Manifest,
     Submission,
     ResolutionRequest,
@@ -72,6 +75,45 @@ def task_state(conn, task, state, at, *, payload=None, **changes):
         at=at,
     )
     return {**task, **values}
+
+
+def directory_state(conn, operation, state, at, *, payload=None, **changes):
+    transition(operation["status"], state, directory=True)
+    values = {"status": state, "version": operation["version"] + 1, "updated_at": at, **changes}
+    if state in TERMINAL:
+        values["completed_at"] = at
+    result = conn.execute(
+        update(db.directory_operations)
+        .where(
+            db.directory_operations.c.id == operation["id"],
+            db.directory_operations.c.version == operation["version"],
+        )
+        .values(**values)
+    )
+    if result.rowcount != 1:
+        raise Problem("version_conflict", "目录操作版本已经改变", 409)
+    db.add_event(
+        conn,
+        operation["id"],
+        "directory_operation." + state.lower(),
+        payload,
+        directory_operation_id=operation["id"],
+        directory_attempt_id=values.get("current_attempt_id", operation["current_attempt_id"]),
+        at=at,
+    )
+    return {**operation, **values}
+
+
+def _dependency_initial_state(parent_status: str | None) -> tuple[str, str | None]:
+    if parent_status is None or parent_status == "SUCCEEDED":
+        return "QUEUED", None
+    if parent_status in ("FAILED", "UNCERTAIN", "CANCELLED", "EXPIRED", "BLOCKED"):
+        return "BLOCKED", f"parent_directory_{parent_status.lower()}"
+    return "WAITING_DEPENDENCY", None
+
+
+def _input_digest(frozen_input: dict) -> str:
+    return blake2b(canonical(frozen_input).encode("utf-8"), digest_size=32).hexdigest()
 
 
 class Service:
@@ -141,6 +183,12 @@ class Service:
         for unit in prepared["manifest"]["upload_units"]:
             seen = set()
             for target in unit["targets"]:
+                spec = get_platform(target["platform"])
+                if unit["mode"] not in spec.allowed_modes:
+                    raise Problem(
+                        "invalid_manifest",
+                        f"平台 {spec.id} 不支持单元模式 {unit['mode']}",
+                    )
                 account = next(
                     (
                         a
@@ -150,7 +198,7 @@ class Service:
                     ),
                     None,
                 )
-                if account is None or (target["enabled"] and account["status"] != "ACTIVE"):
+                if account is None:
                     raise Problem("invalid_account", "目标账号不存在或不可用")
                 identity = (target["platform"], account["id"])
                 if target["enabled"] and identity in seen:
@@ -160,14 +208,14 @@ class Service:
                 target["account_id"] = account["id"]
                 if target["enabled"] and not account["enabled"]:
                     raise Problem("invalid_account", "目标账号已手动停用", 409)
-                if target["platform"] == "bilibili":
-                    target["expected_mid"] = account["remote_user_id"]
+                spec.bind_account(account, target)
         # Expanded targets refer to the same objects in the normalized manifest.
-        from upload_platform.adapters.bilibili.mapping import validate_item
-
         for item in prepared["expanded"]:
-            if item["target"]["platform"] == "bilibili":
-                validate_item(item, self.database.config.bilibili)
+            get_platform(item["target"]["platform"]).validate_item(item, self.database.config)
+        for dir_item in prepared.get("expanded_directories", []):
+            get_platform(dir_item["target"]["platform"]).validate_directory(
+                dir_item, self.database.config
+            )
         return prepared
 
     @staticmethod
@@ -177,6 +225,7 @@ class Service:
             for target in unit["targets"]:
                 target.pop("account_id", None)
                 target.pop("expected_mid", None)
+                target.pop("expected_uid", None)
                 target.pop("engine_build_id", None)
         return public
 
@@ -228,10 +277,10 @@ class Service:
         for unit in manifest["upload_units"]:
             for target in unit["targets"]:
                 account = db.get(conn, db.accounts, target["account_id"])
-                bilibili = target["platform"] == "bilibili"
-                mid_changed = bilibili and target["expected_mid"] != account["remote_user_id"]
-                unavailable = account["status"] != "ACTIVE" or not account["enabled"]
-                if mid_changed or (target["enabled"] and unavailable):
+                spec = get_platform(target["platform"])
+                id_changed = not spec.check_account_unchanged(account, target)
+                unavailable = not account["enabled"]
+                if id_changed or (target["enabled"] and unavailable):
                     raise Problem("invalid_account", "目标账号已停用", 409)
         if not keep_registration:
             db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
@@ -263,10 +312,18 @@ class Service:
                     snapshot=unit,
                 )
             )
-            for position, video in enumerate(unit["videos"]):
+            unit_asset_ids = (
+                [entry["asset"] for entry in unit["files"]]
+                if unit["mode"] == "file_set"
+                else unit["videos"]
+            )
+            for position, asset_logical_id in enumerate(unit_asset_ids):
                 conn.execute(
                     insert(db.unit_assets).values(
-                        id=uid(), unit_id=unit_id, asset_id=asset_ids[video], position=position
+                        id=uid(),
+                        unit_id=unit_id,
+                        asset_id=asset_ids[asset_logical_id],
+                        position=position,
                     )
                 )
             for target in unit["targets"]:
@@ -306,11 +363,188 @@ class Service:
             conn, select(db.ledgers).where(*[db.ledgers.c[k] == v for k, v in identity.items()])
         )
 
-    def create_task(self, conn, item, ledger, prepared, saved, execution, previous=None):
+    @staticmethod
+    def directory_identity(work_id, item):
+        return {
+            "work_id": work_id,
+            "unit_logical_id": item["unit_id"],
+            "directory_logical_id": item["directory_logical_id"],
+            "platform": item["target"]["platform"],
+            "account_id": item["target"]["account_id"],
+        }
+
+    def directory_ledger(self, conn, identity):
+        return db.one(
+            conn,
+            select(db.directory_ledgers).where(
+                *[db.directory_ledgers.c[k] == v for k, v in identity.items()]
+            ),
+        )
+
+    def _record_engine_operation(
+        self,
+        conn,
+        *,
+        platform: str,
+        owner_kind: str,
+        owner_id: str,
+        submission_round: int,
+        account_id: str,
+        remote_user_id: str,
+        frozen_input: dict,
+        engine_build_id: str | None,
+        at: float,
+    ) -> str:
+        op_id = uid()
+        conn.execute(
+            insert(db.engine_operations).values(
+                id=op_id,
+                platform=platform,
+                owner_kind=owner_kind,
+                task_id=owner_id if owner_kind == "task" else None,
+                directory_operation_id=owner_id if owner_kind == "directory_operation" else None,
+                submission_round=submission_round,
+                account_id=account_id,
+                remote_user_id=remote_user_id,
+                input_digest=_input_digest(frozen_input),
+                frozen_input=frozen_input,
+                engine_build_id=engine_build_id,
+                created_at=at,
+                updated_at=at,
+            )
+        )
+        return op_id
+
+    def create_directory_operation(
+        self,
+        conn,
+        item,
+        ledger,
+        prepared,
+        saved,
+        execution,
+        *,
+        parent_operation_id=None,
+        parent_status=None,
+        previous=None,
+    ):
+        at, op_id = self.clock(), uid()
+        planned = (
+            timestamp(execution.scheduled_at) if execution.execution_type == "scheduled" else at
+        )
+        initial_status, blocked_reason = _dependency_initial_state(parent_status)
+        snapshot = {**item, "root_id": saved["root_id"], "directory": prepared["directory"]}
+        if prepared.get("config_version"):
+            snapshot.update(
+                manifest=self.public_manifest(prepared["manifest"]),
+                manifest_path=prepared["manifest_path"],
+                config_version=prepared["config_version"],
+                source=prepared.get("source"),
+            )
+        account_id = item["target"]["account_id"]
+        submission_round = ledger["round"] + 1
+        values = dict(
+            id=op_id,
+            work_id=ledger["work_id"],
+            unit_id=saved["unit_ids"][item["unit_id"]],
+            target_id=saved["target_ids"][
+                (item["unit_id"], item["target"]["platform"], account_id)
+            ],
+            ledger_id=ledger["id"],
+            account_id=account_id,
+            parent_operation_id=parent_operation_id,
+            previous_operation_id=previous,
+            submission_round=submission_round,
+            logical_id=item["directory_logical_id"],
+            remote_path=item["remote_path"],
+            status=initial_status,
+            result_source=None,
+            remote_fs_id=None,
+            blocked_reason=blocked_reason,
+            version=1,
+            snapshot=snapshot,
+            execution_type=execution.execution_type,
+            scheduled_at=planned,
+            max_lateness_seconds=execution.max_lateness_seconds,
+            retry_policy=execution.retry_policy.model_dump(),
+            attempt_count=0,
+            next_attempt_at=planned,
+            fence=0,
+            created_at=at,
+            updated_at=at,
+            completed_at=at if initial_status in TERMINAL else None,
+        )
+        conn.execute(insert(db.directory_operations).values(**values))
+        conn.execute(
+            update(db.directory_ledgers)
+            .where(db.directory_ledgers.c.id == ledger["id"])
+            .values(current_operation_id=op_id, round=submission_round)
+        )
+        remote_user_id = item["target"].get("expected_uid") or ""
+        frozen_input = {
+            "owner_kind": "directory_operation",
+            "directory_operation_id": op_id,
+            "submission_round": submission_round,
+            "platform": item["target"]["platform"],
+            "account_id": account_id,
+            "owner_uid": remote_user_id,
+            "remote_path": item["remote_path"],
+            "conflict_policy": item["target"]["options"]["conflict_policy"],
+        }
+        engine_op_id = self._record_engine_operation(
+            conn,
+            platform=item["target"]["platform"],
+            owner_kind="directory_operation",
+            owner_id=op_id,
+            submission_round=submission_round,
+            account_id=account_id,
+            remote_user_id=remote_user_id,
+            frozen_input=frozen_input,
+            engine_build_id=item["target"].get("engine_build_id"),
+            at=at,
+        )
+        db.add_event(
+            conn,
+            op_id,
+            "directory_operation." + initial_status.lower(),
+            {
+                "submission_round": submission_round,
+                "parent_operation_id": parent_operation_id,
+                "blocked_reason": blocked_reason,
+                "engine_operation_id": engine_op_id,
+            },
+            directory_operation_id=op_id,
+            at=at,
+        )
+        return {
+            "directory_operation_id": op_id,
+            "logical_id": item["directory_logical_id"],
+            "remote_path": item["remote_path"],
+            "parent_operation_id": parent_operation_id,
+            "submission_round": submission_round,
+            "created": True,
+            "status": initial_status,
+            "engine_operation_id": engine_op_id,
+        }
+
+    def create_task(
+        self,
+        conn,
+        item,
+        ledger,
+        prepared,
+        saved,
+        execution,
+        previous=None,
+        *,
+        parent_directory_operation_id=None,
+        parent_directory_status=None,
+    ):
         at, task_id = self.clock(), uid()
         planned = (
             timestamp(execution.scheduled_at) if execution.execution_type == "scheduled" else at
         )
+        initial_status, blocked_reason = _dependency_initial_state(parent_directory_status)
         snapshot = {**item, "root_id": saved["root_id"], "directory": prepared["directory"]}
         if prepared.get("config_version"):
             snapshot.update(
@@ -323,6 +557,8 @@ class Service:
             {**ref, "relative_path": prepared["assets"][ref["asset_id"]]["relative_path"]}
             for ref in item["assets"]
         ]
+        if blocked_reason:
+            snapshot["blocked_reason"] = blocked_reason
         account_id = item["target"]["account_id"]
         values = dict(
             id=task_id,
@@ -334,8 +570,9 @@ class Service:
             ledger_id=ledger["id"],
             account_id=account_id,
             previous_task_id=previous,
+            parent_directory_operation_id=parent_directory_operation_id,
             submission_round=ledger["round"] + 1,
-            status="QUEUED",
+            status=initial_status,
             version=1,
             snapshot=snapshot,
             execution_type=execution.execution_type,
@@ -347,6 +584,7 @@ class Service:
             fence=0,
             created_at=at,
             updated_at=at,
+            completed_at=at if initial_status in TERMINAL else None,
         )
         conn.execute(insert(db.tasks).values(**values))
         for position, ref in enumerate(item["assets"]):
@@ -365,11 +603,47 @@ class Service:
             .where(db.ledgers.c.id == ledger["id"])
             .values(current_task_id=task_id, round=values["submission_round"])
         )
+        if item["target"]["platform"] == "baidu":
+            remote_user_id = item["target"].get("expected_uid") or ""
+            asset_rel = snapshot["assets"][0]["relative_path"]
+            frozen_input = {
+                "owner_kind": "task",
+                "task_id": task_id,
+                "submission_round": values["submission_round"],
+                "platform": "baidu",
+                "account_id": account_id,
+                "owner_uid": remote_user_id,
+                "directory": prepared["directory"],
+                "local_relative_path": asset_rel,
+                "remote_path": item["remote_path"],
+                "conflict_policy": item["target"]["options"]["conflict_policy"],
+            }
+            self._record_engine_operation(
+                conn,
+                platform="baidu",
+                owner_kind="task",
+                owner_id=task_id,
+                submission_round=values["submission_round"],
+                account_id=account_id,
+                remote_user_id=remote_user_id,
+                frozen_input=frozen_input,
+                engine_build_id=item["target"].get("engine_build_id"),
+                at=at,
+            )
         db.add_event(
             conn,
             task_id,
-            "task.queued",
-            {"submission_round": values["submission_round"], "previous_task_id": previous},
+            "task." + initial_status.lower(),
+            {
+                "submission_round": values["submission_round"],
+                "previous_task_id": previous,
+                **(
+                    {"parent_directory_operation_id": parent_directory_operation_id}
+                    if parent_directory_operation_id
+                    else {}
+                ),
+                **({"blocked_reason": blocked_reason} if blocked_reason else {}),
+            },
             task_id=task_id,
             at=at,
         )
@@ -378,15 +652,62 @@ class Service:
             "task_id": task_id,
             "submission_round": values["submission_round"],
             "created": True,
-            "status": "QUEUED",
+            "status": initial_status,
             "snapshot": snapshot,
             "previous_task_id": previous,
         }
 
+    def _find_reusable_batch(
+        self,
+        conn,
+        work_id,
+        root_id,
+        config_version,
+        public_manifest,
+        execution_type,
+        expected_members,
+    ):
+        existing_batches = db.many(
+            conn,
+            select(db.submission_batches)
+            .where(
+                db.submission_batches.c.work_id == work_id,
+                db.submission_batches.c.root_id == root_id,
+                db.submission_batches.c.execution_type == execution_type,
+            )
+            .order_by(db.submission_batches.c.created_at.desc()),
+        )
+        for batch in existing_batches:
+            if (
+                batch["config_version"] != config_version
+                or batch["manifest_snapshot"] != public_manifest
+            ):
+                continue
+            members = db.many(
+                conn,
+                select(db.batch_members)
+                .where(db.batch_members.c.batch_id == batch["id"])
+                .order_by(db.batch_members.c.position),
+            )
+            actual = [
+                (
+                    m["member_kind"],
+                    m["task_id"] if m["member_kind"] == "task" else m["directory_operation_id"],
+                )
+                for m in members
+            ]
+            if actual == expected_members:
+                return batch, members
+        return None, None
+
     def submit_prepared(self, conn, prepared, execution, *, previous=None, from_schedule=False):
-        if not prepared["expanded"]:
+        expanded_dirs = prepared.get("expanded_directories", [])
+        if not prepared["expanded"] and not expanded_dirs:
             raise Problem("no_targets", "没有启用的上传目标")
-        work_id = prepared["manifest"]["work"]["id"]
+        manifest = prepared["manifest"]
+        work_id = manifest["work"]["id"]
+        has_file_set = any(unit["mode"] == "file_set" for unit in manifest["upload_units"])
+        has_video = any(unit["mode"] != "file_set" for unit in manifest["upload_units"])
         items = prepared["expanded"]
         old = None
         if previous:
@@ -406,7 +727,144 @@ class Service:
             ]
             if len(items) != 1:
                 raise Problem("submission_removed", "原投稿的单元、模式、视频或目标已经移除或改变")
+            expanded_dirs = []
+
+        # 对于新增的 file_set / 混合批次：必须同时比对 work_id、root_id、config_version、manifest_snapshot 与完整冻结成员列表
+        public_manifest = self.public_manifest(manifest) if has_file_set else None
+        reusable_batch, reusable_members = None, None
+        if has_file_set and not previous:
+            existing_root = db.one(
+                conn, select(db.roots).where(db.roots.c.directory == prepared["directory"])
+            )
+            effective_config_version = prepared.get("config_version")
+            if effective_config_version is None and existing_root is not None:
+                existing_work = db.one(conn, select(db.works).where(db.works.c.id == work_id))
+                if (
+                    existing_work
+                    and existing_work["root_id"] == existing_root["id"]
+                    and existing_work["manifest"] == public_manifest
+                ):
+                    effective_config_version = existing_work["config_version"]
+            expected_members = []
+            all_have_ledger = existing_root is not None
+            if all_have_ledger:
+                for dir_item in expanded_dirs:
+                    d_ledger = self.directory_ledger(
+                        conn, self.directory_identity(work_id, dir_item)
+                    )
+                    if not d_ledger or not d_ledger["current_operation_id"]:
+                        all_have_ledger = False
+                        break
+                    expected_members.append(
+                        ("directory_operation", d_ledger["current_operation_id"])
+                    )
+            if all_have_ledger:
+                for item in items:
+                    t_ledger = self.ledger(conn, self.identity(work_id, item))
+                    if not t_ledger or not t_ledger["current_task_id"]:
+                        all_have_ledger = False
+                        break
+                    expected_members.append(("task", t_ledger["current_task_id"]))
+            if all_have_ledger:
+                reusable_batch, reusable_members = self._find_reusable_batch(
+                    conn,
+                    work_id,
+                    existing_root["id"],
+                    effective_config_version,
+                    public_manifest,
+                    execution.execution_type,
+                    expected_members,
+                )
+        if has_file_set and not previous and reusable_batch is None:
+            # 受理前先整体检查是否需要复用仍在途或待核验的旧项（零半批次！）
+            blocked_dirs, blocked_tasks = [], []
+            for dir_item in expanded_dirs:
+                d_ledger = self.directory_ledger(conn, self.directory_identity(work_id, dir_item))
+                if d_ledger and d_ledger["current_operation_id"]:
+                    op = db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
+                    if op["status"] not in DEFINITE:
+                        blocked_dirs.append(op["id"])
+            for item in items:
+                t_ledger = self.ledger(conn, self.identity(work_id, item))
+                if t_ledger and t_ledger["current_task_id"]:
+                    t = db.get(conn, db.tasks, t_ledger["current_task_id"])
+                    if t["status"] not in DEFINITE:
+                        blocked_tasks.append(t["id"])
+            if blocked_dirs or blocked_tasks:
+                raise Problem(
+                    "batch_reuse_inflight_blocked",
+                    "新批次不能复用仍在途或待核验的任务或目录操作",
+                    409,
+                    {
+                        "blocked_task_ids": blocked_tasks,
+                        "blocked_directory_operation_ids": blocked_dirs,
+                    },
+                )
+
         saved = None
+        dir_response = []
+        dir_lookup: dict[tuple[str, str, str, str], dict] = {}
+        batch_member_rows: list[tuple[str, str, str]] = []
+
+        for dir_item in expanded_dirs:
+            d_identity = self.directory_identity(work_id, dir_item)
+            d_ledger = self.directory_ledger(conn, d_identity)
+            parent_key = (
+                (
+                    dir_item["unit_id"],
+                    dir_item["parent_directory_logical_id"],
+                    dir_item["target"]["platform"],
+                    dir_item["target"]["account_id"],
+                )
+                if dir_item["parent_directory_logical_id"]
+                else None
+            )
+            parent_op = dir_lookup.get(parent_key) if parent_key else None
+            key = (
+                dir_item["unit_id"],
+                dir_item["directory_logical_id"],
+                dir_item["target"]["platform"],
+                dir_item["target"]["account_id"],
+            )
+            if d_ledger and d_ledger["current_operation_id"]:
+                op = db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
+                dir_lookup[key] = op
+                dir_response.append(
+                    {
+                        "directory_operation_id": op["id"],
+                        "logical_id": op["logical_id"],
+                        "remote_path": op["remote_path"],
+                        "parent_operation_id": op["parent_operation_id"],
+                        "submission_round": op["submission_round"],
+                        "created": False,
+                        "status": op["status"],
+                    }
+                )
+                batch_member_rows.append(("directory_operation", op["id"], "referenced_terminal"))
+                continue
+            if saved is None:
+                saved = self.save_work(conn, prepared, preserve_file_registration=not from_schedule)
+            if d_ledger is None:
+                d_ledger = {"id": uid(), **d_identity, "round": 0}
+                conn.execute(insert(db.directory_ledgers).values(**d_ledger))
+            created_dir = self.create_directory_operation(
+                conn,
+                dir_item,
+                d_ledger,
+                prepared,
+                saved,
+                execution,
+                parent_operation_id=parent_op["id"] if parent_op else None,
+                parent_status=parent_op["status"] if parent_op else None,
+            )
+            dir_lookup[key] = db.get(
+                conn, db.directory_operations, created_dir["directory_operation_id"]
+            )
+            dir_response.append(created_dir)
+            batch_member_rows.append(
+                ("directory_operation", created_dir["directory_operation_id"], "owned")
+            )
+
         response = []
         for item in items:
             identity = self.identity(work_id, item)
@@ -423,23 +881,170 @@ class Service:
                         "previous_task_id": task["previous_task_id"],
                     }
                 )
+                batch_member_rows.append(("task", task["id"], "referenced_terminal"))
                 continue
             if saved is None:
                 saved = self.save_work(conn, prepared, preserve_file_registration=not from_schedule)
             if ledger is None:
                 ledger = {"id": uid(), **identity, "round": 0}
                 conn.execute(insert(db.ledgers).values(**ledger))
-            response.append(
-                self.create_task(conn, item, ledger, prepared, saved, execution, previous)
+            parent_dir_op = None
+            if item.get("parent_directory_logical_id"):
+                parent_key = (
+                    item["unit_id"],
+                    item["parent_directory_logical_id"],
+                    item["target"]["platform"],
+                    item["target"]["account_id"],
+                )
+                parent_dir_op = dir_lookup.get(parent_key)
+                if parent_dir_op is None and previous:
+                    parent_ledger = self.directory_ledger(
+                        conn,
+                        {
+                            "work_id": work_id,
+                            "unit_logical_id": item["unit_id"],
+                            "directory_logical_id": item["parent_directory_logical_id"],
+                            "platform": item["target"]["platform"],
+                            "account_id": item["target"]["account_id"],
+                        },
+                    )
+                    if parent_ledger and parent_ledger["current_operation_id"]:
+                        parent_dir_op = db.get(
+                            conn, db.directory_operations, parent_ledger["current_operation_id"]
+                        )
+                    elif old and old["parent_directory_operation_id"]:
+                        parent_dir_op = db.get(
+                            conn, db.directory_operations, old["parent_directory_operation_id"]
+                        )
+                    if parent_dir_op is None:
+                        raise Problem(
+                            "parent_directory_missing",
+                            "父目录操作不存在，请先提交或重提父目录",
+                            409,
+                        )
+            created_task = self.create_task(
+                conn,
+                item,
+                ledger,
+                prepared,
+                saved,
+                execution,
+                previous,
+                parent_directory_operation_id=parent_dir_op["id"] if parent_dir_op else None,
+                parent_directory_status=parent_dir_op["status"] if parent_dir_op else None,
             )
+            response.append(created_task)
+            batch_member_rows.append(("task", created_task["task_id"], "owned"))
+
         if saved is None:
-            self.save_work(
+            saved = self.save_work(
                 conn,
                 prepared,
                 preserve_file_registration=not from_schedule,
                 save_details=not from_schedule,
             )
-        return {"work_id": work_id, "tasks": response}
+
+        is_batch_submission = has_file_set and (not previous or items[0]["mode"] == "file_set")
+        if not is_batch_submission:
+            return {"work_id": work_id, "tasks": response}
+
+        # 同清单普通重放：直接复用既有不可变批次（沿用该批次的原始 owned / referenced_terminal 归属）
+        if (
+            reusable_batch is not None
+            and reusable_members is not None
+            and all(not item["created"] for item in response)
+            and all(not d["created"] for d in dir_response)
+        ):
+            return {
+                "work_id": work_id,
+                "batch_id": reusable_batch["id"],
+                "tasks": response,
+                "directory_operations": dir_response,
+                "owned_task_ids": [
+                    m["task_id"]
+                    for m in reusable_members
+                    if m["member_kind"] == "task" and m["ownership"] == "owned"
+                ],
+                "referenced_task_ids": [
+                    m["task_id"]
+                    for m in reusable_members
+                    if m["member_kind"] == "task" and m["ownership"] == "referenced_terminal"
+                ],
+                "owned_directory_operation_ids": [
+                    m["directory_operation_id"]
+                    for m in reusable_members
+                    if m["member_kind"] == "directory_operation" and m["ownership"] == "owned"
+                ],
+                "referenced_directory_operation_ids": [
+                    m["directory_operation_id"]
+                    for m in reusable_members
+                    if m["member_kind"] == "directory_operation"
+                    and m["ownership"] == "referenced_terminal"
+                ],
+            }
+
+        # 冻结新不可变批次及成员归属（owned / referenced_terminal）；单任务重提显式标记，不与普通整单批次混淆
+        root_row = db.one(
+            conn, select(db.roots).where(db.roots.c.directory == prepared["directory"])
+        )
+        batch_id = uid()
+        batch_kind = "mixed" if (has_video and not previous) else "file_set"
+        batch_snapshot = (
+            {"resubmit_of_task": previous, "manifest": public_manifest}
+            if previous
+            else public_manifest
+        )
+        conn.execute(
+            insert(db.submission_batches).values(
+                id=batch_id,
+                work_id=work_id,
+                root_id=saved["root_id"] if saved else root_row["id"],
+                config_version=prepared.get("config_version"),
+                manifest_snapshot=batch_snapshot,
+                source=prepared.get("source"),
+                kind=batch_kind,
+                execution_type=execution.execution_type,
+                created_at=self.clock(),
+            )
+        )
+        for position, (member_kind, member_id, ownership) in enumerate(batch_member_rows):
+            conn.execute(
+                insert(db.batch_members).values(
+                    id=uid(),
+                    batch_id=batch_id,
+                    member_kind=member_kind,
+                    task_id=member_id if member_kind == "task" else None,
+                    directory_operation_id=(
+                        member_id if member_kind == "directory_operation" else None
+                    ),
+                    ownership=ownership,
+                    position=position,
+                )
+            )
+        return {
+            "work_id": work_id,
+            "batch_id": batch_id,
+            "tasks": response,
+            "directory_operations": dir_response,
+            "owned_task_ids": [
+                mid for kind, mid, own in batch_member_rows if kind == "task" and own == "owned"
+            ],
+            "referenced_task_ids": [
+                mid
+                for kind, mid, own in batch_member_rows
+                if kind == "task" and own == "referenced_terminal"
+            ],
+            "owned_directory_operation_ids": [
+                mid
+                for kind, mid, own in batch_member_rows
+                if kind == "directory_operation" and own == "owned"
+            ],
+            "referenced_directory_operation_ids": [
+                mid
+                for kind, mid, own in batch_member_rows
+                if kind == "directory_operation" and own == "referenced_terminal"
+            ],
+        }
 
     def registration(self, key, request: Registration):
         def action(conn, prepared):
@@ -527,6 +1132,40 @@ class Service:
                 for ledger in prior
                 if canonical({key: ledger[key] for key in fields}) not in identities
             ]
+            dir_identities = set()
+            for dir_item in prepared.get("expanded_directories", []):
+                d_identity = self.directory_identity(work_id, dir_item)
+                dir_identities.add(canonical(d_identity))
+                d_ledger = self.directory_ledger(conn, d_identity)
+                dir_item["existing_directory_operation"] = (
+                    db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
+                    if d_ledger and d_ledger["current_operation_id"]
+                    else None
+                )
+                dir_item["directory_identity"] = d_identity
+                dir_item["submission_action"] = (
+                    "reuse_current" if d_ledger else "create_new_submission"
+                )
+            prior_dirs = db.many(
+                conn,
+                select(db.directory_ledgers).where(db.directory_ledgers.c.work_id == work_id),
+            )
+            dir_fields = (
+                "work_id",
+                "unit_logical_id",
+                "directory_logical_id",
+                "platform",
+                "account_id",
+            )
+            if prior_dirs or prepared.get("expanded_directories"):
+                prepared["previously_submitted_directories_not_in_preview"] = [
+                    {
+                        **{key: ledger[key] for key in dir_fields},
+                        "current_operation_id": ledger["current_operation_id"],
+                    }
+                    for ledger in prior_dirs
+                    if canonical({key: ledger[key] for key in dir_fields}) not in dir_identities
+                ]
         public = json.loads(canonical(prepared))
         public["manifest"] = self.public_manifest(public["manifest"])
         return public
@@ -592,33 +1231,42 @@ class Service:
             }.items()
         }
 
+    def _cancel_task_in_tx(self, conn, task_id, at, *, allow_barrier_skip=False):
+        task = db.get(conn, db.tasks, task_id)
+        if task["status"] in TERMINAL:
+            return task, False
+        if self.cancel_barrier(conn, task):
+            if allow_barrier_skip:
+                return task, False
+            raise Problem(
+                "cancellation_not_supported_after_handoff",
+                "任务已交接给 Bilibili 引擎，首版不支持取消该次执行",
+                409,
+            )
+        acted = False
+        if task["status"] in ("WAITING_DEPENDENCY", "QUEUED", "RETRY_WAIT"):
+            task_state(conn, task, "CANCELLED", at, cancel_requested_at=at)
+            acted = True
+        elif task["cancel_requested_at"] is None:
+            conn.execute(
+                update(db.tasks)
+                .where(db.tasks.c.id == task_id)
+                .values(cancel_requested_at=at, updated_at=at, version=task["version"] + 1)
+            )
+            db.add_event(
+                conn,
+                task_id,
+                "task.cancel_requested",
+                task_id=task_id,
+                attempt_id=task["current_attempt_id"],
+                at=at,
+            )
+            acted = True
+        return db.get(conn, db.tasks, task_id), acted
+
     def cancel(self, task_id, key, request):
         def action(conn, _):
-            task, at = db.get(conn, db.tasks, task_id), self.clock()
-            if self.cancel_barrier(conn, task):
-                raise Problem(
-                    "cancellation_not_supported_after_handoff",
-                    "任务已交接给 Bilibili 引擎，首版不支持取消该次执行",
-                    409,
-                )
-            if task["status"] not in TERMINAL:
-                if task["status"] in ("QUEUED", "RETRY_WAIT"):
-                    task = task_state(conn, task, "CANCELLED", at, cancel_requested_at=at)
-                elif task["cancel_requested_at"] is None:
-                    conn.execute(
-                        update(db.tasks)
-                        .where(db.tasks.c.id == task_id)
-                        .values(cancel_requested_at=at, updated_at=at, version=task["version"] + 1)
-                    )
-                    db.add_event(
-                        conn,
-                        task_id,
-                        "task.cancel_requested",
-                        task_id=task_id,
-                        attempt_id=task["current_attempt_id"],
-                        at=at,
-                    )
-            task = db.get(conn, db.tasks, task_id)
+            task, _ = self._cancel_task_in_tx(conn, task_id, self.clock())
             meaning = {
                 "CANCELLED": "已取消",
                 "SUCCEEDED": "已成功，取消未生效",
@@ -641,7 +1289,9 @@ class Service:
                     raise Problem("resolve_conflict", "仅可处置 UNCERTAIN", 409)
                 attempt = db.get(conn, db.attempts, task["current_attempt_id"])
             if request.conclusion != "uncertain":
-                if task["snapshot"]["target"]["platform"] == "bilibili":
+                platform = task["snapshot"]["target"]["platform"]
+                get_platform(platform)
+                if platform in ("bilibili", "baidu"):
                     refs = [ref.strip() for ref in request.evidence_refs if ref.strip()]
                     if not attempt["exit_confirmed"] or not refs:
                         raise Problem(
@@ -650,6 +1300,8 @@ class Service:
                             409,
                         )
                     return attempt["id"], refs
+                if platform != "fake":
+                    raise Problem("unsupported_platform", f"不支持人工处置平台: {platform}", 409)
                 ref = f"fake://{attempt['execution_id']}/observation"
                 if not attempt["exit_confirmed"] or ref not in request.evidence_refs:
                     raise Problem(
@@ -682,8 +1334,9 @@ class Service:
             if request.conclusion != "uncertain" and not attempt["exit_confirmed"]:
                 raise Problem("exit_unconfirmed", "旧执行尚未确认退出", 409)
             resolution_id, at = uid(), self.clock()
-            bilibili = task["snapshot"]["target"]["platform"] == "bilibili"
-            source = "manual-bilibili" if bilibili else "manual-fake"
+            platform = task["snapshot"]["target"]["platform"]
+            get_platform(platform)
+            source = f"manual-{platform}"
             conn.execute(
                 insert(db.resolutions).values(
                     id=resolution_id,
@@ -711,11 +1364,12 @@ class Service:
                             task_id=task_id,
                             attempt_id=attempt_id,
                             source="manual",
-                            fake=not bilibili,
+                            fake=platform == "fake",
                             evidence=refs,
                         )
                     )
-                    collections.register_receipt(conn, task, None)
+                    if platform == "bilibili":
+                        collections.register_receipt(conn, task, None)
             else:
                 conn.execute(
                     update(db.tasks)
@@ -746,13 +1400,24 @@ class Service:
                 .join(db.ledgers, db.ledgers.c.current_task_id == db.tasks.c.id)
                 .where(db.ledgers.c.work_id == work_id),
             )
+            current_dirs = db.many(
+                conn,
+                select(db.directory_operations.c.id, db.directory_operations.c.status)
+                .join(
+                    db.directory_ledgers,
+                    db.directory_ledgers.c.current_operation_id == db.directory_operations.c.id,
+                )
+                .where(db.directory_ledgers.c.work_id == work_id),
+            )
             collections.attach(conn, current)
             counts = {}
             for item in current:
                 if "collection" in item:
                     state = item["collection"]["state"]
                     counts[state] = counts.get(state, 0) + 1
-            progress = aggregate([item["status"] for item in current])
+            progress = aggregate(
+                [item["status"] for item in current] + [item["status"] for item in current_dirs]
+            )
             if progress["status"] == "SUCCEEDED" and set(counts) - {"joined"}:
                 progress["status"] = (
                     "NEEDS_ATTENTION"
@@ -785,6 +1450,406 @@ class Service:
                 task["evidence_ref"] = f"fake://{task['attempt']['execution_id']}/observation"
             collections.attach(conn, [task])
             return task
+
+    def _directory_actions(self, conn, op):
+        ledger = db.get(conn, db.directory_ledgers, op["ledger_id"])
+        resubmit_reason = None
+        if op["status"] not in DEFINITE or ledger["current_operation_id"] != op["id"]:
+            resubmit_reason = "只可重提结果明确的当前目录操作"
+        cancel_reason = None
+        if op["status"] in TERMINAL:
+            cancel_reason = "目录操作已经结束或需要核验"
+        elif op["cancel_requested_at"] is not None:
+            cancel_reason = "已请求取消"
+        return {
+            name: {"allowed": reason is None, "reason": reason}
+            for name, reason in {
+                "cancel": cancel_reason,
+                "resubmit": resubmit_reason,
+                "resolve": None if op["status"] == "UNCERTAIN" else "目录操作无需人工核验",
+            }.items()
+        }
+
+    def directory_operation(self, operation_id):
+        with self.database.read() as conn:
+            op = db.get(conn, db.directory_operations, operation_id)
+            op["attempt"] = (
+                db.get(conn, db.directory_attempts, op["current_attempt_id"])
+                if op["current_attempt_id"]
+                else None
+            )
+            op["engine_operation"] = db.one(
+                conn,
+                select(db.engine_operations).where(
+                    db.engine_operations.c.directory_operation_id == operation_id,
+                    db.engine_operations.c.submission_round == op["submission_round"],
+                ),
+            )
+            op["available_actions"] = self._directory_actions(conn, op)
+            return op
+
+    def _cancel_directory_in_tx(self, conn, operation_id, at):
+        op = db.get(conn, db.directory_operations, operation_id)
+        acted = False
+        if op["status"] not in TERMINAL:
+            if op["status"] in ("WAITING_DEPENDENCY", "QUEUED", "RETRY_WAIT"):
+                directory_state(conn, op, "CANCELLED", at, cancel_requested_at=at)
+                acted = True
+            elif op["cancel_requested_at"] is None:
+                conn.execute(
+                    update(db.directory_operations)
+                    .where(db.directory_operations.c.id == operation_id)
+                    .values(cancel_requested_at=at, updated_at=at, version=op["version"] + 1)
+                )
+                db.add_event(
+                    conn,
+                    operation_id,
+                    "directory_operation.cancel_requested",
+                    directory_operation_id=operation_id,
+                    directory_attempt_id=op["current_attempt_id"],
+                    at=at,
+                )
+                acted = True
+        return db.get(conn, db.directory_operations, operation_id), acted
+
+    def cancel_directory_operation(self, operation_id, key, request):
+        def action(conn, _):
+            op, _ = self._cancel_directory_in_tx(conn, operation_id, self.clock())
+            meaning = {
+                "CANCELLED": "已取消",
+                "SUCCEEDED": "已成功，取消未生效",
+                "UNCERTAIN": "结果不确定，需人工核对",
+            }.get(
+                op["status"],
+                "目录操作已经结束" if op["status"] in TERMINAL else "取消请求已记录，等待安全停止",
+            )
+            return {
+                "directory_operation_id": operation_id,
+                "status": op["status"],
+                "message": meaning,
+            }
+
+        return self.mutate(
+            f"POST:/directory-operations/{{operation_id}}/cancel:{operation_id}",
+            key,
+            request,
+            lambda: None,
+            action,
+        )
+
+    def resubmit_directory_operation(self, operation_id, key, request: Submission):
+        def prepare():
+            with self.database.read() as conn:
+                old = db.get(conn, db.directory_operations, operation_id)
+            return self.current_description(old["work_id"], request)
+
+        def action(conn, prepared):
+            old = db.get(conn, db.directory_operations, operation_id)
+            ledger = db.get(conn, db.directory_ledgers, old["ledger_id"])
+            if old["status"] not in DEFINITE or ledger["current_operation_id"] != operation_id:
+                raise Problem(
+                    "resubmit_conflict",
+                    "只可重新提交结果明确的当前目录操作",
+                    409,
+                    {"current_operation_id": ledger["current_operation_id"]},
+                )
+            work_id = old["work_id"]
+            matched = [
+                item
+                for item in prepared.get("expanded_directories", [])
+                if all(ledger[k] == v for k, v in self.directory_identity(work_id, item).items())
+            ]
+            if len(matched) != 1:
+                raise Problem("submission_removed", "原目录操作的单元、目录或目标已经移除或改变")
+            dir_item = matched[0]
+            parent_op = None
+            if dir_item.get("parent_directory_logical_id"):
+                parent_ledger = self.directory_ledger(
+                    conn,
+                    {
+                        "work_id": work_id,
+                        "unit_logical_id": dir_item["unit_id"],
+                        "directory_logical_id": dir_item["parent_directory_logical_id"],
+                        "platform": dir_item["target"]["platform"],
+                        "account_id": dir_item["target"]["account_id"],
+                    },
+                )
+                if parent_ledger and parent_ledger["current_operation_id"]:
+                    parent_op = db.get(
+                        conn, db.directory_operations, parent_ledger["current_operation_id"]
+                    )
+                elif old["parent_operation_id"]:
+                    parent_op = db.get(conn, db.directory_operations, old["parent_operation_id"])
+                if parent_op is None:
+                    raise Problem(
+                        "parent_directory_missing",
+                        "父目录操作不存在，无法重提子目录",
+                        409,
+                    )
+            saved = self.save_work(conn, prepared, preserve_file_registration=True)
+            created_dir = self.create_directory_operation(
+                conn,
+                dir_item,
+                ledger,
+                prepared,
+                saved,
+                request,
+                parent_operation_id=parent_op["id"] if parent_op else None,
+                parent_status=parent_op["status"] if parent_op else None,
+                previous=operation_id,
+            )
+            batch_id = uid()
+            conn.execute(
+                insert(db.submission_batches).values(
+                    id=batch_id,
+                    work_id=work_id,
+                    root_id=saved["root_id"],
+                    config_version=prepared.get("config_version"),
+                    manifest_snapshot={
+                        "resubmit_of_directory_operation": operation_id,
+                        "manifest": self.public_manifest(prepared["manifest"]),
+                    },
+                    source=prepared.get("source"),
+                    kind="file_set",
+                    execution_type=request.execution_type,
+                    created_at=self.clock(),
+                )
+            )
+            conn.execute(
+                insert(db.batch_members).values(
+                    id=uid(),
+                    batch_id=batch_id,
+                    member_kind="directory_operation",
+                    task_id=None,
+                    directory_operation_id=created_dir["directory_operation_id"],
+                    ownership="owned",
+                    position=0,
+                )
+            )
+            return {
+                "work_id": work_id,
+                "batch_id": batch_id,
+                "directory_operation_id": created_dir["directory_operation_id"],
+                "previous_operation_id": operation_id,
+                "submission_round": created_dir["submission_round"],
+                "status": created_dir["status"],
+                "engine_operation_id": created_dir["engine_operation_id"],
+            }
+
+        return self.mutate(
+            f"POST:/directory-operations/{{operation_id}}/resubmit:{operation_id}",
+            key,
+            request,
+            prepare,
+            action,
+            201,
+        )
+
+    def resolve_directory_operation(self, operation_id, key, request: DirectoryResolutionRequest):
+        def prepare():
+            with self.database.read() as conn:
+                op = db.get(conn, db.directory_operations, operation_id)
+                if op["status"] != "UNCERTAIN":
+                    raise Problem("resolve_conflict", "仅可处置 UNCERTAIN 目录操作", 409)
+                attempt = (
+                    db.get(conn, db.directory_attempts, op["current_attempt_id"])
+                    if op["current_attempt_id"]
+                    else None
+                )
+            platform = op["snapshot"]["target"]["platform"]
+            get_platform(platform)
+            if request.conclusion != "uncertain":
+                refs = [ref.strip() for ref in request.evidence_refs if ref.strip()]
+                if attempt is None or not attempt["exit_confirmed"] or not refs:
+                    raise Problem(
+                        "insufficient_evidence",
+                        "人工处置目录操作需要旧执行树退出记录和明确核验依据",
+                        409,
+                    )
+                return attempt["id"], refs
+            return (attempt["id"] if attempt else None), request.evidence_refs
+
+        def action(conn, prepared):
+            attempt_id, refs = prepared
+            op = db.get(conn, db.directory_operations, operation_id)
+            attempt = (
+                db.get(conn, db.directory_attempts, attempt_id) if attempt_id is not None else None
+            )
+            if (
+                op["status"] != "UNCERTAIN"
+                or op["version"] != request.expected_version
+                or op["current_attempt_id"] != attempt_id
+            ):
+                raise Problem("version_conflict", "目录操作状态或版本已经变化", 409)
+            if request.conclusion != "uncertain" and (
+                attempt is None or not attempt["exit_confirmed"]
+            ):
+                raise Problem("exit_unconfirmed", "旧执行尚未确认退出", 409)
+            resolution_id, at = uid(), self.clock()
+            platform = op["snapshot"]["target"]["platform"]
+            get_platform(platform)
+            source = f"manual-{platform}"
+            conn.execute(
+                insert(db.resolutions).values(
+                    id=resolution_id,
+                    task_id=None,
+                    attempt_id=None,
+                    directory_operation_id=operation_id,
+                    directory_attempt_id=attempt_id,
+                    conclusion=request.conclusion,
+                    reason=request.reason,
+                    evidence_refs=refs,
+                    source=source,
+                    created_at=at,
+                )
+            )
+            if request.conclusion != "uncertain":
+                extra = {"result_source": "manual"} if request.conclusion == "succeeded" else {}
+                op = directory_state(
+                    conn,
+                    op,
+                    request.conclusion.upper(),
+                    at,
+                    payload={"resolution_id": resolution_id, "source": source},
+                    **extra,
+                )
+            else:
+                conn.execute(
+                    update(db.directory_operations)
+                    .where(db.directory_operations.c.id == operation_id)
+                    .values(version=op["version"] + 1, updated_at=at)
+                )
+            db.add_event(
+                conn,
+                operation_id,
+                "directory_operation.resolved",
+                {"resolution_id": resolution_id, "conclusion": request.conclusion},
+                directory_operation_id=operation_id,
+                directory_attempt_id=attempt_id,
+                at=at,
+            )
+            return {
+                "resolution_id": resolution_id,
+                "directory_operation_id": operation_id,
+                "status": op["status"],
+            }
+
+        return self.mutate(
+            f"POST:/directory-operations/{{operation_id}}/resolve:{operation_id}",
+            key,
+            request,
+            prepare,
+            action,
+        )
+
+    def directory_event_page(self, operation_id, after=0, limit=50):
+        if after < 0 or not 1 <= limit <= 200:
+            raise Problem("invalid_cursor", "事件游标或 limit 无效")
+        with self.database.read() as conn:
+            db.get(conn, db.directory_operations, operation_id)
+            items = db.many(
+                conn,
+                select(db.events)
+                .where(
+                    db.events.c.directory_operation_id == operation_id,
+                    db.events.c.sequence > after,
+                )
+                .order_by(db.events.c.sequence)
+                .limit(limit),
+            )
+        return {"items": items, "next_sequence": items[-1]["sequence"] if items else after}
+
+    def batch(self, batch_id):
+        with self.database.read() as conn:
+            batch = db.get(conn, db.submission_batches, batch_id)
+            members = db.many(
+                conn,
+                select(db.batch_members)
+                .where(db.batch_members.c.batch_id == batch_id)
+                .order_by(db.batch_members.c.position),
+            )
+            task_ids = [m["task_id"] for m in members if m["member_kind"] == "task"]
+            dir_ids = [
+                m["directory_operation_id"]
+                for m in members
+                if m["member_kind"] == "directory_operation"
+            ]
+            task_map = (
+                {
+                    row["id"]: row
+                    for row in db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(task_ids)))
+                }
+                if task_ids
+                else {}
+            )
+            dir_map = (
+                {
+                    row["id"]: row
+                    for row in db.many(
+                        conn,
+                        select(db.directory_operations).where(
+                            db.directory_operations.c.id.in_(dir_ids)
+                        ),
+                    )
+                }
+                if dir_ids
+                else {}
+            )
+            ordered_tasks = [task_map[tid] for tid in task_ids if tid in task_map]
+            if ordered_tasks:
+                collections.attach(conn, ordered_tasks)
+            ordered_dirs = [dir_map[did] for did in dir_ids if did in dir_map]
+            progress = aggregate(
+                [row["status"] for row in ordered_tasks] + [row["status"] for row in ordered_dirs]
+            )
+            return {
+                **batch,
+                **progress,
+                "members": members,
+                "tasks": ordered_tasks,
+                "directory_operations": ordered_dirs,
+            }
+
+    def cancel_batch(self, batch_id, key, request):
+        def action(conn, _):
+            db.get(conn, db.submission_batches, batch_id)
+            at = self.clock()
+            members = db.many(
+                conn,
+                select(db.batch_members)
+                .where(
+                    db.batch_members.c.batch_id == batch_id,
+                    db.batch_members.c.ownership == "owned",
+                )
+                .order_by(db.batch_members.c.position),
+            )
+            cancelled_tasks, cancelled_dirs = [], []
+            for member in members:
+                if member["member_kind"] == "task":
+                    task, acted = self._cancel_task_in_tx(
+                        conn, member["task_id"], at, allow_barrier_skip=True
+                    )
+                    if acted:
+                        cancelled_tasks.append(task["id"])
+                else:
+                    op, acted = self._cancel_directory_in_tx(
+                        conn, member["directory_operation_id"], at
+                    )
+                    if acted:
+                        cancelled_dirs.append(op["id"])
+            return {
+                "batch_id": batch_id,
+                "cancelled_task_ids": cancelled_tasks,
+                "cancelled_directory_operation_ids": cancelled_dirs,
+            }
+
+        return self.mutate(
+            f"POST:/batches/{{batch_id}}/cancel:{batch_id}",
+            key,
+            request,
+            lambda: None,
+            action,
+        )
 
     def listing(self, relation, limit=50, cursor=None, **filters):
         if not 1 <= limit <= 200:

@@ -179,7 +179,7 @@ def test_metadata_rejects_invalid(override):
 def test_manifest_rejections(work_factory, case):
     _, m = work_factory()
     if case == "version":
-        m["version"] = 2
+        m["version"] = 3
     elif case == "unknown":
         m["unexpected"] = True
     elif case == "asset_duplicate":

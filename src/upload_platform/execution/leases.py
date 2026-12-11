@@ -93,7 +93,7 @@ class ExecutionStore:
     @staticmethod
     def available_account_slot(conn, account_id):
         account = db.get(conn, db.accounts, account_id)
-        if account["status"] != "ACTIVE" or not account["enabled"]:
+        if not account["enabled"]:
             return None
         if conn.scalar(
             select(db.collection_jobs.c.id)
@@ -506,10 +506,31 @@ class ExecutionStore:
         if not proof:
             raise Problem("exit_unconfirmed", "没有执行树退出证据，不能释放名额", 409)
         with self.database.transaction() as conn:
+            from upload_platform.adapters.registry import get_platform
+
             at = self.clock()
             task, attempt = self.owned(conn, original, recovery)
-            bilibili = task["snapshot"]["target"]["platform"] == "bilibili"
-            authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
+            platform = task["snapshot"]["target"]["platform"]
+            get_platform(platform)
+            bilibili = platform == "bilibili"
+            fake = platform == "fake"
+            if not bilibili and not fake:
+                # 尚未接入正式执行协议的平台（例如 P1 阶段的 baidu）只允许无结果安全收尾，禁止落入 Fake 协议。
+                if result is not None or outcome == "succeeded":
+                    raise Problem(
+                        "platform_execution_not_implemented",
+                        f"平台 {platform} 尚未接入正式执行结果协议",
+                        409,
+                    )
+                if outcome not in ("permanent", "cancelled", "uncertain"):
+                    raise Problem(
+                        "platform_execution_not_implemented",
+                        f"平台 {platform} 暂不支持该执行收尾结论: {outcome}",
+                        409,
+                    )
+                authorized = None
+            else:
+                authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
             evidence = {}
             if bilibili:
                 if proof == "create_process_rejected":
@@ -537,13 +558,15 @@ class ExecutionStore:
                     from upload_platform.adapters.bilibili.protocol import verify_result
 
                     parsed = verify_result(result, attempt)
-                else:
+                elif fake:
                     from upload_platform.execution.protocol import HostResult, verify_identity
 
                     parsed = HostResult.model_validate(result)
                     verify_identity(parsed, attempt)
                     if authorized is None or parsed.host_sequence < attempt["host_sequence"]:
                         raise Problem("invalid_result", "结果缺少有效许可或已过时", 409)
+                else:
+                    raise Problem("unsupported_platform", f"不支持平台 {platform} 的结果校验", 409)
                 if parsed.outcome != outcome:
                     raise Problem("invalid_result", "结果不能被改写为其他结论", 409)
             if (
@@ -564,7 +587,7 @@ class ExecutionStore:
                         task_id=task["id"],
                         attempt_id=attempt["id"],
                         source="adapter",
-                        fake=not bilibili,
+                        fake=fake,
                         evidence=result["receipt"],
                         review_status=result["receipt"].get("review_status") if bilibili else None,
                         last_query_at=result["receipt"].get("queried_at") if bilibili else None,

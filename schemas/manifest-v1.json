@@ -44,9 +44,67 @@
           },
           "title": "Subtitles",
           "type": "array"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/Asset"
+          },
+          "title": "Files",
+          "type": "array"
         }
       },
       "title": "Assets",
+      "type": "object"
+    },
+    "BaiduOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "remote_directory": {
+          "minLength": 1,
+          "title": "Remote Directory",
+          "type": "string"
+        },
+        "conflict_policy": {
+          "const": "fail",
+          "default": "fail",
+          "title": "Conflict Policy",
+          "type": "string"
+        }
+      },
+      "required": [
+        "remote_directory"
+      ],
+      "title": "BaiduOptions",
+      "type": "object"
+    },
+    "BaiduTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "const": "baidu",
+          "title": "Platform",
+          "type": "string"
+        },
+        "account": {
+          "minLength": 1,
+          "title": "Account",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "options": {
+          "$ref": "#/$defs/BaiduOptions"
+        }
+      },
+      "required": [
+        "platform",
+        "account",
+        "options"
+      ],
+      "title": "BaiduTarget",
       "type": "object"
     },
     "BilibiliOptions": {
@@ -123,6 +181,27 @@
       "title": "BilibiliTarget",
       "type": "object"
     },
+    "DirectoryEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "relative_path": {
+          "minLength": 1,
+          "title": "Relative Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "relative_path"
+      ],
+      "title": "DirectoryEntry",
+      "type": "object"
+    },
     "FakeOptions": {
       "additionalProperties": false,
       "properties": {
@@ -186,6 +265,79 @@
         }
       },
       "title": "FakeTarget",
+      "type": "object"
+    },
+    "FileEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "asset": {
+          "minLength": 1,
+          "title": "Asset",
+          "type": "string"
+        },
+        "relative_path": {
+          "minLength": 1,
+          "title": "Relative Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset",
+        "relative_path"
+      ],
+      "title": "FileEntry",
+      "type": "object"
+    },
+    "FileSetUnit": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "mode": {
+          "const": "file_set",
+          "title": "Mode",
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/FileEntry"
+          },
+          "title": "Files",
+          "type": "array"
+        },
+        "directories": {
+          "items": {
+            "$ref": "#/$defs/DirectoryEntry"
+          },
+          "title": "Directories",
+          "type": "array"
+        },
+        "targets": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "baidu": "#/$defs/BaiduTarget"
+              },
+              "propertyName": "platform"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/BaiduTarget"
+              }
+            ]
+          },
+          "title": "Targets",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "mode"
+      ],
+      "title": "FileSetUnit",
       "type": "object"
     },
     "Metadata": {
@@ -429,7 +581,10 @@
   "additionalProperties": false,
   "properties": {
     "version": {
-      "const": 1,
+      "enum": [
+        1,
+        2
+      ],
       "title": "Version",
       "type": "integer"
     },
@@ -441,7 +596,22 @@
     },
     "upload_units": {
       "items": {
-        "$ref": "#/$defs/Unit"
+        "discriminator": {
+          "mapping": {
+            "file_set": "#/$defs/FileSetUnit",
+            "independent": "#/$defs/Unit",
+            "multipart": "#/$defs/Unit"
+          },
+          "propertyName": "mode"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/Unit"
+          },
+          {
+            "$ref": "#/$defs/FileSetUnit"
+          }
+        ]
       },
       "minItems": 1,
       "title": "Upload Units",

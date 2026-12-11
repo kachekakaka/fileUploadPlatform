@@ -1,0 +1,1042 @@
+"""0.2.0 正式版（格式 v5）→ v6 一步升级、一致备份、阶段恢复与安全回退。"""
+
+from contextlib import closing, contextmanager
+from hashlib import blake2b
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+from uuid import UUID
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    MetaData,
+    String,
+    Table,
+    UniqueConstraint,
+    create_engine,
+)
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from upload_platform.domain.core import ATTEMPT_TRANSITIONS, Problem, canonical, now, uid
+from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.files import write_json
+
+
+MIGRATION_STATE_FILENAME = "migration-state.json"
+MIGRATION_LOCK_FILENAME = "migration.lock"
+V5_SCHEMA_VERSION = 5
+V5_TASK_STATES = (
+    "QUEUED",
+    "CLAIMED",
+    "VALIDATING",
+    "RUNNING",
+    "RETRY_WAIT",
+    "RECOVERY_PENDING",
+    "UNCERTAIN",
+    "SUCCEEDED",
+    "FAILED",
+    "CANCELLED",
+    "EXPIRED",
+)
+TRACKED_BUSINESS_TABLES = (
+    "accounts",
+    "upload_works",
+    "tasks",
+    "directory_operations",
+    "submission_batches",
+    "idempotency_keys",
+    "collection_jobs",
+)
+
+
+def _build_v5_metadata() -> MetaData:
+    """精确复刻 0.2.0 正式版（格式 v5）的完整表与索引定义，用于只读识别源库。"""
+    m = MetaData()
+
+    def col(name, kind=String, **kw):
+        return Column(name, kind, **kw)
+
+    def ref(name, target, **kw):
+        return Column(name, String, ForeignKey(target), **kw)
+
+    def tbl(name, *columns):
+        return Table(name, m, col("id", primary_key=True), *columns)
+
+    tbl(
+        "schema_version",
+        col("version", Integer, nullable=False),
+        col("deployment_id", nullable=False),
+    )
+    tbl(
+        "accounts",
+        col("platform", nullable=False),
+        col("reference", nullable=False, unique=True),
+        col("display_name", nullable=False),
+        col("status", nullable=False),
+        col("concurrency_limit", Integer, nullable=False),
+        col("remote_user_id"),
+        col("credential_reference"),
+        col("enabled", Boolean, nullable=False, server_default="1"),
+        col("version", Integer, nullable=False, server_default="1"),
+        CheckConstraint("concurrency_limit > 0"),
+        UniqueConstraint("platform", "remote_user_id"),
+        CheckConstraint("platform IN ('fake','bilibili')"),
+        CheckConstraint(
+            "platform != 'bilibili' OR (concurrency_limit <= 3 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND remote_user_id NOT GLOB '*[^0-9]*' AND substr(remote_user_id,1,1) != '0' AND credential_reference IS NOT NULL)"
+        ),
+    )
+    tbl(
+        "account_blocks",
+        ref("account_id", "accounts.id", nullable=False),
+        col("reason", nullable=False),
+        col("owner", nullable=False),
+        col("created_at", Float, nullable=False),
+        UniqueConstraint("account_id", "reason", "owner"),
+    )
+    v5_maint = tbl(
+        "account_maintenance",
+        ref("account_id", "accounts.id"),
+        col("kind", nullable=False),
+        col("status", nullable=False),
+        col("generation", Integer, nullable=False),
+        col("expected_mid"),
+        col("old_credential_reference"),
+        col("credential_reference"),
+        col("execution", JSON, nullable=False),
+        col("result", JSON),
+        col("error"),
+        col("created_at", Float, nullable=False),
+        col("updated_at", Float, nullable=False),
+        CheckConstraint("generation > 0"),
+        CheckConstraint("kind IN ('login','renew','validate')"),
+        CheckConstraint(
+            "status IN ('WAITING','READY','STARTING','RUNNING','VERIFYING','SUCCEEDED','FAILED','UNCERTAIN')"
+        ),
+    )
+    Index(
+        "one_active_account_maintenance",
+        v5_maint.c.account_id,
+        unique=True,
+        sqlite_where=v5_maint.c.status.in_(
+            ["WAITING", "READY", "STARTING", "RUNNING", "VERIFYING", "UNCERTAIN"]
+        ),
+    )
+    tbl("source_roots", col("directory", nullable=False, unique=True))
+    tbl(
+        "upload_works",
+        ref("root_id", "source_roots.id", nullable=False),
+        col("manifest", JSON, nullable=False),
+        col("manifest_path"),
+        col("config_version"),
+        col("source", JSON),
+        col("created_at", Float, nullable=False),
+        col("updated_at", Float, nullable=False),
+    )
+    tbl(
+        "upload_units",
+        ref("work_id", "upload_works.id", nullable=False),
+        col("logical_id", nullable=False),
+        col("mode", nullable=False),
+        col("snapshot", JSON, nullable=False),
+        CheckConstraint("mode IN ('multipart','independent')"),
+    )
+    tbl(
+        "assets",
+        ref("work_id", "upload_works.id", nullable=False),
+        ref("root_id", "source_roots.id", nullable=False),
+        col("logical_id", nullable=False),
+        col("relative_path", nullable=False),
+        col("role", nullable=False),
+        col("size", Integer, nullable=False),
+        col("mtime_ns", Integer, nullable=False),
+        CheckConstraint("size >= 0"),
+    )
+    tbl(
+        "upload_unit_assets",
+        ref("unit_id", "upload_units.id", nullable=False),
+        ref("asset_id", "assets.id", nullable=False),
+        col("position", Integer, nullable=False),
+        UniqueConstraint("unit_id", "position"),
+    )
+    tbl(
+        "upload_targets",
+        ref("unit_id", "upload_units.id", nullable=False),
+        ref("account_id", "accounts.id", nullable=False),
+        col("platform", nullable=False),
+        col("enabled", Boolean, nullable=False),
+        col("options", JSON, nullable=False),
+    )
+    tbl(
+        "submission_ledger",
+        ref("work_id", "upload_works.id", nullable=False),
+        col("unit_logical_id", nullable=False),
+        col("mode", nullable=False),
+        col("item_key", nullable=False),
+        col("platform", nullable=False),
+        ref("account_id", "accounts.id", nullable=False),
+        ref("current_task_id", "tasks.id"),
+        col("round", Integer, nullable=False),
+        CheckConstraint("round >= 0"),
+        UniqueConstraint(
+            "work_id", "unit_logical_id", "mode", "item_key", "platform", "account_id"
+        ),
+    )
+    tbl(
+        "tasks",
+        ref("work_id", "upload_works.id", nullable=False),
+        ref("unit_id", "upload_units.id", nullable=False),
+        ref("target_id", "upload_targets.id", nullable=False),
+        ref("ledger_id", "submission_ledger.id", nullable=False),
+        ref("account_id", "accounts.id", nullable=False),
+        ref("previous_task_id", "tasks.id"),
+        col("submission_round", Integer, nullable=False),
+        col("status", nullable=False),
+        col("version", Integer, nullable=False),
+        col("snapshot", JSON, nullable=False),
+        col("execution_type", nullable=False),
+        col("scheduled_at", Float, nullable=False),
+        col("max_lateness_seconds", Integer, nullable=False),
+        col("retry_policy", JSON, nullable=False),
+        col("attempt_count", Integer, nullable=False),
+        col("next_attempt_at", Float, nullable=False),
+        ref("current_attempt_id", "attempts.id"),
+        col("fence", Integer, nullable=False),
+        col("cancel_requested_at", Float),
+        col("created_at", Float, nullable=False),
+        col("updated_at", Float, nullable=False),
+        col("completed_at", Float),
+        UniqueConstraint("ledger_id", "submission_round"),
+        CheckConstraint(
+            "submission_round > 0 AND version > 0 AND attempt_count >= 0 AND fence >= 0 AND max_lateness_seconds >= 0"
+        ),
+        CheckConstraint("execution_type IN ('immediate','scheduled')"),
+        CheckConstraint("status IN (" + ",".join(repr(x) for x in V5_TASK_STATES) + ")"),
+    )
+    tbl(
+        "task_assets",
+        ref("task_id", "tasks.id", nullable=False),
+        ref("asset_id", "assets.id", nullable=False),
+        col("position", Integer, nullable=False),
+        col("role", nullable=False),
+        col("video_id"),
+        UniqueConstraint("task_id", "position"),
+    )
+    tbl(
+        "workers",
+        col("boot_id", nullable=False),
+        col("pid", Integer, nullable=False),
+        col("heartbeat_at", Float, nullable=False),
+        col("status", nullable=False),
+    )
+    v5_attempts = tbl(
+        "attempts",
+        ref("task_id", "tasks.id", nullable=False),
+        col("attempt_number", Integer, nullable=False),
+        ref("worker_id", "workers.id", nullable=False),
+        col("status", nullable=False),
+        col("phase", nullable=False),
+        col("execution_id", nullable=False, unique=True),
+        col("fence", Integer, nullable=False),
+        col("execution", JSON, nullable=False),
+        col("permission_at", Float),
+        col("handed_off_at", Float),
+        col("exit_confirmed", Boolean, nullable=False),
+        col("host_sequence", Integer, nullable=False),
+        col("result", JSON),
+        col("error"),
+        col("recovery_owner"),
+        col("recovery_generation", Integer, nullable=False),
+        col("recovery_expires", Float),
+        col("started_at", Float, nullable=False),
+        col("heartbeat_at", Float, nullable=False),
+        col("ended_at", Float),
+        UniqueConstraint("task_id", "attempt_number"),
+        CheckConstraint(
+            "attempt_number > 0 AND fence > 0 AND host_sequence >= 0 AND recovery_generation >= 0"
+        ),
+        CheckConstraint("status IN (" + ",".join(repr(x) for x in ATTEMPT_TRANSITIONS) + ")"),
+    )
+    Index(
+        "one_active_attempt",
+        v5_attempts.c.task_id,
+        unique=True,
+        sqlite_where=v5_attempts.c.status.in_(["CREATED", "STARTING", "RUNNING"]),
+    )
+    tbl(
+        "fencing_counters",
+        col("scope", nullable=False),
+        col("slot", Integer, nullable=False),
+        col("generation", Integer, nullable=False),
+        UniqueConstraint("scope", "slot"),
+        CheckConstraint("generation > 0"),
+    )
+    tbl(
+        "remote_queries",
+        ref("account_id", "accounts.id", nullable=False),
+        ref("task_id", "tasks.id", nullable=False),
+        col("status", nullable=False),
+        col("generation", Integer, nullable=False),
+        col("execution", JSON, nullable=False),
+        col("result", JSON),
+        col("error"),
+        col("started_at", Float, nullable=False),
+        col("ended_at", Float),
+        CheckConstraint("status IN ('STARTING','RUNNING','FINISHED','UNCERTAIN')"),
+        CheckConstraint("generation > 0"),
+        UniqueConstraint("task_id", "generation"),
+    )
+    v5_leases = tbl(
+        "leases",
+        col("scope", nullable=False),
+        col("slot", Integer, nullable=False),
+        ref("attempt_id", "attempts.id", nullable=False),
+        col("generation", Integer, nullable=False),
+        col("expires_at", Float, nullable=False),
+        col("released_at", Float),
+        CheckConstraint("slot >= 0 AND generation > 0"),
+    )
+    Index(
+        "one_occupied_slot",
+        v5_leases.c.scope,
+        v5_leases.c.slot,
+        unique=True,
+        sqlite_where=v5_leases.c.released_at.is_(None),
+    )
+    tbl(
+        "events",
+        col("aggregate_id", nullable=False),
+        col("sequence", Integer, nullable=False),
+        ref("task_id", "tasks.id"),
+        ref("attempt_id", "attempts.id"),
+        col("type", nullable=False),
+        col("payload", JSON, nullable=False),
+        col("created_at", Float, nullable=False),
+        UniqueConstraint("aggregate_id", "sequence"),
+        CheckConstraint("sequence > 0"),
+    )
+    tbl(
+        "outbox_events",
+        ref("event_id", "events.id", nullable=False, unique=True),
+        col("published_at", Float),
+    )
+    tbl(
+        "receipts",
+        ref("task_id", "tasks.id", nullable=False, unique=True),
+        ref("attempt_id", "attempts.id", nullable=False),
+        col("source", nullable=False),
+        col("fake", Boolean, nullable=False),
+        col("evidence", JSON, nullable=False),
+        col("review_status", JSON),
+        col("last_query_at", Float),
+        col("query_started_at", Float),
+        col("query_generation", Integer, nullable=False, server_default="0"),
+        col("query_error"),
+    )
+    tbl(
+        "collection_jobs",
+        ref("task_id", "tasks.id", nullable=False, unique=True),
+        ref("account_id", "accounts.id", nullable=False),
+        col("name", nullable=False),
+        col("state", nullable=False),
+        col("aid", Integer),
+        col("bvid"),
+        col("season_id", Integer),
+        col("match_count", Integer),
+        col("add_sent", Boolean, nullable=False, server_default="0"),
+        col("error"),
+        col("owner"),
+        col("due", Float, nullable=False),
+    )
+    tbl(
+        "collection_creations",
+        ref("account_id", "accounts.id", nullable=False),
+        col("name", nullable=False),
+        col("season_id", Integer),
+        UniqueConstraint("account_id", "name"),
+    )
+    tbl(
+        "resolutions",
+        ref("task_id", "tasks.id", nullable=False),
+        ref("attempt_id", "attempts.id", nullable=False),
+        col("conclusion", nullable=False),
+        col("reason", nullable=False),
+        col("evidence_refs", JSON, nullable=False),
+        col("source", nullable=False),
+        col("created_at", Float, nullable=False),
+    )
+    tbl(
+        "idempotency_keys",
+        col("scope", nullable=False),
+        col("key", nullable=False),
+        col("request", nullable=False),
+        col("http_status", Integer, nullable=False),
+        col("response", JSON, nullable=False),
+        UniqueConstraint("scope", "key"),
+    )
+    tbl(
+        "schedules",
+        col("version", Integer, nullable=False),
+        col("enabled", Boolean, nullable=False),
+        col("config", JSON, nullable=False),
+        col("next_fire_at", Float),
+        col("created_at", Float, nullable=False),
+        CheckConstraint("version > 0"),
+    )
+    tbl(
+        "schedule_versions",
+        ref("schedule_id", "schedules.id", nullable=False),
+        col("version", Integer, nullable=False),
+        col("config", JSON, nullable=False),
+        UniqueConstraint("schedule_id", "version"),
+    )
+    tbl(
+        "schedule_runs",
+        ref("schedule_id", "schedules.id", nullable=False),
+        col("version", Integer, nullable=False),
+        col("planned_at", Float, nullable=False),
+        col("started_at", Float, nullable=False),
+        col("first_missed_at", Float, nullable=False),
+        col("merged_count", Integer, nullable=False),
+        col("config", JSON, nullable=False),
+        col("status", nullable=False),
+        col("candidates", JSON),
+        col("owner"),
+        col("generation", Integer, nullable=False),
+        col("expires_at", Float),
+        col("error"),
+        UniqueConstraint("schedule_id", "version", "planned_at"),
+        CheckConstraint(
+            "status IN ('PENDING','DISPATCHING','COMPLETED','COMPLETED_WITH_ERRORS','SKIPPED')"
+        ),
+    )
+    tbl(
+        "schedule_run_works",
+        ref("run_id", "schedule_runs.id", nullable=False),
+        col("directory", nullable=False),
+        ref("work_id", "upload_works.id"),
+        col("status", nullable=False),
+        col("error", JSON),
+        UniqueConstraint("run_id", "directory"),
+    )
+    tbl(
+        "schedule_run_tasks",
+        ref("run_id", "schedule_runs.id", nullable=False),
+        ref("run_work_id", "schedule_run_works.id", nullable=False),
+        ref("task_id", "tasks.id", nullable=False),
+        col("created", Boolean, nullable=False),
+        UniqueConstraint("run_work_id", "task_id"),
+    )
+    return m
+
+
+_V5_METADATA = _build_v5_metadata()
+
+
+def _ddl_map_for(meta: MetaData) -> dict[str, str]:
+    mem_engine = create_engine("sqlite:///:memory:")
+    try:
+        return db.expected_ddl_map(mem_engine, meta)
+    finally:
+        mem_engine.dispose()
+
+
+_V5_EXPECTED_DDL = _ddl_map_for(_V5_METADATA)
+_V6_EXPECTED_DDL = _ddl_map_for(db.metadata)
+
+
+@contextmanager
+def _migration_lock(data_dir: Path):
+    """升级与回退独占文件锁，避免与并发升级或重复执行冲突。"""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / MIGRATION_LOCK_FILENAME
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise Problem("migration_busy", "已有升级或回退操作正在进行，请稍后重试", 409) from exc
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        yield
+    finally:
+        os.close(fd)
+        lock_path.unlink(missing_ok=True)
+
+
+def _check_no_active_v5_executions(
+    database_path: Path, *, lease_window_seconds: float = 30.0
+) -> None:
+    """升级前核查原库不存在活跃运行中的 Worker 心跳或未释放有效租约。"""
+    current_time = now()
+    cutoff = current_time - lease_window_seconds
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        active_worker = conn.execute(
+            "SELECT id, pid FROM workers WHERE status = 'RUNNING' AND heartbeat_at > ? LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+        if active_worker:
+            raise Problem(
+                "migration_active_worker",
+                f"检测到仍在运行的旧 Worker（pid={active_worker[1]}），请先完全停止后再升级",
+                409,
+            )
+        active_lease = conn.execute(
+            "SELECT id, scope FROM leases WHERE released_at IS NULL AND expires_at > ? LIMIT 1",
+            (current_time,),
+        ).fetchone()
+        if active_lease:
+            raise Problem(
+                "migration_active_worker",
+                f"检测到尚未释放的活跃执行租约（{active_lease[1]}），请先停止所有旧执行后再升级",
+                409,
+            )
+
+
+def _database_content_fingerprint(database_path: Path) -> str:
+    """对 v6 数据库全部业务表的完整行内容计算确定性摘要，用于拦截任何新增/修改后的静默回退。"""
+    hasher = blake2b(digest_size=32)
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        tables = sorted(
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+        for table_name in tables:
+            hasher.update(table_name.encode("utf-8") + b"\x00")
+            cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()]
+            order_clause = ", ".join(f'"{c}"' for c in cols)
+            for row in conn.execute(
+                f'SELECT {order_clause} FROM "{table_name}" ORDER BY {order_clause}'
+            ):
+                hasher.update(canonical(list(row)).encode("utf-8") + b"\n")
+    return hasher.hexdigest()
+
+
+def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
+    """备份同部署配套文件与 Bilibili 私有目录（支持失败时完整还原）。"""
+    companions = []
+    companion_root = backup_dir / "companions"
+    seen_files: set[Path] = set()
+    for idx, engine_file in enumerate(
+        (config.data_dir / "engine.json", config.data_dir.parent / "engine.json")
+    ):
+        if engine_file.is_file():
+            resolved = engine_file.resolve()
+            if resolved in seen_files:
+                continue
+            seen_files.add(resolved)
+            dst = companion_root / f"engine-{idx}.json"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(engine_file, dst)
+            companions.append({"kind": "file", "source": str(engine_file), "backup": str(dst)})
+
+    bili_dirs: list[Path] = []
+    if config.bilibili is not None:
+        bili_dirs.append(config.bilibili.state_root)
+    sibling_bili = config.data_dir.parent / "bilibili-private"
+    if sibling_bili.is_dir() and sibling_bili.resolve() not in {p.resolve() for p in bili_dirs}:
+        bili_dirs.append(sibling_bili)
+    for idx, bili_dir in enumerate(bili_dirs):
+        if bili_dir.is_dir():
+            dst = companion_root / f"bilibili-private-{idx}"
+            shutil.copytree(bili_dir, dst)
+            companions.append({"kind": "dir", "source": str(bili_dir), "backup": str(dst)})
+    return companions
+
+
+def _restore_companions(companions: list[dict]) -> None:
+    """在回退时按清单恢复升级前的配套配置文件与私有目录。"""
+    for item in companions:
+        src = Path(item["source"])
+        bkp = Path(item["backup"])
+        if item["kind"] == "file" and bkp.is_file():
+            tmp = src.with_name(f".{src.name}.{uid()}.restore.tmp")
+            shutil.copy2(bkp, tmp)
+            os.replace(tmp, src)
+        elif item["kind"] == "dir" and bkp.is_dir():
+            staging = src.with_name(f".{src.name}.{uid()}.restore.tmp")
+            shutil.copytree(bkp, staging)
+            old_dir = src.with_name(f".{src.name}.{uid()}.old.tmp")
+            if src.exists():
+                src.rename(old_dir)
+            try:
+                staging.rename(src)
+            except BaseException:
+                if old_dir.exists() and not src.exists():
+                    old_dir.rename(src)
+                raise
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _valid_deployment_id(value) -> bool:
+    try:
+        parsed = UUID(value)
+        return parsed.version == 4 and str(parsed) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def inspect_database(database_path: Path) -> dict:
+    """严格只读识别数据库：区分空库、v5 可升级、v6 现行与不受支持库，绝不写盘或产生 WAL。"""
+    path = Path(database_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return {"status": "empty", "version": None, "deployment_id": None}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            if not rows:
+                return {"status": "empty", "version": None, "deployment_id": None}
+            actual = {name: db.normalize_sql(sql) for name, sql in rows if sql}
+            if actual == _V6_EXPECTED_DDL:
+                ver_rows = conn.execute(
+                    "SELECT id, version, deployment_id FROM schema_version"
+                ).fetchall()
+                if (
+                    len(ver_rows) == 1
+                    and ver_rows[0][0] == "core"
+                    and ver_rows[0][1] == db.SCHEMA_VERSION
+                    and _valid_deployment_id(ver_rows[0][2])
+                ):
+                    return {
+                        "status": "v6_current",
+                        "version": db.SCHEMA_VERSION,
+                        "deployment_id": ver_rows[0][2],
+                    }
+            if actual == _V5_EXPECTED_DDL:
+                ver_rows = conn.execute(
+                    "SELECT id, version, deployment_id FROM schema_version"
+                ).fetchall()
+                if (
+                    len(ver_rows) == 1
+                    and ver_rows[0][0] == "core"
+                    and ver_rows[0][1] == V5_SCHEMA_VERSION
+                    and _valid_deployment_id(ver_rows[0][2])
+                ):
+                    return {
+                        "status": "v5_upgradeable",
+                        "version": V5_SCHEMA_VERSION,
+                        "deployment_id": ver_rows[0][2],
+                    }
+    except sqlite3.DatabaseError:
+        pass
+    return {"status": "unsupported", "version": None, "deployment_id": None}
+
+
+def _consistent_sqlite_backup(source: Path, dest: Path) -> None:
+    """使用 SQLite 在线备份 API 生成一致快照（兼容 WAL），并核验完整性与外键。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
+        closing(sqlite3.connect(dest)) as dst,
+    ):
+        src.backup(dst)
+    with closing(sqlite3.connect(dest)) as verify:
+        verify.execute("PRAGMA foreign_keys=ON")
+        integrity = verify.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise Problem("backup_failed", "升级前一致备份完整性校验失败", 503)
+        if verify.execute("PRAGMA foreign_key_check").fetchall():
+            raise Problem("backup_failed", "升级前一致备份外键一致性校验失败", 503)
+
+
+def _business_row_counts(database_path: Path) -> dict[str, int]:
+    with closing(sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        return {
+            table_name: conn.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0]
+            for table_name in TRACKED_BUSINESS_TABLES
+        }
+
+
+def _compile_v6_ddl() -> tuple[dict[str, str], dict[str, str]]:
+    mem_engine = create_engine("sqlite:///:memory:")
+    try:
+        tables = {
+            t.name: str(CreateTable(t).compile(mem_engine)) for t in db.metadata.tables.values()
+        }
+        indexes = {}
+        for relation in db.metadata.tables.values():
+            for idx in relation.indexes:
+                indexes[idx.name] = str(CreateIndex(idx).compile(mem_engine))
+        return tables, indexes
+    finally:
+        mem_engine.dispose()
+
+
+def _execute_v5_to_v6_sql(database_path: Path) -> None:
+    """在单一 SQLite 事务内完成 v5 → v6 结构与数据迁移，保留所有历史数据并移除 accounts.status。"""
+    table_ddl, index_ddl = _compile_v6_ddl()
+    rebuilt_tables = [
+        "accounts",
+        "account_maintenance",
+        "upload_units",
+        "tasks",
+        "remote_queries",
+        "leases",
+        "events",
+        "resolutions",
+    ]
+    new_tables = [
+        "upload_drafts",
+        "directory_ledgers",
+        "directory_operations",
+        "submission_batches",
+        "batch_members",
+        "directory_attempts",
+        "engine_operations",
+        "schedule_run_directory_operations",
+    ]
+    new_indexes = [
+        "one_active_directory_attempt",
+        "one_engine_op_per_task_round",
+        "one_engine_op_per_dir_round",
+        "one_task_remote_query_gen",
+        "one_dir_remote_query_gen",
+    ]
+
+    with closing(sqlite3.connect(database_path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA legacy_alter_table=ON")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # 1. 创建全部新增表
+            for name in new_tables:
+                conn.execute(table_ddl[name])
+
+            # 2. 先卸除会被重建表上的非自动索引，随后逐表“建新名临时表→搬迁数据→删旧表→改名”
+            conn.execute("DROP INDEX IF EXISTS one_active_account_maintenance")
+            conn.execute("DROP INDEX IF EXISTS one_occupied_slot")
+
+            for name in rebuilt_tables:
+                conn.execute(f'ALTER TABLE "{name}" RENAME TO "__v5_{name}"')
+                conn.execute(table_ddl[name])
+
+            # accounts：移除废弃 status 列，历史 status != 'ACTIVE' 保守折叠为 enabled = 0
+            conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, platform, reference, display_name, concurrency_limit,
+                    remote_user_id, credential_reference, enabled, version, preferences
+                )
+                SELECT
+                    id, platform, reference, display_name, concurrency_limit,
+                    remote_user_id, credential_reference,
+                    CASE WHEN status != 'ACTIVE' THEN 0 ELSE enabled END,
+                    version, '{}'
+                FROM __v5_accounts
+                """
+            )
+            # account_maintenance：历史记录均为 Bilibili 账号维护
+            conn.execute(
+                """
+                INSERT INTO account_maintenance (
+                    id, account_id, platform, kind, status, generation, expected_mid,
+                    old_credential_reference, credential_reference, execution, result,
+                    error, created_at, updated_at
+                )
+                SELECT
+                    id, account_id, 'bilibili', kind, status, generation, expected_mid,
+                    old_credential_reference, credential_reference, execution, result,
+                    error, created_at, updated_at
+                FROM __v5_account_maintenance
+                """
+            )
+            # upload_units：放宽 mode 约束至包含 file_set
+            conn.execute(
+                """
+                INSERT INTO upload_units (id, work_id, logical_id, mode, snapshot)
+                SELECT id, work_id, logical_id, mode, snapshot FROM __v5_upload_units
+                """
+            )
+            # tasks：新增可空 parent_directory_operation_id
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, work_id, unit_id, target_id, ledger_id, account_id,
+                    previous_task_id, parent_directory_operation_id, submission_round,
+                    status, version, snapshot, execution_type, scheduled_at,
+                    max_lateness_seconds, retry_policy, attempt_count, next_attempt_at,
+                    current_attempt_id, fence, cancel_requested_at, created_at,
+                    updated_at, completed_at
+                )
+                SELECT
+                    id, work_id, unit_id, target_id, ledger_id, account_id,
+                    previous_task_id, NULL, submission_round,
+                    status, version, snapshot, execution_type, scheduled_at,
+                    max_lateness_seconds, retry_policy, attempt_count, next_attempt_at,
+                    current_attempt_id, fence, cancel_requested_at, created_at,
+                    updated_at, completed_at
+                FROM __v5_tasks
+                """
+            )
+            # remote_queries：历史记录均关联 task_id
+            conn.execute(
+                """
+                INSERT INTO remote_queries (
+                    id, account_id, task_id, directory_operation_id, status, generation,
+                    execution, result, error, started_at, ended_at
+                )
+                SELECT
+                    id, account_id, task_id, NULL, status, generation,
+                    execution, result, error, started_at, ended_at
+                FROM __v5_remote_queries
+                """
+            )
+            # leases：历史租约均归属 task
+            conn.execute(
+                """
+                INSERT INTO leases (
+                    id, scope, slot, owner_kind, attempt_id, directory_attempt_id,
+                    generation, expires_at, released_at
+                )
+                SELECT
+                    id, scope, slot, 'task', attempt_id, NULL,
+                    generation, expires_at, released_at
+                FROM __v5_leases
+                """
+            )
+            # events：新增目录操作可空关联列
+            conn.execute(
+                """
+                INSERT INTO events (
+                    id, aggregate_id, sequence, task_id, attempt_id,
+                    directory_operation_id, directory_attempt_id, type, payload, created_at
+                )
+                SELECT
+                    id, aggregate_id, sequence, task_id, attempt_id,
+                    NULL, NULL, type, payload, created_at
+                FROM __v5_events
+                """
+            )
+            # resolutions：新增目录操作人工处置可空列
+            conn.execute(
+                """
+                INSERT INTO resolutions (
+                    id, task_id, attempt_id, directory_operation_id, directory_attempt_id,
+                    conclusion, reason, evidence_refs, source, created_at
+                )
+                SELECT
+                    id, task_id, attempt_id, NULL, NULL,
+                    conclusion, reason, evidence_refs, source, created_at
+                FROM __v5_resolutions
+                """
+            )
+
+            for name in rebuilt_tables:
+                conn.execute(f'DROP TABLE "__v5_{name}"')
+            conn.execute("PRAGMA legacy_alter_table=OFF")
+
+            # 3. 重建与新建全部部分唯一索引
+            conn.execute(index_ddl["one_active_account_maintenance"])
+            conn.execute(index_ddl["one_occupied_slot"])
+            for idx_name in new_indexes:
+                conn.execute(index_ddl[idx_name])
+
+            # 4. 升级版本号（严格保留原 deployment_id）
+            conn.execute(
+                "UPDATE schema_version SET version = ? WHERE id = 'core'",
+                (db.SCHEMA_VERSION,),
+            )
+
+            # 5. 提交前做完整完整性与外键核查（PRAGMA foreign_keys 在事务内为 no-op，提交后再开新连接复核）
+            fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_errors:
+                raise Problem("migration_failed", f"升级后外键校验失败: {fk_errors[:3]}", 503)
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise Problem("migration_failed", "升级后数据库完整性校验失败", 503)
+
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    # 独立连接显式开启外键后再复核一次，确保提交后外键与完整性 100% 干净
+    with closing(sqlite3.connect(database_path)) as verify:
+        verify.execute("PRAGMA foreign_keys=ON")
+        if verify.execute("PRAGMA foreign_key_check").fetchall():
+            raise Problem("migration_failed", "升级提交后外键复核失败", 503)
+        integrity = verify.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise Problem("migration_failed", "升级提交后完整性复核失败", 503)
+
+
+def upgrade_v5_to_v6(config, *, fault=None) -> dict:
+    """将 0.2.0 正式版（格式 v5）数据库一步升级到 v6，含独占锁、一致备份、配套目录快照、崩溃续跑与全量校验。"""
+    fault = fault or (lambda _stage: None)
+    with _migration_lock(config.data_dir):
+        return _upgrade_v5_to_v6_locked(config, fault=fault)
+
+
+def _upgrade_v5_to_v6_locked(config, *, fault) -> dict:
+    state_path = config.data_dir / MIGRATION_STATE_FILENAME
+    existing_state = None
+    if state_path.exists():
+        try:
+            existing_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Problem("migration_incomplete", "升级状态文件损坏，请先人工核查", 503) from exc
+
+    info = inspect_database(config.database)
+
+    # 场景 1：上次在 SQL COMMIT 后、落盘 completed（甚至 db_upgraded）前中断，安全执行收尾
+    if existing_state and existing_state.get("stage") in ("backup_verified", "db_upgraded"):
+        if info["status"] == "v6_current" and info["deployment_id"] == existing_state.get(
+            "deployment_id"
+        ):
+            final_state = {
+                **existing_state,
+                "stage": "completed",
+                "completed_at": now(),
+                "post_upgrade_counts": _business_row_counts(config.database),
+                "post_upgrade_fingerprint": _database_content_fingerprint(config.database),
+            }
+            write_json(state_path, final_state)
+            return {
+                "status": "finalized",
+                "deployment_id": info["deployment_id"],
+                "backup_database": final_state["backup_database"],
+            }
+        if existing_state.get("stage") == "db_upgraded":
+            raise Problem("migration_incomplete", "中断的升级状态与当前数据库不符", 503)
+
+    # 场景 2：已是完整 v6 且无未完成状态
+    if info["status"] == "v6_current":
+        if existing_state and existing_state.get("stage") not in ("completed", "rolled_back"):
+            raise Problem("migration_incomplete", "存在未收尾的升级状态，请核对备份", 503)
+        return {
+            "status": "already_upgraded",
+            "deployment_id": info["deployment_id"],
+            "backup_database": existing_state.get("backup_database") if existing_state else None,
+        }
+
+    # 场景 3：拒绝任何非 0.2.0 v5 精确结构的库（含 v1、v4、损坏库或陌生库），原库零修改
+    if info["status"] != "v5_upgradeable":
+        raise Problem(
+            "unsupported_database",
+            "仅支持从 0.2.0 正式版（格式 v5）一步升级；保留原库并停止",
+            503,
+        )
+
+    _check_no_active_v5_executions(config.database, lease_window_seconds=config.lease_seconds)
+
+    deployment_id = info["deployment_id"]
+    upgrade_id = uid()
+    backup_dir = config.data_dir / "backups" / f"v5-pre-upgrade-{upgrade_id}"
+    backup_db = backup_dir / "core.sqlite3"
+    _consistent_sqlite_backup(config.database, backup_db)
+    companion_backups = _snapshot_companions(config, backup_dir)
+
+    state = {
+        "upgrade_id": upgrade_id,
+        "deployment_id": deployment_id,
+        "source_version": V5_SCHEMA_VERSION,
+        "target_version": db.SCHEMA_VERSION,
+        "stage": "backup_verified",
+        "backup_database": str(backup_db),
+        "companion_backups": companion_backups,
+        "started_at": now(),
+    }
+    write_json(state_path, state)
+    fault("after_backup_verified")
+
+    _execute_v5_to_v6_sql(config.database)
+    fault("after_sql_commit")
+
+    state["stage"] = "db_upgraded"
+    state["db_upgraded_at"] = now()
+    write_json(state_path, state)
+    fault("after_db_upgraded")
+
+    # 升级后用严格校验确认结构 100% 匹配新版 v6
+    post_info = inspect_database(config.database)
+    if post_info["status"] != "v6_current" or post_info["deployment_id"] != deployment_id:
+        raise Problem("migration_failed", "升级后数据库未通过新版 v6 严格结构校验", 503)
+
+    state["stage"] = "completed"
+    state["completed_at"] = now()
+    state["post_upgrade_counts"] = _business_row_counts(config.database)
+    state["post_upgrade_fingerprint"] = _database_content_fingerprint(config.database)
+    write_json(state_path, state)
+    return {
+        "status": "upgraded",
+        "deployment_id": deployment_id,
+        "backup_database": str(backup_db),
+    }
+
+
+def rollback_v5_upgrade(config) -> dict:
+    """将升级后的数据库与配套文件原子恢复到升级前 v5 一致备份；若新版已有任何写入或变更则拒绝静默回退。"""
+    with _migration_lock(config.data_dir):
+        return _rollback_v5_upgrade_locked(config)
+
+
+def _rollback_v5_upgrade_locked(config) -> dict:
+    state_path = config.data_dir / MIGRATION_STATE_FILENAME
+    if not state_path.exists():
+        raise Problem("rollback_unavailable", "未找到升级状态记录，无法自动回退", 409)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Problem("rollback_unavailable", "升级状态文件损坏，无法自动回退", 409) from exc
+    if state.get("stage") == "rolled_back":
+        return {"status": "already_rolled_back", "deployment_id": state.get("deployment_id")}
+    backup_db = Path(state["backup_database"])
+    if not backup_db.is_file() or inspect_database(backup_db)["status"] != "v5_upgradeable":
+        raise Problem("rollback_unavailable", "升级前 v5 备份缺失或已损坏", 409)
+
+    info = inspect_database(config.database)
+    if info["status"] == "v6_current":
+        expected_fp = state.get("post_upgrade_fingerprint")
+        if expected_fp and _database_content_fingerprint(config.database) != expected_fp:
+            raise Problem(
+                "rollback_blocked",
+                "升级后数据库已有新增或变更记录，禁止静默回退丢弃数据",
+                409,
+            )
+        if (
+            state.get("post_upgrade_counts")
+            and _business_row_counts(config.database) != state["post_upgrade_counts"]
+        ):
+            raise Problem(
+                "rollback_blocked",
+                "升级后已产生新的业务记录，禁止静默回退丢弃新增数据",
+                409,
+            )
+
+    # 先将备份还原到同目录临时文件并完成完整性校验，再原子替换主库并清理旧 WAL/SHM 旁路文件
+    temp_restore = config.database.with_name(f".{config.database.name}.{uid()}.restore.tmp")
+    try:
+        _consistent_sqlite_backup(backup_db, temp_restore)
+        if inspect_database(temp_restore)["status"] != "v5_upgradeable":
+            raise Problem("rollback_unavailable", "临时还原快照未通过 v5 结构校验", 503)
+        os.replace(temp_restore, config.database)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(config.database) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+    finally:
+        if temp_restore.exists():
+            temp_restore.unlink(missing_ok=True)
+
+    _restore_companions(state.get("companion_backups", []))
+
+    state["stage"] = "rolled_back"
+    state["rolled_back_at"] = now()
+    write_json(state_path, state)
+    return {"status": "rolled_back", "deployment_id": state.get("deployment_id")}

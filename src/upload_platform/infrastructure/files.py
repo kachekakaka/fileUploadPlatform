@@ -69,12 +69,89 @@ def relative_path(value):
     return path
 
 
-@contextmanager
-def open_asset(directory, relative, *, text=False, fixed_root=False):
+def reject_reparse_root(raw_directory: str) -> None:
+    """在 resolve() 之前检查源目录自身及可达父链是否为符号链接、目录联接或重解析点。"""
+    normalized = Path(lexical_root(str(raw_directory)))
+    current = normalized
+    while True:
+        if is_reparse_point(current):
+            raise Problem(
+                "unsupported_reparse_point",
+                "源根目录或其路径段不能是符号链接、目录联接或重解析点",
+                details={"directory": str(normalized), "segment": str(current)},
+            )
+        if current.parent == current:
+            break
+        current = current.parent
+
+
+def directory_info(directory, relative, *, fixed_root=False):
+    """校验 file_set 声明的本地目录真实存在、可读、非普通文件且不经由任何重解析点。"""
     root = root_path(directory)
     if fixed_root and root != Path(directory):
         raise Problem("invalid_path", "已校验的目录位置已改变")
     rel = relative_path(relative)
+    reject_reparse_chain(root, rel)
+    candidate = root / rel
+    try:
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_dir():
+            raise OSError()
+        # 核验目录可读性（不读取任何文件内容）
+        with os.scandir(candidate):
+            pass
+    except (OSError, RuntimeError) as exc:
+        raise Problem(
+            "invalid_path",
+            "目录不存在、不可读、不是文件夹或已越出作品目录",
+            details={"relative_path": rel},
+        ) from exc
+    return {"relative_path": rel}
+
+
+def is_reparse_point(path: Path) -> bool:
+    """检查路径本身是否为符号链接、目录联接或其他重解析点（不跟随目标）。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise Problem(
+            "invalid_path", "无法检查路径属性或缺少访问权限", details={"path": str(path)}
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def reject_reparse_chain(root: Path, rel: str):
+    """逐段检查从 root 到 rel 的所有已存在路径段，拒绝符号链接、目录联接和重解析点。"""
+    current = root
+    if is_reparse_point(current):
+        raise Problem(
+            "unsupported_reparse_point",
+            "源根目录不能是符号链接或目录联接",
+            details={"relative_path": rel},
+        )
+    for segment in rel.split("/"):
+        current = current / segment
+        if is_reparse_point(current):
+            raise Problem(
+                "unsupported_reparse_point",
+                "文件集默认不跟随符号链接、目录联接或重解析点",
+                details={"relative_path": rel, "segment": segment},
+            )
+
+
+@contextmanager
+def open_asset(directory, relative, *, text=False, fixed_root=False, reject_reparse=False):
+    root = root_path(directory)
+    if fixed_root and root != Path(directory):
+        raise Problem("invalid_path", "已校验的目录位置已改变")
+    rel = relative_path(relative)
+    if reject_reparse:
+        reject_reparse_chain(root, rel)
     candidate = root / rel
     handle = None
     try:
@@ -113,8 +190,10 @@ def open_asset(directory, relative, *, text=False, fixed_root=False):
         handle.close()
 
 
-def asset_info(directory, relative, *, fixed_root=False):
-    with open_asset(directory, relative, fixed_root=fixed_root) as handle:
+def asset_info(directory, relative, *, fixed_root=False, reject_reparse=False):
+    with open_asset(
+        directory, relative, fixed_root=fixed_root, reject_reparse=reject_reparse
+    ) as handle:
         info = os.fstat(handle.fileno())
         return {
             "relative_path": relative_path(relative),

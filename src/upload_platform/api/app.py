@@ -17,6 +17,7 @@ from upload_platform.application.contracts import (
     Registration,
     Submission,
     ResolutionRequest,
+    DirectoryResolutionRequest,
     ScheduleRequest,
     SchedulePatch,
     Empty,
@@ -26,7 +27,18 @@ from upload_platform.application.contracts import (
 )
 from upload_platform.application.service import Service
 from upload_platform.application import collections
-from upload_platform.application.dashboard import Dashboard, TaskDetail, TaskPage
+from upload_platform.application.dashboard import (
+    BatchCancelResponse,
+    BatchDetail,
+    Dashboard,
+    DirectoryEventPage,
+    DirectoryOperationCancelResponse,
+    DirectoryOperationDetail,
+    DirectoryOperationResubmitResponse,
+    DirectoryResolutionResponse,
+    TaskDetail,
+    TaskPage,
+)
 from upload_platform.application.submissions import UnifiedSubmissions
 from upload_platform.api import web
 from upload_platform.application.remote_queries import RemoteQueries
@@ -354,7 +366,7 @@ def create_app(config=None, database=None, service=None):
         cursor: str | None = None,
         work_id: str | None = None,
         status: str | None = None,
-        platform: Literal["bilibili", "fake"] | None = None,
+        platform: Literal["bilibili", "baidu", "fake"] | None = None,
         account_id: str | None = None,
         since: str | None = None,
         until: str | None = None,
@@ -537,6 +549,56 @@ def create_app(config=None, database=None, service=None):
     @app.get(prefix + "/schedule-runs/{run_id}")
     def schedule_run(run_id: str):
         return schedules.run_detail(run_id)
+
+    @app.get(prefix + "/batches/{batch_id}", response_model=BatchDetail)
+    def batch_detail(batch_id: str, request: Request):
+        return web.management_view(request, service.batch(batch_id))
+
+    @app.post(prefix + "/batches/{batch_id}/cancel", response_model=BatchCancelResponse)
+    def batch_cancel(batch_id: str, body: Empty, request: Request):
+        return response(service.cancel_batch(batch_id, key(request), body))
+
+    @app.get(
+        prefix + "/directory-operations/{operation_id}",
+        response_model=DirectoryOperationDetail,
+    )
+    def directory_operation_detail(operation_id: str, request: Request):
+        return web.management_view(request, service.directory_operation(operation_id))
+
+    @app.post(
+        prefix + "/directory-operations/{operation_id}/cancel",
+        response_model=DirectoryOperationCancelResponse,
+    )
+    def directory_operation_cancel(operation_id: str, body: Empty, request: Request):
+        return response(service.cancel_directory_operation(operation_id, key(request), body))
+
+    @app.post(
+        prefix + "/directory-operations/{operation_id}/resubmit",
+        status_code=201,
+        response_model=DirectoryOperationResubmitResponse,
+    )
+    def directory_operation_resubmit(operation_id: str, body: Submission, request: Request):
+        return response(service.resubmit_directory_operation(operation_id, key(request), body))
+
+    @app.post(
+        prefix + "/directory-operations/{operation_id}/resolve",
+        response_model=DirectoryResolutionResponse,
+    )
+    def directory_operation_resolve(
+        operation_id: str, body: DirectoryResolutionRequest, request: Request
+    ):
+        return response(service.resolve_directory_operation(operation_id, key(request), body))
+
+    @app.get(
+        prefix + "/directory-operations/{operation_id}/events",
+        response_model=DirectoryEventPage,
+    )
+    def directory_operation_events(
+        operation_id: str,
+        after_sequence: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=200),
+    ):
+        return service.directory_event_page(operation_id, after_sequence, limit)
 
     @app.get(prefix + "/platforms")
     def platforms():

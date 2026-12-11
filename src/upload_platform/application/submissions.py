@@ -76,6 +76,12 @@ class SubmissionReceipt(StrictModel):
     task_ids: list[str]
     status: Literal["accepted"]
     config_version: Version
+    batch_id: str | None = None
+    directory_operation_ids: list[str] | None = None
+    owned_task_ids: list[str] | None = None
+    referenced_task_ids: list[str] | None = None
+    owned_directory_operation_ids: list[str] | None = None
+    referenced_directory_operation_ids: list[str] | None = None
 
 
 class WorkRegistration(StrictModel):
@@ -91,9 +97,19 @@ class TaskResult(StrictModel):
     collection: CollectionSummary | None = None
 
 
+class DirectoryOperationResult(StrictModel):
+    directory_operation_id: str
+    remote_path: str
+    status: str
+    result_source: str | None = None
+    remote_fs_id: str | None = None
+
+
 class SubmissionStatus(StrictModel):
     work_id: str
     tasks: list[TaskResult]
+    batch_id: str | None = None
+    directory_operations: list[DirectoryOperationResult] | None = None
 
 
 @dataclass(frozen=True)
@@ -146,7 +162,8 @@ class UnifiedSubmissions:
     def prepare(self, paths, expected=None, *, for_registration=False):
         manifest, root, revision = read_submission_manifest(paths, expected)
         prepared = self.service.prepare_work(root, manifest, fixed_root=True)
-        if not for_registration and not prepared["expanded"]:
+        has_targets = bool(prepared["expanded"] or prepared.get("expanded_directories"))
+        if not for_registration and not has_targets:
             raise Problem("no_targets", "没有启用的上传目标")
         return {
             **prepared,
@@ -172,7 +189,9 @@ class UnifiedSubmissions:
             "expires_at": utc(expires),
         }
         if for_registration:
-            response["has_enabled_targets"] = bool(prepared["expanded"])
+            response["has_enabled_targets"] = bool(
+                prepared["expanded"] or prepared.get("expanded_directories")
+            )
         return response
 
     def manual(self, request, *, for_registration=False):
@@ -210,12 +229,26 @@ class UnifiedSubmissions:
 
         def action(conn, prepared):
             saved = self.service.submit_prepared(conn, prepared, Submission())
-            return {
+            receipt = {
                 "work_id": saved["work_id"],
                 "task_ids": [task["task_id"] for task in saved["tasks"]],
                 "status": "accepted",
                 "config_version": prepared["config_version"],
             }
+            if "batch_id" in saved:
+                receipt["batch_id"] = saved["batch_id"]
+                receipt["directory_operation_ids"] = [
+                    d["directory_operation_id"] for d in saved.get("directory_operations", [])
+                ]
+                receipt["owned_task_ids"] = saved.get("owned_task_ids", [])
+                receipt["referenced_task_ids"] = saved.get("referenced_task_ids", [])
+                receipt["owned_directory_operation_ids"] = saved.get(
+                    "owned_directory_operation_ids", []
+                )
+                receipt["referenced_directory_operation_ids"] = saved.get(
+                    "referenced_directory_operation_ids", []
+                )
+            return receipt
 
         return self.service.mutate(SCOPE, key, request, prepare, action, 201)
 
@@ -233,14 +266,35 @@ class UnifiedSubmissions:
 
         original = self.result(key)
         ids = original["task_ids"]
+        dir_ids = original.get("directory_operation_ids")
         with self.service.database.read() as conn:
-            tasks = db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(ids)))
-            attach(conn, tasks)
+            tasks = db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(ids))) if ids else []
+            if tasks:
+                attach(conn, tasks)
             by_id = {row["id"]: row for row in tasks}
-            receipts = {
-                row["task_id"]: row["evidence"]
-                for row in db.many(conn, select(db.receipts).where(db.receipts.c.task_id.in_(ids)))
-            }
+            receipts = (
+                {
+                    row["task_id"]: row["evidence"]
+                    for row in db.many(
+                        conn, select(db.receipts).where(db.receipts.c.task_id.in_(ids))
+                    )
+                }
+                if ids
+                else {}
+            )
+            dir_by_id = (
+                {
+                    row["id"]: row
+                    for row in db.many(
+                        conn,
+                        select(db.directory_operations).where(
+                            db.directory_operations.c.id.in_(dir_ids)
+                        ),
+                    )
+                }
+                if dir_ids
+                else {}
+            )
         results = []
         for task_id in ids:
             task = by_id[task_id]
@@ -256,4 +310,22 @@ class UnifiedSubmissions:
                     collection=collection or None,
                 )
             )
-        return SubmissionStatus(work_id=original["work_id"], tasks=results)
+        dir_results = None
+        if dir_ids is not None:
+            dir_results = [
+                DirectoryOperationResult(
+                    directory_operation_id=did,
+                    remote_path=dir_by_id[did]["remote_path"],
+                    status=dir_by_id[did]["status"],
+                    result_source=dir_by_id[did]["result_source"],
+                    remote_fs_id=dir_by_id[did]["remote_fs_id"],
+                )
+                for did in dir_ids
+                if did in dir_by_id
+            ]
+        return SubmissionStatus(
+            work_id=original["work_id"],
+            tasks=results,
+            batch_id=original.get("batch_id"),
+            directory_operations=dir_results,
+        )

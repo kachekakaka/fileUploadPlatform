@@ -44,10 +44,11 @@ def timestamp(value):
         raise Problem("invalid_time", "时间必须是带时区的 RFC3339 时间") from exc
 
 
-TERMINAL = {"SUCCEEDED", "FAILED", "UNCERTAIN", "CANCELLED", "EXPIRED"}
+TERMINAL = {"SUCCEEDED", "FAILED", "UNCERTAIN", "CANCELLED", "EXPIRED", "BLOCKED"}
 DEFINITE = TERMINAL - {"UNCERTAIN"}
 ACTIVE_ATTEMPTS = {"CREATED", "STARTING", "RUNNING"}
 TASK_TRANSITIONS = {
+    "WAITING_DEPENDENCY": {"QUEUED", "BLOCKED", "CANCELLED", "EXPIRED"},
     "QUEUED": {"CLAIMED", "CANCELLED", "EXPIRED"},
     "CLAIMED": {"VALIDATING", "RECOVERY_PENDING", "CANCELLED", "RETRY_WAIT", "FAILED"},
     "VALIDATING": {"RUNNING", "RECOVERY_PENDING", "CANCELLED", "RETRY_WAIT", "FAILED"},
@@ -59,6 +60,22 @@ TASK_TRANSITIONS = {
     "FAILED": set(),
     "CANCELLED": set(),
     "EXPIRED": set(),
+    "BLOCKED": set(),
+}
+DIRECTORY_TRANSITIONS = {
+    "WAITING_DEPENDENCY": {"QUEUED", "BLOCKED", "CANCELLED", "EXPIRED"},
+    "QUEUED": {"CLAIMED", "CANCELLED", "EXPIRED"},
+    "CLAIMED": {"VALIDATING", "RECOVERY_PENDING", "CANCELLED", "RETRY_WAIT", "FAILED"},
+    "VALIDATING": {"RUNNING", "RECOVERY_PENDING", "CANCELLED", "RETRY_WAIT", "FAILED"},
+    "RUNNING": {"SUCCEEDED", "RETRY_WAIT", "FAILED", "UNCERTAIN", "CANCELLED", "RECOVERY_PENDING"},
+    "RETRY_WAIT": {"CLAIMED", "CANCELLED"},
+    "RECOVERY_PENDING": {"SUCCEEDED", "RETRY_WAIT", "FAILED", "UNCERTAIN", "CANCELLED"},
+    "UNCERTAIN": {"SUCCEEDED", "FAILED"},
+    "SUCCEEDED": set(),
+    "FAILED": set(),
+    "CANCELLED": set(),
+    "EXPIRED": set(),
+    "BLOCKED": set(),
 }
 ATTEMPT_TRANSITIONS = {
     "CREATED": {"STARTING", "RETRYABLE_FAILURE", "PERMANENT_FAILURE", "CANCELLED"},
@@ -71,8 +88,13 @@ ATTEMPT_TRANSITIONS = {
 }
 
 
-def transition(old, new, *, attempt=False):
-    table = ATTEMPT_TRANSITIONS if attempt else TASK_TRANSITIONS
+def transition(old, new, *, attempt=False, directory=False):
+    if attempt:
+        table = ATTEMPT_TRANSITIONS
+    elif directory:
+        table = DIRECTORY_TRANSITIONS
+    else:
+        table = TASK_TRANSITIONS
     if new not in table.get(old, set()):
         raise Problem("invalid_transition", f"不允许状态转换 {old} → {new}", 409)
 

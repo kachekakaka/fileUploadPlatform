@@ -19,6 +19,7 @@ class Config:
     busy_timeout_ms: int = 5000
     requests_dir: Path | None = None
     bilibili: object | None = None
+    baidu: object | None = None
     dashboard_dir: Path | None = None
 
     def __post_init__(self):
@@ -27,15 +28,32 @@ class Config:
         from upload_platform.infrastructure.files import lexical_root
 
         lexical_root(str(self.data_dir))
+        data = self.data_dir.resolve()
+        isolated_roots: list[tuple[str, Path]] = [("Core 数据目录", data)]
+
+        def register_isolated(label: str, candidate: Path) -> None:
+            resolved = candidate.resolve()
+            for existing_label, existing in isolated_roots:
+                if (
+                    resolved == existing
+                    or resolved.is_relative_to(existing)
+                    or existing.is_relative_to(resolved)
+                ):
+                    raise Problem("configuration", f"{label}必须与 {existing_label} 分离")
+            isolated_roots.append((label, resolved))
+
         if self.bilibili is not None:
             from upload_platform.adapters.bilibili.config import EngineConfig
 
             if not isinstance(self.bilibili, EngineConfig):
                 raise Problem("configuration", "Bilibili 部署配置类型无效")
-            state = self.bilibili.state_root.resolve()
-            data = self.data_dir.resolve()
-            if state == data or state.is_relative_to(data) or data.is_relative_to(state):
-                raise Problem("configuration", "引擎私有状态目录必须与 Core 数据目录分离")
+            register_isolated("Bilibili 引擎私有状态目录", self.bilibili.state_root)
+        if self.baidu is not None:
+            from upload_platform.adapters.baidu.config import BaiduEngineConfig
+
+            if not isinstance(self.baidu, BaiduEngineConfig):
+                raise Problem("configuration", "百度网盘部署配置类型无效")
+            register_isolated("百度网盘引擎私有状态目录", self.baidu.state_root)
         if self.requests_dir is not None:
             lexical_root(str(self.requests_dir))
         if self.dashboard_dir is not None:
@@ -105,4 +123,8 @@ class Config:
             from upload_platform.adapters.bilibili.config import EngineConfig
 
             values["bilibili"] = EngineConfig.load(os.environ["UPLOAD_PLATFORM_BILIBILI_CONFIG"])
+        if os.getenv("UPLOAD_PLATFORM_BAIDU_CONFIG"):
+            from upload_platform.adapters.baidu.config import BaiduEngineConfig
+
+            values["baidu"] = BaiduEngineConfig.load(os.environ["UPLOAD_PLATFORM_BAIDU_CONFIG"])
         return cls(**values)

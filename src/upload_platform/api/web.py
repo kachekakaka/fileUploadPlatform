@@ -42,14 +42,18 @@ PAGE = re.compile(
 )
 READ = re.compile(
     rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
-    rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|tasks(?:/{IDENTIFIER}(?:/(?:attempts|queries|"
+    rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches/{IDENTIFIER}"
+    rf"|directory-operations/{IDENTIFIER}(?:/events)?"
+    rf"|tasks(?:/{IDENTIFIER}(?:/(?:attempts|queries|"
     rf"resolutions|events(?:/stream)?))?)?|schedules(?:/{IDENTIFIER}(?:/runs)?)?"
     rf"|schedule-runs/{IDENTIFIER}|account-login-sessions(?:/{IDENTIFIER}(?:/qr)?)?)"
 )
 WRITE = re.compile(
     rf"{PREFIX}/(?:dashboard/(?:pick-directory|works(?:/preview)?)"
     rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
-    rf"|accounts/{IDENTIFIER}|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
+    rf"|accounts/{IDENTIFIER}|batches/{IDENTIFIER}/cancel"
+    rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve)"
+    rf"|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
     rf"|schedules(?:/{IDENTIFIER})?)"
 )
 
@@ -203,7 +207,12 @@ def attach_web(app, config, dashboard, submissions):
     def preview(body: SubmissionPaths):
         return submissions.preview(body)
 
-    @app.post(SUBMIT, response_model=SubmissionReceipt, status_code=201)
+    @app.post(
+        SUBMIT,
+        response_model=SubmissionReceipt,
+        response_model_exclude_none=True,
+        status_code=201,
+    )
     def submit(
         body: AutomaticSubmission | ManualSubmission,
         request: Request,
@@ -212,11 +221,11 @@ def attach_web(app, config, dashboard, submissions):
         _, receipt = submissions.submit(key(request, idempotency_key), body)
         return receipt
 
-    @app.get(RESULT, response_model=SubmissionReceipt)
+    @app.get(RESULT, response_model=SubmissionReceipt, response_model_exclude_none=True)
     def result(request: Request, idempotency_key: str = Header(alias="Idempotency-Key")):
         return submissions.result(key(request, idempotency_key))
 
-    @app.get(STATUS, response_model=SubmissionStatus)
+    @app.get(STATUS, response_model=SubmissionStatus, response_model_exclude_none=True)
     def status(request: Request, idempotency_key: str = Header(alias="Idempotency-Key")):
         return submissions.status(key(request, idempotency_key))
 

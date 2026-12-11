@@ -1,0 +1,252 @@
+"""显式平台注册表：集中管理平台能力声明、账号绑定、目标校验与执行分发，拒绝未知平台回落到 Fake。"""
+
+from dataclasses import dataclass
+from typing import Callable
+
+from upload_platform.application.contracts import normalize_baidu_remote_path
+from upload_platform.domain.core import Problem
+
+
+@dataclass(frozen=True)
+class PlatformSpec:
+    id: str
+    allowed_modes: frozenset[str]
+    min_concurrency: int
+    max_concurrency: int
+    supports_directories: bool
+    bind_account: Callable[[dict, dict], None]
+    check_account_unchanged: Callable[[dict, dict], bool]
+    validate_item: Callable[[dict, object], None]
+    validate_directory: Callable[[dict, object], None]
+    describe: Callable[[object, dict, int], dict]
+
+
+def _bind_fake(account: dict, target: dict) -> None:
+    return None
+
+
+def _unchanged_fake(account: dict, target: dict) -> bool:
+    return True
+
+
+def _validate_fake_item(item: dict, config: object) -> None:
+    if item["mode"] not in ("multipart", "independent"):
+        raise Problem("invalid_manifest", "模拟平台当前仅支持视频投稿单元")
+
+
+def _reject_directories(directory_item: dict, config: object) -> None:
+    raise Problem(
+        "unsupported_operation", f"平台 {directory_item['target']['platform']} 不支持目录操作"
+    )
+
+
+def _describe_fake(config: object, login_capabilities: dict, available: int) -> dict:
+    return {
+        "id": "fake",
+        "implemented": True,
+        "configured": True,
+        "enabled": True,
+        "reason": None,
+        "available_accounts": available,
+        "engine_build": None,
+        "capabilities": {"login": False, "multipart": True, "remote_query": False},
+    }
+
+
+def _bind_bilibili(account: dict, target: dict) -> None:
+    mid = account.get("remote_user_id")
+    if not mid:
+        raise Problem("invalid_account", "Bilibili 账号缺少远端 MID")
+    target["expected_mid"] = mid
+
+
+def _unchanged_bilibili(account: dict, target: dict) -> bool:
+    return target.get("expected_mid") == account.get("remote_user_id")
+
+
+def _validate_bilibili_item(item: dict, config: object) -> None:
+    if item["mode"] not in ("multipart", "independent"):
+        raise Problem("invalid_manifest", "Bilibili 仅支持 multipart/independent 视频单元")
+    from upload_platform.adapters.bilibili.mapping import validate_item
+
+    validate_item(item, config.bilibili)
+
+
+def _describe_bilibili(config: object, login_capabilities: dict, available: int) -> dict:
+    deployment = config.bilibili
+    login = login_capabilities["gui_login"]
+    engine, error = {}, None
+    if deployment is None:
+        error = "engine_not_configured"
+    else:
+        try:
+            engine = deployment.capabilities()
+            if engine.get("upload_ready") is not True or not (
+                engine.get("verified_publish_modes")
+                or (deployment.allow_self_only and engine.get("supports_self_only") is True)
+            ):
+                error = "upload_not_open"
+        except Problem as exc:
+            error = exc.code
+    return {
+        "id": "bilibili",
+        "implemented": True,
+        "configured": deployment is not None,
+        "enabled": error is None,
+        "reason": error,
+        "available_accounts": available,
+        "engine_build": engine.get("engine_build_id"),
+        "capabilities": {
+            "login": login["available"],
+            "login_reason": login["reason"],
+            "multipart": True,
+            "self_only": bool(
+                deployment
+                and not error
+                and engine.get("supports_self_only") is True
+                and (
+                    deployment.allow_self_only
+                    or "self_only" in engine.get("verified_publish_modes", [])
+                )
+            ),
+            "hide_in_space": bool(
+                deployment
+                and not error
+                and engine.get("supports_hide_in_space") is True
+                and (deployment.allow_hide_in_space or engine.get("verified_hide_in_space") is True)
+            ),
+            "remote_query": True,
+        },
+    }
+
+
+def _bind_baidu(account: dict, target: dict) -> None:
+    uid = account.get("remote_user_id")
+    if not uid or not account.get("credential_reference"):
+        raise Problem("invalid_account", "百度网盘账号缺少稳定 UID 或凭据引用")
+    target["expected_uid"] = uid
+
+
+def _unchanged_baidu(account: dict, target: dict) -> bool:
+    return target.get("expected_uid") == account.get("remote_user_id")
+
+
+def _validate_baidu_target_and_engine(target: dict, remote_path: str, config: object) -> None:
+    deployment = getattr(config, "baidu", None)
+    if deployment is None:
+        raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
+    capabilities = deployment.capabilities()
+    if target["options"].get("conflict_policy") != "fail":
+        raise Problem("UNSUPPORTED_OPTION", "百度网盘首版冲突策略仅支持 fail")
+    if capabilities.get("implemented_conflict_fail") is not True:
+        raise Problem("UNSUPPORTED_OPTION", "当前百度引擎构建不支持 fail 冲突策略", 409)
+    try:
+        normalize_baidu_remote_path(remote_path)
+    except ValueError as exc:
+        raise Problem("invalid_path", str(exc)) from exc
+    target["engine_build_id"] = deployment.build_id
+
+
+def _validate_baidu_item(item: dict, config: object) -> None:
+    if item["mode"] != "file_set":
+        raise Problem("invalid_manifest", "百度网盘仅支持 file_set 通用文件单元")
+    _validate_baidu_target_and_engine(item["target"], item["remote_path"], config)
+
+
+def _validate_baidu_directory(directory_item: dict, config: object) -> None:
+    _validate_baidu_target_and_engine(
+        directory_item["target"], directory_item["remote_path"], config
+    )
+
+
+def _describe_baidu(config: object, login_capabilities: dict, available: int) -> dict:
+    deployment = getattr(config, "baidu", None)
+    engine, error = {}, None
+    if deployment is None:
+        error = "engine_not_configured"
+    else:
+        try:
+            engine = deployment.capabilities()
+            # P1 仅完成契约、注册表与持久化结构，受监督执行桥接由 P2/P3 落地，此处诚实声明尚未开放执行。
+            error = "execution_not_implemented"
+        except Problem as exc:
+            error = exc.code
+    return {
+        "id": "baidu",
+        "implemented": False,
+        "configured": deployment is not None,
+        "enabled": False,
+        "reason": error,
+        "available_accounts": available,
+        "engine_build": engine.get("engine_build_id"),
+        "capabilities": {
+            "login": False,
+            "login_reason": error,
+            "multipart": False,
+            "file_set": True,
+            "empty_dir": True,
+            "zero_byte": True,
+            "conflict_fail": True,
+            "remote_query": False,
+            "auth_routes": list(engine.get("auth_routes", ["qr"])),
+            "verified_execution": False,
+        },
+    }
+
+
+REGISTRY: dict[str, PlatformSpec] = {
+    "bilibili": PlatformSpec(
+        id="bilibili",
+        allowed_modes=frozenset({"multipart", "independent"}),
+        min_concurrency=1,
+        max_concurrency=3,
+        supports_directories=False,
+        bind_account=_bind_bilibili,
+        check_account_unchanged=_unchanged_bilibili,
+        validate_item=_validate_bilibili_item,
+        validate_directory=_reject_directories,
+        describe=_describe_bilibili,
+    ),
+    "baidu": PlatformSpec(
+        id="baidu",
+        allowed_modes=frozenset({"file_set"}),
+        min_concurrency=1,
+        max_concurrency=1,
+        supports_directories=True,
+        bind_account=_bind_baidu,
+        check_account_unchanged=_unchanged_baidu,
+        validate_item=_validate_baidu_item,
+        validate_directory=_validate_baidu_directory,
+        describe=_describe_baidu,
+    ),
+    "fake": PlatformSpec(
+        id="fake",
+        allowed_modes=frozenset({"multipart", "independent"}),
+        min_concurrency=1,
+        max_concurrency=100,
+        supports_directories=False,
+        bind_account=_bind_fake,
+        check_account_unchanged=_unchanged_fake,
+        validate_item=_validate_fake_item,
+        validate_directory=_reject_directories,
+        describe=_describe_fake,
+    ),
+}
+
+REGISTERED_PLATFORMS: tuple[str, ...] = tuple(REGISTRY.keys())
+
+
+def get_platform(platform_id: str) -> PlatformSpec:
+    spec = REGISTRY.get(platform_id)
+    if spec is None:
+        raise Problem("unsupported_platform", f"不支持的平台: {platform_id}")
+    return spec
+
+
+def list_platform_descriptors(
+    config: object, login_capabilities: dict, available_accounts: dict[str, int]
+) -> list[dict]:
+    return [
+        spec.describe(config, login_capabilities, available_accounts.get(spec.id, 0))
+        for spec in REGISTRY.values()
+    ]

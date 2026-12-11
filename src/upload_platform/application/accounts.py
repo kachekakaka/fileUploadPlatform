@@ -830,7 +830,6 @@ class Accounts:
                                 platform="bilibili",
                                 reference="bilibili:" + mid,
                                 display_name=result["display_name"],
-                                status="ACTIVE",
                                 concurrency_limit=3,
                                 remote_user_id=mid,
                                 credential_reference=reference,

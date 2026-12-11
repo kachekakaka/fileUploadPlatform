@@ -1,0 +1,21 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "remote_directory": {
+      "minLength": 1,
+      "title": "Remote Directory",
+      "type": "string"
+    },
+    "conflict_policy": {
+      "const": "fail",
+      "default": "fail",
+      "title": "Conflict Policy",
+      "type": "string"
+    }
+  },
+  "required": [
+    "remote_directory"
+  ],
+  "title": "BaiduOptions",
+  "type": "object"
+}

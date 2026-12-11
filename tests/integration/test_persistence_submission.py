@@ -112,7 +112,6 @@ def test_snapshot_relocation_and_new_target(service, submit_work, database):
                 platform="fake",
                 reference="second",
                 display_name="second",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )
@@ -224,10 +223,8 @@ def test_no_targets_registered_but_not_submitted(service, work_factory, database
     [
         (False, {"enabled": False}),
         (True, {"enabled": False}),
-        # Defensive check for the legacy accounts.status column until schema cleanup.
-        (True, {"status": "INACTIVE"}),
     ],
-    ids=["unselected-manual", "selected-manual", "selected-legacy-inactive"],
+    ids=["unselected-manual", "selected-manual"],
 )
 def test_account_deactivated_between_preparation_and_commit(
     service, work_factory, database, selected, change
@@ -241,7 +238,6 @@ def test_account_deactivated_between_preparation_and_commit(
                 platform="fake",
                 reference="backup",
                 display_name="备用账号",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )

@@ -138,12 +138,24 @@ class ScheduleService:
                 .join(db.tasks, db.tasks.c.id == db.run_tasks.c.task_id)
                 .where(db.run_tasks.c.run_id == identifier),
             )
-            run["summary"] = self.run_summary(run, run["works"], run["tasks"])
+            run["directory_operations"] = db.many(
+                conn,
+                select(db.run_directory_operations, db.directory_operations.c.status)
+                .join(
+                    db.directory_operations,
+                    db.directory_operations.c.id
+                    == db.run_directory_operations.c.directory_operation_id,
+                )
+                .where(db.run_directory_operations.c.run_id == identifier),
+            )
+            run["summary"] = self.run_summary(
+                run, run["works"], run["tasks"], run["directory_operations"]
+            )
             return run
 
     @staticmethod
-    def run_summary(run, works, tasks):
-        return {
+    def run_summary(run, works, tasks, directory_operations=()):
+        summary = {
             "discovered": len(run["candidates"] or []),
             "created_tasks": sum(task["created"] for task in tasks),
             "reused_tasks": sum(not task["created"] for task in tasks),
@@ -151,6 +163,14 @@ class ScheduleService:
             "failed": sum(work["status"] == "ERROR" for work in works),
             "error": run["error"],
         }
+        if directory_operations:
+            summary["created_directory_operations"] = sum(
+                op["created"] for op in directory_operations
+            )
+            summary["reused_directory_operations"] = sum(
+                not op["created"] for op in directory_operations
+            )
+        return summary
 
     def with_recent_run(self, schedule):
         with self.database.read() as conn:
@@ -380,6 +400,16 @@ class Scheduler:
                                 run_work_id=result_id,
                                 task_id=task["task_id"],
                                 created=task["created"],
+                            )
+                        )
+                    for dir_op in response.get("directory_operations", []):
+                        conn.execute(
+                            insert(db.run_directory_operations).values(
+                                id=uid(),
+                                run_id=run["id"],
+                                run_work_id=result_id,
+                                directory_operation_id=dir_op["directory_operation_id"],
+                                created=dir_op["created"],
                             )
                         )
                     self.service.fault("dispatch_before_commit")

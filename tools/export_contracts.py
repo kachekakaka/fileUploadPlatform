@@ -5,7 +5,12 @@ import os
 from pathlib import Path
 
 from upload_platform.api.app import create_app
-from upload_platform.application.contracts import Manifest, FakeOptions, BilibiliOptions
+from upload_platform.application.contracts import (
+    BaiduOptions,
+    BilibiliOptions,
+    FakeOptions,
+    Manifest,
+)
 from upload_platform.adapters.bilibili.protocol import Message, Result
 from upload_platform.application.login_sessions import (
     LoginEvent,
@@ -26,6 +31,7 @@ def main():
         ("manifest-v1", Manifest),
         ("fake-options-v1", FakeOptions),
         ("bilibili-options-v1", BilibiliOptions),
+        ("baidu-options-v1", BaiduOptions),
         ("bilibili-event-v1", Message),
         ("bilibili-result-v1", Result),
         ("login-event-v1", LoginEvent),

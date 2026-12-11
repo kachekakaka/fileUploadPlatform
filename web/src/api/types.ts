@@ -7,7 +7,18 @@ export interface Platform {
   reason: string | null
   available_accounts: number
   engine_build: string | null
-  capabilities: { login: boolean; login_reason?: string; multipart: boolean; remote_query: boolean }
+  capabilities: {
+    login: boolean
+    login_reason?: string | null
+    multipart: boolean
+    remote_query: boolean
+    file_set?: boolean
+    empty_dir?: boolean
+    zero_byte?: boolean
+    conflict_fail?: boolean
+    auth_routes?: string[]
+    verified_execution?: boolean
+  }
 }
 export interface Account {
   id: string; platform: string; display_name: string; reference: string
@@ -21,9 +32,17 @@ export interface Login {
 }
 export interface Target { platform: string; account: string; enabled: boolean; options: Record<string, unknown> }
 export interface Manifest {
+  version?: number
   work: { id: string; title?: string; ready: boolean; collection_name?: string }
   assets: Record<string, { id: string; path: string; metadata?: { title?: string } }[]>
-  upload_units: { id: string; mode: string; videos: string[]; targets: Target[] }[]
+  upload_units: {
+    id: string
+    mode: string
+    videos?: string[]
+    files?: { asset: string; relative_path: string }[]
+    directories?: { id: string; relative_path: string }[]
+    targets: Target[]
+  }[]
 }
 export interface Work {
   collection_counts?: Record<string, number>
@@ -39,7 +58,65 @@ export interface WorkPreview extends Preview {
   has_enabled_targets: boolean
 }
 export interface Receipt {
-  work_id: string; task_ids: string[]; status: 'accepted'; config_version: string
+  work_id: string
+  task_ids: string[]
+  status: 'accepted'
+  config_version: string
+  batch_id?: string
+  directory_operation_ids?: string[]
+  owned_task_ids?: string[]
+  referenced_task_ids?: string[]
+  owned_directory_operation_ids?: string[]
+  referenced_directory_operation_ids?: string[]
+}
+export interface DirectoryOperation {
+  id: string
+  work_id: string
+  unit_id: string
+  target_id: string
+  ledger_id: string
+  account_id: string
+  parent_operation_id?: string | null
+  previous_operation_id?: string | null
+  submission_round: number
+  logical_id: string
+  remote_path: string
+  status: string
+  result_source?: string | null
+  remote_fs_id?: string | null
+  blocked_reason?: string | null
+  version: number
+  execution_type: string
+  scheduled_at: number
+  next_attempt_at: number
+  attempt_count: number
+  created_at: number
+  updated_at: number
+  completed_at?: number | null
+  available_actions?: Record<string, { allowed: boolean; reason: string | null }>
+}
+export interface BatchMember {
+  id: string
+  batch_id: string
+  member_kind: 'task' | 'directory_operation'
+  task_id?: string | null
+  directory_operation_id?: string | null
+  ownership: 'owned' | 'referenced_terminal'
+  position: number
+}
+export interface BatchDetail {
+  id: string
+  work_id: string
+  root_id: string
+  config_version?: string | null
+  kind: 'file_set' | 'mixed'
+  execution_type: 'immediate' | 'scheduled'
+  created_at: number
+  status: string
+  counts: Record<string, number>
+  members: BatchMember[]
+  tasks: Task[]
+  directory_operations: DirectoryOperation[]
 }
 export interface Snapshot {
   target: Target; metadata: { title: string; description: string }
@@ -52,6 +129,7 @@ interface BilibiliProgress {
 export interface Task {
   collection?: { name: string; state: string; notice?: string; error?: string; season_id?: number; bvid?: string; aid?: number } | null
   id: string; status: string; work_id: string; account_id: string; snapshot: Snapshot
+  parent_directory_operation_id?: string | null
   version: number; submission_round: number; attempt_count: number; created_at: number
   scheduled_at: number; next_attempt_at: number; execution_type: string
   available_actions?: Record<string, { allowed: boolean; reason: string | null; confirmation_sequence?: number }>

@@ -65,7 +65,6 @@ def test_account_fairness_and_partial_unique_constraints(database, clock, servic
                 reference="second",
                 platform="fake",
                 display_name="second",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )
@@ -250,7 +249,6 @@ def test_claim_reaches_later_account_and_settles_blocked_queue(
                 reference="available",
                 platform="fake",
                 display_name="Available",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )
@@ -303,7 +301,6 @@ def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_fac
                 reference="new-target",
                 platform="fake",
                 display_name="New",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )
@@ -466,7 +463,6 @@ def test_dispatch_multiple_accounts_isolation_new_only_and_restart(
                 reference="second",
                 platform="fake",
                 display_name="second",
-                status="ACTIVE",
                 concurrency_limit=1,
             )
         )

@@ -7,6 +7,7 @@ const route = useRoute()
 const singlePage = embedPrefix === '/embed'
 const navigation = [
   { path: '/overview', label: '概览', icon: '◫' }, { path: '/accounts', label: '账号', icon: '◎' },
+  ...(embedPrefix ? [] : [{ path: '/upload', label: '网盘上传', icon: '☁' }]),
   { path: '/works', label: '作品', icon: '▤' }, { path: '/tasks', label: '任务', icon: '≡' },
   { path: '/schedules', label: '定时规则', icon: '◷' }, { path: '/settings', label: '设置', icon: '⚙' },
 ]

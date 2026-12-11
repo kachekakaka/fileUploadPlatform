@@ -216,6 +216,24 @@ class BatchCancelResponse(StrictModel):
     cancelled_directory_operation_ids: list[str]
 
 
+class BatchSummary(StrictModel):
+    id: str
+    work_id: str
+    title: str | None = None
+    kind: str
+    execution_type: str
+    created_at: float
+    status: str
+    counts: dict[str, int]
+    task_count: int
+    directory_count: int
+
+
+class BatchPage(StrictModel):
+    items: list[BatchSummary]
+    next_cursor: str | None = None
+
+
 class Dashboard:
     def __init__(self, service, login):
         self.service = service

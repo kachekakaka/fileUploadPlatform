@@ -9,6 +9,8 @@ import { embeddedDeployment } from '../embed/context'
 
 const overview = () => import('../features/overview/Overview.vue')
 const accounts = () => import('../features/accounts/Accounts.vue')
+const upload = () => import('../features/upload/BaiduUpload.vue')
+const batch = () => import('../features/batches/BatchDetail.vue')
 const works = () => import('../features/works/Works.vue')
 const work = () => import('../features/works/WorkDetail.vue')
 const tasks = () => import('../features/tasks/Tasks.vue')
@@ -21,6 +23,8 @@ const router = createRouter({
   routes: [
     { path: '/', component: overview, alias: ['/overview', '/embed/app/overview'] },
     { path: '/accounts', component: accounts, alias: ['/embed/accounts', '/embed/app/accounts'] },
+    { path: '/upload', component: upload, alias: '/embed/app/upload' },
+    { path: '/batches/:id', component: batch, alias: ['/embed/batches/:id', '/embed/app/batches/:id'] },
     { path: '/works', component: works, alias: ['/embed/works', '/embed/app/works'] },
     { path: '/works/:id', component: work, alias: ['/embed/works/:id', '/embed/app/works/:id'] },
     { path: '/tasks', component: tasks, alias: ['/embed/tasks', '/embed/app/tasks'] },

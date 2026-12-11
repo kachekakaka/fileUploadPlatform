@@ -47,6 +47,19 @@
       },
       "title": "Block Reasons",
       "type": "array"
+    },
+    "preferences": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Preferences"
     }
   },
   "required": [

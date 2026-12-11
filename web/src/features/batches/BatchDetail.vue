@@ -1,0 +1,441 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import { get, manage } from '../../api/client'
+import type { BatchDetail, DirectoryOperation } from '../../api/types'
+import { detailPath, pageLocation } from '../../app/paths'
+import { embedPrefix } from '../../embed/context'
+import { date, dirResultSource, message, shortId, state } from '../../shared/display'
+import Status from '../../shared/Status.vue'
+
+const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
+const route = useRoute()
+const id = String(route.params.id)
+const batch = ref<BatchDetail>()
+const loading = ref(true)
+const error = ref('')
+const actionError = ref('')
+const actionNotice = ref('')
+const createdTarget = ref<{ kind: 'batches' | 'tasks'; id: string; label: string } | null>(null)
+const resubmittedIds = ref<Set<string>>(new Set())
+const busy = ref(false)
+const resolvingDirId = ref<string | null>(null)
+const resolveConclusion = ref<'succeeded' | 'failed' | 'uncertain'>('succeeded')
+const resolveReason = ref('')
+const resolveEvidence = ref('')
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+let alive = true
+let issued = 0
+const actionKeys = new Map<string, string>()
+
+const ownershipByTask = computed(() => {
+  const map = new Map<string, string>()
+  for (const m of batch.value?.members ?? []) {
+    if (m.member_kind === 'task' && m.task_id) map.set(m.task_id, m.ownership)
+  }
+  return map
+})
+
+const ownershipByDir = computed(() => {
+  const map = new Map<string, string>()
+  for (const m of batch.value?.members ?? []) {
+    if (m.member_kind === 'directory_operation' && m.directory_operation_id) {
+      map.set(m.directory_operation_id, m.ownership)
+    }
+  }
+  return map
+})
+
+const hasActiveOwned = computed(() => {
+  if (!batch.value) return false
+  const activeTask = batch.value.tasks.some(
+    t => ownershipByTask.value.get(t.id) === 'owned' && !TERMINAL_STATES.has(t.status),
+  )
+  const activeDir = batch.value.directory_operations.some(
+    d => ownershipByDir.value.get(d.id) === 'owned' && !TERMINAL_STATES.has(d.status),
+  )
+  return activeTask || activeDir
+})
+
+const countsEntries = computed(() =>
+  Object.entries(batch.value?.counts ?? {}).filter(([, count]) => count > 0),
+)
+
+const backLocation = computed(() =>
+  embedPrefix === '/embed' && batch.value
+    ? detailPath('works', batch.value.work_id)
+    : pageLocation(embedPrefix ? '/works' : '/upload'),
+)
+
+function clearPoll() {
+  if (pollTimer !== undefined) {
+    clearTimeout(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+function keyFor(signature: string) {
+  const existing = actionKeys.get(signature)
+  if (existing) return existing
+  const fresh = crypto.randomUUID()
+  actionKeys.set(signature, fresh)
+  return fresh
+}
+
+async function load() {
+  clearPoll()
+  const seq = ++issued
+  try {
+    const data = await get<BatchDetail>('/batches/' + encodeURIComponent(id))
+    if (!alive || seq !== issued) return
+    batch.value = data
+    error.value = ''
+    if (hasActiveOwned.value || data.status === 'IN_PROGRESS') {
+      pollTimer = setTimeout(() => void load(), 2000)
+    }
+  } catch (failure) {
+    if (alive && seq === issued) error.value = message(failure)
+  } finally {
+    if (alive && seq === issued) loading.value = false
+  }
+}
+
+async function cancelBatch() {
+  if (busy.value) return
+  busy.value = true
+  actionError.value = ''
+  actionNotice.value = ''
+  createdTarget.value = null
+  const sig = 'cancel-batch:' + id
+  try {
+    const res = await manage<{
+      cancelled_task_ids: string[]
+      cancelled_directory_operation_ids: string[]
+    }>(`/batches/${encodeURIComponent(id)}/cancel`, {}, 'POST', keyFor(sig))
+    actionKeys.delete(sig)
+    actionNotice.value = `已请求取消 ${res.cancelled_task_ids.length} 个文件任务与 ${res.cancelled_directory_operation_ids.length} 个目录操作。`
+    await load()
+  } catch (failure) {
+    actionError.value = message(failure)
+  } finally {
+    busy.value = false
+  }
+}
+
+function openDirResolve(op: DirectoryOperation) {
+  resolvingDirId.value = op.id
+  resolveConclusion.value = 'succeeded'
+  resolveReason.value = ''
+  resolveEvidence.value = ''
+}
+
+async function dirAction(op: DirectoryOperation, kind: 'cancel' | 'query' | 'resubmit') {
+  if (busy.value) return
+  busy.value = true
+  actionError.value = ''
+  actionNotice.value = ''
+  createdTarget.value = null
+  const sig = `dir:${kind}:${op.id}:${op.version}`
+  try {
+    const res = await manage<Record<string, unknown>>(
+      `/directory-operations/${encodeURIComponent(op.id)}/${kind}`,
+      {},
+      'POST',
+      keyFor(sig),
+    )
+    actionKeys.delete(sig)
+    if (kind === 'query') {
+      if (res.error) {
+        actionError.value = `目录 ${op.remote_path} 远端查询异常（${String(res.error)}），已保留此前可靠观察。`
+      } else {
+        actionNotice.value = `已刷新目录 ${op.remote_path} 的远端只读观察。`
+      }
+    } else if (kind === 'resubmit') {
+      resubmittedIds.value = new Set([...resubmittedIds.value, op.id])
+      actionNotice.value = `已为目录 ${op.remote_path} 提交新一轮目录操作。`
+      if (typeof res.batch_id === 'string') {
+        createdTarget.value = {
+          kind: 'batches',
+          id: res.batch_id,
+          label: `查看新批次 ${shortId(res.batch_id)}`,
+        }
+      }
+    } else {
+      actionNotice.value = `已请求取消目录 ${op.remote_path}。`
+    }
+    await load()
+  } catch (failure) {
+    actionError.value = message(failure)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitDirResolve(op: DirectoryOperation) {
+  if (busy.value) return
+  busy.value = true
+  actionError.value = ''
+  actionNotice.value = ''
+  createdTarget.value = null
+  const body = {
+    expected_version: op.version,
+    conclusion: resolveConclusion.value,
+    reason: resolveReason.value.trim(),
+    evidence_refs: resolveEvidence.value
+      .split('\n')
+      .map(line => line.trim())
+      .filter(Boolean),
+  }
+  const sig = `dir:resolve:${op.id}:${JSON.stringify(body)}`
+  try {
+    await manage(
+      `/directory-operations/${encodeURIComponent(op.id)}/resolve`,
+      body,
+      'POST',
+      keyFor(sig),
+    )
+    actionKeys.delete(sig)
+    resolvingDirId.value = null
+    resolveReason.value = ''
+    resolveEvidence.value = ''
+    actionNotice.value = `已记录目录 ${op.remote_path} 的人工核验结论。`
+    await load()
+  } catch (failure) {
+    actionError.value = message(failure)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function resubmitTask(taskId: string) {
+  if (busy.value) return
+  busy.value = true
+  actionError.value = ''
+  actionNotice.value = ''
+  createdTarget.value = null
+  const sig = `task:resubmit:${taskId}`
+  try {
+    const res = await manage<{ batch_id?: string; tasks?: { task_id: string }[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/resubmit`,
+      {},
+      'POST',
+      keyFor(sig),
+    )
+    actionKeys.delete(sig)
+    resubmittedIds.value = new Set([...resubmittedIds.value, taskId])
+    const newTaskId = res.tasks?.[0]?.task_id
+    actionNotice.value = `已定向重提失败/已取消文件任务 ${shortId(taskId)}，不重传已成功文件。`
+    if (res.batch_id) {
+      createdTarget.value = {
+        kind: 'batches',
+        id: res.batch_id,
+        label: `查看新批次 ${shortId(res.batch_id)}`,
+      }
+    } else if (newTaskId) {
+      createdTarget.value = {
+        kind: 'tasks',
+        id: newTaskId,
+        label: `查看新任务 ${shortId(newTaskId)}`,
+      }
+    }
+    await load()
+  } catch (failure) {
+    actionError.value = message(failure)
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(() => void load())
+onUnmounted(() => {
+  alive = false
+  clearPoll()
+})
+</script>
+<template>
+  <RouterLink class="back" :to="backLocation">
+    ← {{ embedPrefix === '/embed' ? '返回作品详情' : embedPrefix ? '返回作品列表' : '返回网盘上传' }}
+  </RouterLink>
+  <header class="page-head">
+    <div>
+      <h1>受理批次详情</h1>
+      <p>{{ id }}</p>
+    </div>
+    <div class="row">
+      <Status v-if="batch" :value="batch.status" />
+      <ElButton v-if="hasActiveOwned" :disabled="busy" @click="cancelBatch">取消本批次</ElButton>
+      <ElButton :disabled="busy" @click="load">刷新</ElButton>
+    </div>
+  </header>
+
+  <p v-if="loading" class="muted" role="status">正在读取批次详情…</p>
+  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+  <p v-if="actionError" class="notice error" role="alert">{{ actionError }}</p>
+  <p v-if="actionNotice" class="notice" role="status">
+    {{ actionNotice }}
+    <RouterLink v-if="createdTarget" :to="detailPath(createdTarget.kind, createdTarget.id)">
+      {{ createdTarget.label }}
+    </RouterLink>
+  </p>
+
+  <template v-if="batch">
+    <section class="panel">
+      <h2>批次概览（不可变快照）</h2>
+      <dl class="kv">
+        <dt>所属作品</dt>
+        <dd><RouterLink :to="detailPath('works', batch.work_id)">{{ batch.work_id }}</RouterLink></dd>
+        <dt>批次类型</dt><dd>{{ batch.kind }}</dd>
+        <dt>创建时间</dt><dd>{{ date(batch.created_at) }}</dd>
+        <dt>成员统计</dt>
+        <dd>
+          {{ batch.tasks.length }} 个文件任务 · {{ batch.directory_operations.length }} 个目录操作
+        </dd>
+        <dt>状态汇总</dt>
+        <dd>
+          <span v-for="([st, count], idx) in countsEntries" :key="st">
+            {{ idx > 0 ? ' · ' : '' }}{{ state(st) }} {{ count }}
+          </span>
+          <span v-if="!countsEntries.length" class="muted">—</span>
+        </dd>
+      </dl>
+    </section>
+
+    <section v-if="batch.directory_operations.length" class="panel">
+      <h2>远端目录操作（{{ batch.directory_operations.length }}）</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>目标网盘目录</th><th>归属</th><th>状态</th><th>来源 / fs_id</th><th>最新只读观察</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            <template v-for="op in batch.directory_operations" :key="op.id">
+              <tr>
+                <td>
+                  <code>{{ op.remote_path }}</code>
+                  <small v-if="op.blocked_reason" class="cell-detail">阻塞原因：{{ op.blocked_reason }}</small>
+                </td>
+                <td>{{ ownershipByDir.get(op.id) === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
+                <td><Status :value="op.status" /></td>
+                <td>
+                  {{ dirResultSource(op.result_source) }}
+                  <small v-if="op.remote_fs_id" class="cell-detail">fs_id {{ op.remote_fs_id }}</small>
+                </td>
+                <td>
+                  <template v-if="op.last_observation">
+                    <span>
+                      {{ op.last_observation.exists ? (op.last_observation.is_dir ? '远端存在（目录）' : '远端为普通文件') : '远端未找到' }}
+                    </span>
+                    <small v-if="typeof op.last_observation.queried_at === 'number'" class="cell-detail">
+                      {{ date(op.last_observation.queried_at) }}
+                      <template v-if="op.last_observation.remote_fs_id"> · fs_id {{ op.last_observation.remote_fs_id }}</template>
+                    </small>
+                  </template>
+                  <span v-else class="muted">—</span>
+                </td>
+                <td class="row">
+                  <ElButton
+                    v-if="op.status === 'SUCCEEDED' || op.status === 'UNCERTAIN'"
+                    size="small"
+                    :disabled="busy"
+                    @click="dirAction(op, 'query')"
+                  >
+                    远端查询
+                  </ElButton>
+                  <template v-if="ownershipByDir.get(op.id) === 'owned'">
+                    <ElButton
+                      v-if="op.status === 'UNCERTAIN'"
+                      size="small"
+                      type="primary"
+                      :disabled="busy"
+                      @click="openDirResolve(op)"
+                    >
+                      人工核验
+                    </ElButton>
+                    <ElButton
+                      v-if="['FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED'].includes(op.status)"
+                      size="small"
+                      :disabled="busy || resubmittedIds.has(op.id)"
+                      @click="dirAction(op, 'resubmit')"
+                    >
+                      {{ resubmittedIds.has(op.id) ? '已重提' : '重提目录' }}
+                    </ElButton>
+                    <ElButton
+                      v-if="!TERMINAL_STATES.has(op.status)"
+                      size="small"
+                      :disabled="busy || op.cancel_requested_at != null"
+                      @click="dirAction(op, 'cancel')"
+                    >
+                      {{ op.cancel_requested_at != null ? '取消中' : '取消' }}
+                    </ElButton>
+                  </template>
+                </td>
+              </tr>
+              <tr v-if="resolvingDirId === op.id">
+                <td colspan="6">
+                  <form class="filters" @submit.prevent="submitDirResolve(op)">
+                    <label class="field">
+                      核验结论
+                      <select v-model="resolveConclusion">
+                        <option value="succeeded">已确认目录存在（succeeded）</option>
+                        <option value="failed">确认失败（failed）</option>
+                        <option value="uncertain">维持待核验（uncertain）</option>
+                      </select>
+                    </label>
+                    <label class="field">核验说明<input v-model="resolveReason" required /></label>
+                    <label class="field">
+                      核验依据（每行一条）
+                      <textarea
+                        v-model="resolveEvidence"
+                        rows="2"
+                        :required="resolveConclusion !== 'uncertain'"
+                      />
+                    </label>
+                    <div class="row">
+                      <ElButton native-type="submit" type="primary" size="small" :loading="busy">提交核验</ElButton>
+                      <ElButton size="small" @click="resolvingDirId = null">关闭</ElButton>
+                    </div>
+                  </form>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>文件上传任务（{{ batch.tasks.length }}）</h2>
+      <div v-if="batch.tasks.length" class="table-scroll">
+        <table>
+          <thead><tr><th>目标网盘文件</th><th>归属</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="task in batch.tasks" :key="task.id">
+              <td>
+                <RouterLink :to="detailPath('tasks', task.id)">
+                  {{ task.snapshot.remote_path || task.snapshot.metadata?.title || shortId(task.id) }}
+                </RouterLink>
+                <small v-if="task.snapshot.blocked_reason" class="cell-detail">
+                  阻塞原因：{{ task.snapshot.blocked_reason }}
+                </small>
+              </td>
+              <td>{{ ownershipByTask.get(task.id) === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
+              <td><Status :value="task.status" /></td>
+              <td>{{ date(task.created_at) }}</td>
+              <td>
+                <ElButton
+                  v-if="ownershipByTask.get(task.id) === 'owned' && ['FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED'].includes(task.status)"
+                  size="small"
+                  :disabled="busy || resubmittedIds.has(task.id)"
+                  @click="resubmitTask(task.id)"
+                >
+                  {{ resubmittedIds.has(task.id) ? '已重提' : '定向重提' }}
+                </ElButton>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty">本批次仅包含目录操作，无文件上传任务</div>
+    </section>
+  </template>
+</template>

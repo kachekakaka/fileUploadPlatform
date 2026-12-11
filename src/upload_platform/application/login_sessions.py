@@ -55,6 +55,7 @@ class AccountSummary(StrictModel):
     enabled: bool
     availability: Literal["ready", "disabled", "blocked"]
     block_reasons: list[str]
+    preferences: dict | None = None
 
 
 class Challenge(StrictModel):
@@ -122,6 +123,14 @@ def utc(value):
 def summary(account, blocks):
     reasons = sorted({x["reason"] for x in blocks})
     allowed = {"maintenance", "credential_unverified", "credential_invalid"}
+    raw_prefs = account.get("preferences")
+    safe_prefs = None
+    if account.get("platform") == "baidu" and isinstance(raw_prefs, dict):
+        safe_prefs = {
+            k: raw_prefs[k]
+            for k in ("default_remote_directory", "recent_remote_directories", "vip_type")
+            if k in raw_prefs
+        }
     return AccountSummary(
         **{
             k: account[k]
@@ -129,7 +138,8 @@ def summary(account, blocks):
         },
         availability="disabled" if not account["enabled"] else "blocked" if reasons else "ready",
         block_reasons=[r if r in allowed else "account_blocked" for r in reasons],
-    ).model_dump()
+        preferences=safe_prefs,
+    ).model_dump(exclude_none=False)
 
 
 def validate_png(encoded):

@@ -134,7 +134,7 @@ onUnmounted(() => {
 </script>
 <template>
   <RouterLink class="back" :to="pageLocation('/tasks')">← 任务</RouterLink>
-  <header class="page-head"><div><h1>{{ task?.snapshot.metadata.title || '任务详情' }}</h1><p>{{ id }}</p></div>
+  <header class="page-head"><div><h1>{{ task?.snapshot.remote_path || task?.snapshot.metadata?.title || '任务详情' }}</h1><p>{{ id }}</p></div>
     <span v-if="task?.collection && task.status === 'SUCCEEDED'">已投稿，{{ collectionState(task.collection.state) }}</span>
     <Status v-else-if="task" :value="task.status" />
   </header>
@@ -182,15 +182,19 @@ onUnmounted(() => {
     <section class="panel"><h2>任务快照</h2>
       <dl class="kv">
         <dt>作品</dt><dd><RouterLink :to="detailPath('works', task.work_id)">{{ task.work_id }}</RouterLink></dd>
-        <dt>投稿目标</dt><dd>{{ platformName(task.snapshot.target.platform) }} · {{ task.snapshot.target.account }}</dd>
+        <dt>投稿/上传目标</dt><dd>{{ platformName(task.snapshot.target.platform) }} · {{ task.snapshot.target.account }}</dd>
+        <template v-if="task.snapshot.remote_path"><dt>远端目标路径</dt><dd><code>{{ task.snapshot.remote_path }}</code></dd></template>
+        <template v-if="task.snapshot.blocked_reason"><dt>阻塞原因</dt><dd>{{ task.snapshot.blocked_reason }}</dd></template>
         <dt>配置版本</dt><dd>{{ task.snapshot.config_version || '—' }}</dd>
         <dt>素材根目录</dt><dd>{{ task.snapshot.directory }}</dd>
         <dt>创建时间</dt><dd>{{ date(task.created_at) }}</dd>
         <dt>计划时间</dt><dd>{{ date(task.scheduled_at) }}</dd>
         <dt>提交轮次</dt><dd>{{ task.submission_round }}</dd>
       </dl>
-      <h3 style="margin-top: 18px">视频顺序</h3>
-      <ol><li v-for="part in task.snapshot.parts" :key="part.video_id">{{ part.title }}</li></ol>
+      <template v-if="task.snapshot.parts?.length">
+        <h3 style="margin-top: 18px">视频顺序</h3>
+        <ol><li v-for="part in task.snapshot.parts" :key="part.video_id">{{ part.title }}</li></ol>
+      </template>
       <details><summary>素材及投稿选项</summary><pre>{{ JSON.stringify({
         assets: task.snapshot.assets, options: task.snapshot.target.options,
       }, null, 2) }}</pre></details>

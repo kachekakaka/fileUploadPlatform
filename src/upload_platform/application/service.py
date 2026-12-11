@@ -1804,6 +1804,116 @@ class Service:
             )
         return {"items": items, "next_sequence": items[-1]["sequence"] if items else after}
 
+    def batch_list(self, *, limit: int = 20, cursor: str | None = None, work_id: str | None = None):
+        from sqlalchemy import tuple_
+
+        if not 1 <= limit <= 200:
+            raise Problem("invalid_cursor", "分页 limit 必须在 1 到 200 之间")
+        cursor_pair = None
+        if cursor:
+            try:
+                ts_str, cid = cursor.split("|", 1)
+                cursor_pair = (float(ts_str), cid)
+            except ValueError as exc:
+                raise Problem("invalid_cursor", "批次分页游标无效") from exc
+        b = db.submission_batches.c
+        with self.database.read() as conn:
+            query = select(b)
+            if work_id:
+                query = query.where(b.work_id == work_id)
+            if cursor_pair is not None:
+                query = query.where(tuple_(b.created_at, b.id) < cursor_pair)
+            rows = db.many(
+                conn,
+                query.order_by(b.created_at.desc(), b.id.desc()).limit(limit + 1),
+            )
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            batch_ids = [r["id"] for r in rows]
+            members_by_batch: dict[str, list[dict]] = {bid: [] for bid in batch_ids}
+            task_ids: set[str] = set()
+            dir_ids: set[str] = set()
+            if batch_ids:
+                for member in db.many(
+                    conn,
+                    select(
+                        db.batch_members.c.batch_id,
+                        db.batch_members.c.member_kind,
+                        db.batch_members.c.task_id,
+                        db.batch_members.c.directory_operation_id,
+                    ).where(db.batch_members.c.batch_id.in_(batch_ids)),
+                ):
+                    members_by_batch[member["batch_id"]].append(member)
+                    if member["task_id"]:
+                        task_ids.add(member["task_id"])
+                    if member["directory_operation_id"]:
+                        dir_ids.add(member["directory_operation_id"])
+            task_status = (
+                {
+                    r["id"]: r["status"]
+                    for r in db.many(
+                        conn,
+                        select(db.tasks.c.id, db.tasks.c.status).where(
+                            db.tasks.c.id.in_(list(task_ids))
+                        ),
+                    )
+                }
+                if task_ids
+                else {}
+            )
+            dir_status = (
+                {
+                    r["id"]: r["status"]
+                    for r in db.many(
+                        conn,
+                        select(
+                            db.directory_operations.c.id, db.directory_operations.c.status
+                        ).where(db.directory_operations.c.id.in_(list(dir_ids))),
+                    )
+                }
+                if dir_ids
+                else {}
+            )
+        items = []
+        for row in rows:
+            members = members_by_batch[row["id"]]
+            t_statuses = [
+                task_status[m["task_id"]]
+                for m in members
+                if m["member_kind"] == "task" and m["task_id"] in task_status
+            ]
+            d_statuses = [
+                dir_status[m["directory_operation_id"]]
+                for m in members
+                if m["member_kind"] == "directory_operation"
+                and m["directory_operation_id"] in dir_status
+            ]
+            progress = aggregate(t_statuses + d_statuses)
+            snap = row.get("manifest_snapshot") or {}
+            manifest = (
+                snap.get("manifest")
+                if isinstance(snap, dict) and isinstance(snap.get("manifest"), dict)
+                else snap
+            )
+            work_meta = manifest.get("work") if isinstance(manifest, dict) else None
+            title = work_meta.get("title") if isinstance(work_meta, dict) else None
+            items.append(
+                {
+                    "id": row["id"],
+                    "work_id": row["work_id"],
+                    "title": title,
+                    "kind": row["kind"],
+                    "execution_type": row["execution_type"],
+                    "created_at": row["created_at"],
+                    "status": progress["status"],
+                    "counts": progress["counts"],
+                    "task_count": len(t_statuses),
+                    "directory_count": len(d_statuses),
+                }
+            )
+        next_cursor = f"{rows[-1]['created_at']}|{rows[-1]['id']}" if has_more and rows else None
+        return {"items": items, "next_cursor": next_cursor}
+
     def batch(self, batch_id):
         with self.database.read() as conn:
             batch = db.get(conn, db.submission_batches, batch_id)

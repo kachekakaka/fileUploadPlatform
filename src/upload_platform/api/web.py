@@ -1,4 +1,5 @@
 from collections import deque
+import os
 from pathlib import Path
 import re
 from secrets import compare_digest, token_urlsafe
@@ -10,6 +11,11 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from upload_platform.application.contracts import Empty
+from upload_platform.application.drafts import (
+    BaiduUploadDrafts,
+    DraftBuildRequest,
+    DraftPreviewResponse,
+)
 from upload_platform.application.submissions import (
     AutomaticSubmission,
     ManualSubmission,
@@ -23,6 +29,7 @@ from upload_platform.application.submissions import (
 )
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.directory_picker import DirectoryPicker
+from upload_platform.infrastructure.files import lexical_root
 
 
 PREFIX = "/api/v1"
@@ -37,20 +44,20 @@ MUMU_ORIGIN = "http://127.0.0.1:8000"
 WRITES = {"POST", "PATCH", "PUT", "DELETE"}
 IDENTIFIER = r"[0-9a-fA-F-]{36}"
 PAGE = re.compile(
-    rf"/(?:|(?:embed/app/)?(?:overview|settings|schedules)|(?:embed/(?:app/)?)?"
-    rf"(?:accounts|(?:works|tasks)(?:/{IDENTIFIER})?))"
+    rf"/(?:|(?:embed/app/)?(?:overview|settings|schedules|upload)|(?:embed/(?:app/)?)?"
+    rf"(?:accounts|(?:works|tasks|batches)(?:/{IDENTIFIER})?))"
 )
 READ = re.compile(
     rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
     rf"|accounts/{IDENTIFIER}/remote-directories"
-    rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches/{IDENTIFIER}"
+    rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches(?:/{IDENTIFIER})?"
     rf"|directory-operations/{IDENTIFIER}(?:/(?:events|queries))?"
     rf"|tasks(?:/{IDENTIFIER}(?:/(?:attempts|queries|"
     rf"resolutions|events(?:/stream)?))?)?|schedules(?:/{IDENTIFIER}(?:/runs)?)?"
     rf"|schedule-runs/{IDENTIFIER}|account-login-sessions(?:/{IDENTIFIER}(?:/qr)?)?)"
 )
 WRITE = re.compile(
-    rf"{PREFIX}/(?:dashboard/(?:pick-directory|works(?:/preview)?)"
+    rf"{PREFIX}/(?:dashboard/(?:pick-directory|pick-files|baidu-drafts/preview|works(?:/preview)?)"
     rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
     rf"|accounts/{IDENTIFIER}(?:/preferences)?|batches/{IDENTIFIER}/cancel"
     rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve|query)"
@@ -165,6 +172,7 @@ def attach_web(app, config, dashboard, submissions):
     from fastapi import Request
 
     picker = DirectoryPicker()
+    drafts = BaiduUploadDrafts(submissions.service, submissions)
 
     @app.get(DASHBOARD_SESSION, include_in_schema=False)
     def session():
@@ -176,6 +184,29 @@ def attach_web(app, config, dashboard, submissions):
             raise Problem("forbidden_source", "目录选择必须从面板发起", 403)
         selected = picker.choose(Path.home())
         return {"directory": str(local_root(selected)) if selected is not None else None}
+
+    @app.post(PREFIX + "/dashboard/pick-files", include_in_schema=False)
+    def pick_files(body: Empty, request: Request):
+        if not request.state.dashboard:
+            raise Problem("forbidden_source", "文件选择必须从面板发起", 403)
+        selected = picker.choose_files(Path.home())
+        preserved = []
+        for path in selected:
+            lexical_root(path)
+            normalized = os.path.normpath(path)
+            local_root(str(Path(normalized).parent))
+            preserved.append(normalized)
+        return {"files": preserved}
+
+    @app.post(
+        PREFIX + "/dashboard/baidu-drafts/preview",
+        response_model=DraftPreviewResponse,
+        include_in_schema=False,
+    )
+    def preview_baidu_draft(body: DraftBuildRequest, request: Request):
+        if not request.state.dashboard:
+            raise Problem("forbidden_source", "草稿预览入口只接收面板请求", 403)
+        return drafts.build_and_preview(body)
 
     @app.post(
         PREFIX + "/dashboard/works/preview",

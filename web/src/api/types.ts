@@ -16,19 +16,27 @@ export interface Platform {
     empty_dir?: boolean
     zero_byte?: boolean
     conflict_fail?: boolean
+    remote_directory_browse?: boolean
     auth_routes?: string[]
     verified_execution?: boolean
   }
 }
+export interface AccountPreferences {
+  default_remote_directory?: string
+  recent_remote_directories?: string[]
+  vip_type?: number
+}
 export interface Account {
   id: string; platform: string; display_name: string; reference: string
   remote_user_id: string | null; enabled: boolean; availability: string; block_reasons: string[]
+  preferences?: AccountPreferences | null
 }
 export interface Login {
-  session_id: string; account_id: string | null; phase: string; outcome: string | null; revision: number
+  session_id: string; platform?: 'bilibili' | 'baidu'; account_id: string | null; phase: string
+  outcome: string | null; revision: number
   challenge: { image_path: string; challenge_id: string; deadline_at: string } | null
   can_cancel: boolean; can_resume: boolean; can_retry: boolean
-  account_summary: Account | null; error: { message: string } | null
+  account_summary: Account | null; error: { code?: string; message: string } | null
 }
 export interface Target { platform: string; account: string; enabled: boolean; options: Record<string, unknown> }
 export interface Manifest {
@@ -85,11 +93,13 @@ export interface DirectoryOperation {
   result_source?: string | null
   remote_fs_id?: string | null
   blocked_reason?: string | null
+  last_observation?: Record<string, unknown> | null
   version: number
   execution_type: string
   scheduled_at: number
   next_attempt_at: number
   attempt_count: number
+  cancel_requested_at?: number | null
   created_at: number
   updated_at: number
   completed_at?: number | null
@@ -118,10 +128,72 @@ export interface BatchDetail {
   tasks: Task[]
   directory_operations: DirectoryOperation[]
 }
+export interface BatchSummary {
+  id: string
+  work_id: string
+  title?: string | null
+  kind: string
+  execution_type: string
+  created_at: number
+  status: string
+  counts: Record<string, number>
+  task_count: number
+  directory_count: number
+}
+export interface RemoteDirectoryItem {
+  fs_id: number
+  path: string
+  server_filename: string
+  size: number
+  isdir: number
+  category?: number
+  md5?: string | null
+  server_ctime?: number
+  server_mtime?: number
+}
+export interface RemoteDirectoryListing {
+  dir: string
+  items: RemoteDirectoryItem[]
+}
+export interface DraftFileItem {
+  asset_id: string
+  relative_path: string
+  remote_path: string
+  size: number
+  is_zero_byte: boolean
+}
+export interface DraftDirectoryItem {
+  directory_id: string
+  relative_path: string
+  remote_path: string
+  is_empty: boolean
+}
+export interface DraftSummary {
+  file_count: number
+  directory_count: number
+  empty_directory_count: number
+  zero_byte_count: number
+  total_bytes: number
+}
+export interface DraftPreviewResponse {
+  draft_id: string
+  work_id: string
+  preview_id: string
+  config_version: string
+  expires_at: string
+  asset_root: string
+  remote_directory: string
+  account_id: string
+  summary: DraftSummary
+  files: DraftFileItem[]
+  directories: DraftDirectoryItem[]
+  warnings: string[]
+}
 export interface Snapshot {
-  target: Target; metadata: { title: string; description: string }
-  parts: { video_id: string; title: string }[]; assets: { relative_path: string; role: string }[]
-  directory: string; manifest?: Manifest; config_version?: string; manifest_path?: string
+  target: Target; metadata?: { title?: string; description?: string }
+  parts?: { video_id: string; title: string }[]; assets: { relative_path: string; role: string }[]
+  directory: string; remote_path?: string; blocked_reason?: string; item_key?: string
+  manifest?: Manifest; config_version?: string; manifest_path?: string
 }
 interface BilibiliProgress {
   phase: string; details?: { code?: number } | null

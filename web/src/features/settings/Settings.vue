@@ -42,7 +42,17 @@ onMounted(load)
       <tbody><tr v-for="platform in data.platforms" :key="platform.id">
         <td>{{ platformName(platform.id) }}</td><td>{{ platform.implemented ? '是' : '否' }}</td>
         <td>{{ platform.configured ? '是' : '否' }}</td><td>{{ platform.enabled ? '是' : '否' }}</td>
-        <td>{{ platform.available_accounts }}</td><td>{{ platform.engine_build || platformReason(platform.reason) || '内置' }}</td>
+        <td>{{ platform.available_accounts }}</td>
+        <td>
+          {{ platform.engine_build || platformReason(platform.reason) || '内置' }}
+          <small v-if="platform.id === 'baidu' && platform.configured" class="cell-detail">
+            路线：{{ (platform.capabilities.auth_routes ?? []).join('/') || 'qr' }} ·
+            空目录：{{ platform.capabilities.empty_dir ? '支持' : '否' }} ·
+            0 字节：{{ platform.capabilities.zero_byte ? '支持' : '否' }} ·
+            冲突策略：{{ platform.capabilities.conflict_fail ? 'fail' : '未就绪' }} ·
+            真号实证：{{ platform.capabilities.verified_execution ? '已核验' : '待真号验收' }}
+          </small>
+        </td>
       </tr></tbody>
     </table></div></section>
   </template>

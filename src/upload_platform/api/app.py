@@ -31,6 +31,7 @@ from upload_platform.application.dashboard import (
     AccountView,
     BatchCancelResponse,
     BatchDetail,
+    BatchPage,
     Dashboard,
     DirectoryEventPage,
     DirectoryOperationCancelResponse,
@@ -583,6 +584,14 @@ def create_app(config=None, database=None, service=None):
     @app.get(prefix + "/schedule-runs/{run_id}")
     def schedule_run(run_id: str):
         return schedules.run_detail(run_id)
+
+    @app.get(prefix + "/batches", response_model=BatchPage)
+    def batches(
+        limit: int = Query(20, ge=1, le=200),
+        cursor: str | None = None,
+        work_id: str | None = None,
+    ):
+        return service.batch_list(limit=limit, cursor=cursor, work_id=work_id)
 
     @app.get(prefix + "/batches/{batch_id}", response_model=BatchDetail)
     def batch_detail(batch_id: str, request: Request):

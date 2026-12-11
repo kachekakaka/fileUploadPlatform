@@ -69,7 +69,9 @@ async function action(kind: 'start' | 'resume' | 'cancel', login?: Login) {
 
 onMounted(async () => {
   try {
-    for (const value of (await get<Page<Login>>('/account-login-sessions?active=true')).items.reverse()) merge(value)
+    for (const value of (await get<Page<Login>>('/account-login-sessions?active=true')).items
+      .filter(item => (item.platform ?? 'bilibili') === 'bilibili')
+      .reverse()) merge(value)
   }
   catch (failure) { error.value = message(failure) }
   finally { if (!stopped) void poll() }

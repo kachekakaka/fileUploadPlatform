@@ -13,7 +13,7 @@ defineProps<{ tasks: Task[] }>()
       <tbody>
         <tr v-for="task in tasks" :key="task.id">
           <td><RouterLink :to="detailPath('tasks', task.id)">
-            {{ task.snapshot.metadata.title || shortId(task.id) }}
+            {{ task.snapshot.remote_path || task.snapshot.metadata?.title || shortId(task.id) }}
           </RouterLink><small class="cell-detail">{{ shortId(task.id) }}</small></td>
           <td>{{ platformName(task.snapshot.target.platform) }}</td>
           <td><span v-if="task.collection && task.status === 'SUCCEEDED'">已投稿，{{ collectionState(task.collection.state) }}</span>

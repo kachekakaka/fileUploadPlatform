@@ -7,6 +7,6 @@ export function pageLocation(path: string, query: Record<string, string> = {}) {
   }
 }
 
-export function detailPath(kind: 'works' | 'tasks', id: string) {
+export function detailPath(kind: 'works' | 'tasks' | 'batches', id: string) {
   return pageLocation('/' + kind + '/' + encodeURIComponent(id))
 }

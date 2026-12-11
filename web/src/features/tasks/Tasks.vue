@@ -7,8 +7,8 @@ import { message, state } from '../../shared/display'
 import TaskTable from '../../shared/TaskTable.vue'
 
 const filters = reactive({ platform: '', account_id: '', work_id: '', status: '', since: '', until: '', sort: 'newest' })
-const options = ['QUEUED', 'CLAIMED', 'VALIDATING', 'RUNNING', 'RETRY_WAIT', 'RECOVERY_PENDING',
-  'UNCERTAIN', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED']
+const options = ['WAITING_DEPENDENCY', 'QUEUED', 'CLAIMED', 'VALIDATING', 'RUNNING', 'RETRY_WAIT',
+  'RECOVERY_PENDING', 'UNCERTAIN', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED']
 const accounts = ref<Account[]>([])
 const platforms = ref<Platform[]>([])
 const tasks = ref<Task[]>([])

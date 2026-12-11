@@ -197,7 +197,7 @@ def _describe_baidu(config: object, login_capabilities: dict, available: int) ->
             "empty_dir": bool(error is None and engine.get("implemented_empty_dir", False)),
             "zero_byte": bool(error is None and engine.get("implemented_zero_byte", False)),
             "conflict_fail": bool(error is None and engine.get("implemented_conflict_fail", False)),
-            "remote_query": False,
+            "remote_query": error is None,
             "remote_directory_browse": error is None,
             "auth_routes": list(engine.get("auth_routes", ["qr"])) if error is None else [],
             "verified_execution": bool(

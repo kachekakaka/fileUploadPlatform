@@ -38,6 +38,8 @@ from upload_platform.application.dashboard import (
     DirectoryOperationResubmitResponse,
     DirectoryResolutionResponse,
     RemoteDirectoryListing,
+    RemoteQueryList,
+    RemoteQueryRow,
     TaskDetail,
     TaskPage,
 )
@@ -445,7 +447,10 @@ def create_app(config=None, database=None, service=None):
                     conn,
                     select(db.remote_queries)
                     .where(db.remote_queries.c.task_id == task_id)
-                    .order_by(db.remote_queries.c.started_at.desc()),
+                    .order_by(
+                        db.remote_queries.c.started_at.desc(),
+                        db.remote_queries.c.generation.desc(),
+                    ),
                 )
             }
 
@@ -592,7 +597,44 @@ def create_app(config=None, database=None, service=None):
         response_model=DirectoryOperationDetail,
     )
     def directory_operation_detail(operation_id: str, request: Request):
-        return web.management_view(request, service.directory_operation(operation_id))
+        data = service.directory_operation(operation_id)
+        actions = dict(data["available_actions"])
+        query_reason = None
+        try:
+            remote_queries.prepare_directory(operation_id)
+        except Problem as exc:
+            query_reason = exc.message
+        actions["query"] = {"allowed": query_reason is None, "reason": query_reason}
+        return web.management_view(request, {**data, "available_actions": actions})
+
+    @app.post(
+        prefix + "/directory-operations/{operation_id}/query",
+        response_model=RemoteQueryRow,
+        response_model_exclude_unset=True,
+    )
+    def directory_operation_query(operation_id: str, body: Empty, request: Request):
+        return response(remote_queries.query_directory(operation_id, key(request)), request)
+
+    @app.get(
+        prefix + "/directory-operations/{operation_id}/queries",
+        response_model=RemoteQueryList,
+        response_model_exclude_unset=True,
+    )
+    def directory_operation_queries(operation_id: str, request: Request):
+        service.directory_operation(operation_id)
+        with database.read() as conn:
+            value = {
+                "items": db.many(
+                    conn,
+                    select(db.remote_queries)
+                    .where(db.remote_queries.c.directory_operation_id == operation_id)
+                    .order_by(
+                        db.remote_queries.c.started_at.desc(),
+                        db.remote_queries.c.generation.desc(),
+                    ),
+                )
+            }
+        return web.management_view(request, value)
 
     @app.post(
         prefix + "/directory-operations/{operation_id}/cancel",

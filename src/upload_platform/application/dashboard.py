@@ -147,6 +147,24 @@ class RemoteDirectoryListing(StrictModel):
     items: list[RemoteDirectoryItem]
 
 
+class RemoteQueryRow(StrictModel):
+    id: str
+    account_id: str
+    task_id: str | None = None
+    directory_operation_id: str | None = None
+    status: str
+    generation: int
+    execution: dict | None = None
+    result: dict | None = None
+    error: str | None = None
+    started_at: float
+    ended_at: float | None = None
+
+
+class RemoteQueryList(StrictModel):
+    items: list[RemoteQueryRow]
+
+
 class EventRow(StrictModel):
     id: str
     sequence: int

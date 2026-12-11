@@ -44,7 +44,7 @@ READ = re.compile(
     rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
     rf"|accounts/{IDENTIFIER}/remote-directories"
     rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches/{IDENTIFIER}"
-    rf"|directory-operations/{IDENTIFIER}(?:/events)?"
+    rf"|directory-operations/{IDENTIFIER}(?:/(?:events|queries))?"
     rf"|tasks(?:/{IDENTIFIER}(?:/(?:attempts|queries|"
     rf"resolutions|events(?:/stream)?))?)?|schedules(?:/{IDENTIFIER}(?:/runs)?)?"
     rf"|schedule-runs/{IDENTIFIER}|account-login-sessions(?:/{IDENTIFIER}(?:/qr)?)?)"
@@ -53,7 +53,7 @@ WRITE = re.compile(
     rf"{PREFIX}/(?:dashboard/(?:pick-directory|works(?:/preview)?)"
     rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
     rf"|accounts/{IDENTIFIER}(?:/preferences)?|batches/{IDENTIFIER}/cancel"
-    rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve)"
+    rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve|query)"
     rf"|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
     rf"|schedules(?:/{IDENTIFIER})?)"
 )
@@ -85,7 +85,7 @@ def management_view(request, data):
             return {
                 key: redact(item)
                 for key, item in value.items()
-                if key not in {"credential_reference", "old_credential_reference"}
+                if key not in {"credential_reference", "old_credential_reference", "state_root"}
             }
         if isinstance(value, list):
             return [redact(item) for item in value]

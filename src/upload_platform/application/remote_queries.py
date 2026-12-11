@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import time
 import threading
+from uuid import UUID
 
 from sqlalchemy import insert, select, update
 
@@ -11,27 +12,102 @@ from upload_platform.application.contracts import Empty, CollectionCandidate
 from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
-from upload_platform.infrastructure.windows import JobHost, boot_id, stop_verified
+from upload_platform.infrastructure.windows import (
+    BadExecutableFormat,
+    JobHost,
+    boot_id,
+    stop_verified,
+)
 
 
 class RemoteQueries:
     def __init__(self, service):
         self.service, self.database = service, service.database
         self.lock = threading.RLock()
+        self._owner_locks: dict[str, threading.RLock] = {}
+
+    def _owner_lock(self, key: str) -> threading.RLock:
+        with self.lock:
+            lock = self._owner_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._owner_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _check_baidu_account_queryable(conn, account: dict, expected_uid: str | None) -> None:
+        if not account["enabled"]:
+            raise Problem("account_disabled", "目标百度账号已禁用", 409)
+        if (
+            not account.get("remote_user_id")
+            or not account.get("credential_reference")
+            or account["remote_user_id"] != expected_uid
+        ):
+            raise Problem("invalid_account", "目标百度账号凭据或 UID 不可用", 409)
+        if db.one(
+            conn,
+            select(db.account_maintenance).where(
+                db.account_maintenance.c.account_id == account["id"],
+                db.account_maintenance.c.status.in_(
+                    ["WAITING", "READY", "STARTING", "RUNNING", "VERIFYING", "UNCERTAIN"]
+                ),
+            ),
+        ):
+            raise Problem("maintenance_active", "账号维护期间不能启动远端查询", 409)
+        if db.one(
+            conn,
+            select(db.account_blocks).where(
+                db.account_blocks.c.account_id == account["id"],
+                db.account_blocks.c.reason.in_(["credential_invalid", "credential_unverified"]),
+            ),
+        ):
+            raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
 
     def prepare(self, task_id):
         with self.database.read() as conn:
             task = db.get(conn, db.tasks, task_id)
-            if task["snapshot"]["target"]["platform"] != "bilibili" or task["status"] not in (
-                "SUCCEEDED",
-                "UNCERTAIN",
-            ):
-                raise Problem("query_not_applicable", "仅查询 Bilibili 已受理或结果不明的稿件", 409)
-            attempt = db.get(conn, db.attempts, task["current_attempt_id"])
-            if not attempt["exit_confirmed"]:
-                raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
-            receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
-            account = db.get(conn, db.accounts, task["account_id"])
+            platform = task["snapshot"]["target"]["platform"]
+            if platform == "baidu":
+                if task["status"] not in ("SUCCEEDED", "UNCERTAIN"):
+                    raise Problem(
+                        "query_not_applicable", "仅查询百度网盘已成功或结果不明的任务", 409
+                    )
+                if not task["current_attempt_id"]:
+                    raise Problem("exit_unconfirmed", "任务尚未执行完成，无法远端查询", 409)
+                attempt = db.get(conn, db.attempts, task["current_attempt_id"])
+                if not attempt["exit_confirmed"]:
+                    raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
+                account = db.get(conn, db.accounts, task["account_id"])
+                self._check_baidu_account_queryable(
+                    conn, account, task["snapshot"]["target"].get("expected_uid")
+                )
+            else:
+                if platform != "bilibili" or task["status"] not in (
+                    "SUCCEEDED",
+                    "UNCERTAIN",
+                ):
+                    raise Problem("query_not_applicable", "仅查询已受理或结果不明的远端任务", 409)
+                attempt = db.get(conn, db.attempts, task["current_attempt_id"])
+                if not attempt["exit_confirmed"]:
+                    raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
+                receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
+                account = db.get(conn, db.accounts, task["account_id"])
+        if platform == "baidu":
+            engine = self.database.config.baidu
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
+            if engine.capabilities().get("supervised_exec") is not True:
+                raise Problem("engine_incompatible", "当前百度引擎不支持受监督远端查询", 409)
+            remote_path = task["snapshot"].get("remote_path")
+            if not isinstance(remote_path, str) or not remote_path.startswith("/"):
+                raise Problem("query_evidence_missing", "任务缺少冻结的百度目标路径", 409)
+            return (
+                task,
+                account,
+                engine,
+                [remote_path],
+                {"platform": "baidu", "remote_path": remote_path},
+            )
         evidence = receipt["evidence"] if receipt and isinstance(receipt["evidence"], dict) else {}
         keys = evidence.get("video_keys")
         if not keys:
@@ -73,9 +149,255 @@ class RemoteQueries:
             raise Problem("engine_incompatible", "本次执行的引擎版本不可用", 409)
         return task, account, engine, keys, evidence
 
+    def prepare_directory(self, operation_id):
+        with self.database.read() as conn:
+            op = db.get(conn, db.directory_operations, operation_id)
+            platform = op["snapshot"]["target"]["platform"]
+            if platform != "baidu" or op["status"] not in ("SUCCEEDED", "UNCERTAIN"):
+                raise Problem(
+                    "query_not_applicable", "仅查询百度网盘已成功或结果不明的目录操作", 409
+                )
+            if not op["current_attempt_id"]:
+                raise Problem("exit_unconfirmed", "目录操作尚未执行完成，无法远端查询", 409)
+            attempt = db.get(conn, db.directory_attempts, op["current_attempt_id"])
+            if not attempt["exit_confirmed"]:
+                raise Problem("exit_unconfirmed", "需先确认旧目录执行进程树退出", 409)
+            account = db.get(conn, db.accounts, op["account_id"])
+            self._check_baidu_account_queryable(
+                conn, account, op["snapshot"]["target"].get("expected_uid")
+            )
+        engine = self.database.config.baidu
+        if engine is None:
+            raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
+        if engine.capabilities().get("supervised_exec") is not True:
+            raise Problem("engine_incompatible", "当前百度引擎不支持受监督远端查询", 409)
+        return op, account, engine, op["remote_path"]
+
     def query(self, task_id, key, candidate: CollectionCandidate | None = None):
-        with self.lock:
+        try:
+            str(UUID(key))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise Problem("invalid_key", "修改请求必须提供 UUID Idempotency-Key", 400) from exc
+        with self._owner_lock("task:" + task_id):
+            with self.database.read() as conn:
+                task = db.get(conn, db.tasks, task_id)
+            if task["snapshot"]["target"]["platform"] == "baidu":
+                if candidate is not None:
+                    raise Problem("candidate_not_applicable", "百度网盘不支持合集候选核验", 409)
+                return self._query_baidu_owner("task", task_id, key)
             return self._query(task_id, key, candidate)
+
+    def query_directory(self, operation_id, key):
+        with self._owner_lock("directory_operation:" + operation_id):
+            return self._query_baidu_owner("directory_operation", operation_id, key)
+
+    def _query_baidu_owner(self, owner_kind: str, owner_id: str, key: str):
+        is_dir = owner_kind == "directory_operation"
+        table = db.directory_operations if is_dir else db.tasks
+        id_col = (
+            db.remote_queries.c.directory_operation_id if is_dir else db.remote_queries.c.task_id
+        )
+
+        def prepare_owner():
+            if is_dir:
+                return self.prepare_directory(owner_id)
+            task, account, engine, _, evidence = self.prepare(owner_id)
+            return task, account, engine, evidence["remote_path"]
+
+        def create(conn, prepared):
+            owner_row, account, engine, remote_path = prepared
+            current_owner = db.get(conn, table, owner_id)
+            if current_owner["version"] != owner_row["version"]:
+                raise Problem("version_conflict", "目标状态或版本已经变化", 409)
+            current_account = db.get(conn, db.accounts, account["id"])
+            if not current_account["enabled"] or any(
+                current_account[name] != account[name]
+                for name in ("remote_user_id", "credential_reference", "version")
+            ):
+                raise Problem("version_conflict", "查询账号已经变化或被禁用", 409)
+            if db.one(
+                conn,
+                select(db.account_maintenance).where(
+                    db.account_maintenance.c.account_id == account["id"],
+                    db.account_maintenance.c.status.in_(
+                        ["WAITING", "READY", "STARTING", "RUNNING", "VERIFYING", "UNCERTAIN"]
+                    ),
+                ),
+            ):
+                raise Problem("maintenance_active", "账号维护期间不能启动远端查询", 409)
+            if db.one(
+                conn,
+                select(db.account_blocks).where(
+                    db.account_blocks.c.account_id == account["id"],
+                    db.account_blocks.c.reason.in_(["credential_invalid", "credential_unverified"]),
+                ),
+            ):
+                raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
+            identifier, at = uid(), self.service.clock()
+            latest = db.one(
+                conn,
+                select(db.remote_queries)
+                .where(id_col == owner_id)
+                .order_by(db.remote_queries.c.generation.desc())
+                .limit(1),
+            )
+            generation = latest["generation"] + 1 if latest else 1
+            directory = self.database.config.data_dir / "queries" / identifier
+            execution = {
+                "platform": "baidu",
+                "owner_kind": owner_kind,
+                "boot_id": boot_id(),
+                "job_name": "Local\\UploadPlatform-BaiduStat-" + identifier,
+                "result_path": str(directory / "result.json"),
+                "stderr_path": str(directory / "stderr.log"),
+                "engine_build_id": engine.build_id,
+                "owner_version": owner_row["version"],
+                "request": {
+                    "protocol_version": 1,
+                    "operation_id": identifier,
+                    "state_root": str(engine.state_root),
+                    "result_path": str(directory / "result.json"),
+                    "expected_uid": account["remote_user_id"],
+                    "credential_reference": account["credential_reference"],
+                    "path": remote_path,
+                },
+            }
+            conn.execute(
+                insert(db.remote_queries).values(
+                    id=identifier,
+                    account_id=account["id"],
+                    task_id=None if is_dir else owner_id,
+                    directory_operation_id=owner_id if is_dir else None,
+                    status="STARTING",
+                    generation=generation,
+                    execution=execution,
+                    started_at=at,
+                )
+            )
+            return {"query_id": identifier}
+
+        scope_prefix = "directory-remote-query:" if is_dir else "remote-query:"
+        _, reserved = self.service.mutate(
+            scope_prefix + owner_id,
+            key,
+            Empty(),
+            prepare_owner,
+            create,
+            201,
+        )
+        with self.database.read() as conn:
+            operation = db.get(conn, db.remote_queries, reserved["query_id"])
+        execution = operation["execution"]
+        if operation["status"] == "FINISHED":
+            return 200, operation
+        if execution.get("exit_confirmed") is True:
+            return self._finish_exited_baidu(operation["id"])
+        recovering = bool(execution.get("launch_claimed"))
+        engine = self.database.config.baidu
+        if not recovering and (engine is None or engine.build_id != execution["engine_build_id"]):
+            with self.database.transaction() as conn:
+                conn.execute(
+                    update(db.remote_queries)
+                    .where(
+                        db.remote_queries.c.id == operation["id"],
+                        db.remote_queries.c.status != "FINISHED",
+                    )
+                    .values(
+                        status="FINISHED",
+                        error="engine_incompatible",
+                        ended_at=self.service.clock(),
+                    )
+                )
+            raise Problem("engine_incompatible", "原百度查询引擎版本不可用", 409)
+        if recovering:
+            proof, _ = stop_verified(execution)
+            if not proof:
+                raise Problem("query_exit_unconfirmed", "原查询进程树退出未确认", 409, reserved)
+        with self.database.transaction() as conn:
+            current = db.get(conn, db.remote_queries, operation["id"])
+            if current["status"] == "FINISHED":
+                return 200, current
+            if current["execution"].get("launch_claimed") and not recovering:
+                raise Problem("query_pending", "查询已被领取", 409)
+            execution = {
+                **current["execution"],
+                "launch_claimed": True,
+                **({"exit_confirmed": True} if recovering else {}),
+            }
+            conn.execute(
+                update(db.remote_queries)
+                .where(db.remote_queries.c.id == operation["id"])
+                .values(execution=execution)
+            )
+        directory = Path(execution["result_path"]).parent
+
+        def persist(value):
+            with self.database.transaction() as conn:
+                conn.execute(
+                    update(db.remote_queries)
+                    .where(
+                        db.remote_queries.c.id == operation["id"],
+                        db.remote_queries.c.status != "FINISHED",
+                    )
+                    .values(execution=value, status="RUNNING")
+                )
+
+        def fail_unstarted(err_code: str):
+            with self.database.transaction() as conn:
+                current = db.get(conn, db.remote_queries, operation["id"])
+                if current["status"] != "FINISHED" and current["execution"].get("pid") is None:
+                    conn.execute(
+                        update(db.remote_queries)
+                        .where(db.remote_queries.c.id == operation["id"])
+                        .values(
+                            status="FINISHED",
+                            error=err_code,
+                            ended_at=self.service.clock(),
+                        )
+                    )
+
+        host = None
+        try:
+            if not recovering:
+                try:
+                    directory.mkdir(parents=True, exist_ok=False)
+                    host = JobHost(
+                        execution,
+                        persist,
+                        command=[*engine.command, "supervised-stat"],
+                    )
+                except (OSError, BadExecutableFormat, Problem) as exc:
+                    fail_unstarted("query_invalid_or_unavailable")
+                    if isinstance(exc, Problem):
+                        raise
+                    raise Problem("query_launch_failed", "无法启动百度远端查询进程", 503) from exc
+                host.send(execution["request"])
+                deadline = time.monotonic() + 45
+                while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if not host.exited() or host.active_count():
+                    if not host.stop():
+                        raise Problem("query_exit_unconfirmed", "百度查询进程树尚未退出", 409)
+                execution = {**host.execution, "exit_confirmed": True}
+            persist(execution)
+        except Problem:
+            raise
+        except Exception as exc:
+            if host is not None:
+                try:
+                    if (host.exited() and not host.active_count()) or host.stop():
+                        persist({**host.execution, "exit_confirmed": True})
+                        return self._finish_exited_baidu(operation["id"])
+                except Exception:
+                    pass
+            raise Problem(
+                "query_exit_unconfirmed", "百度查询退出未确认，账号维护保持等待", 409
+            ) from exc
+        finally:
+            if host:
+                host.close()
+        self.service.fault("query_exit_confirmed")
+        return self._finish_exited_baidu(operation["id"])
 
     def _query(self, task_id, key, candidate=None):
         # Reserve a durable account operation before any credential process can be started.
@@ -237,7 +559,198 @@ class RemoteQueries:
                 .order_by(db.remote_queries.c.generation.desc())
             ).all()
         for identifier in identifiers:
-            self._finish_exited(identifier)
+            with self.database.read() as conn:
+                op = db.get(conn, db.remote_queries, identifier)
+            if op["execution"].get("platform") == "baidu":
+                self._finish_exited_baidu(identifier)
+            else:
+                self._finish_exited(identifier)
+
+    @staticmethod
+    def _read_baidu_result(operation, queried_at: float):
+        execution = operation["execution"]
+        try:
+            path = Path(execution["result_path"])
+            if str(path.resolve()).casefold() != str(path.absolute()).casefold() or (
+                path.stat().st_size > 65536
+            ):
+                raise ValueError()
+            candidate = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(candidate, dict)
+                or type(candidate.get("protocol_version")) is not int
+                or candidate["protocol_version"] != 1
+                or candidate.get("operation_id") != operation["id"]
+                or candidate.get("engine_build_id") != execution["engine_build_id"]
+            ):
+                raise ValueError()
+            outcome = candidate.get("outcome")
+            if not isinstance(outcome, str):
+                raise ValueError()
+            if outcome == "succeeded":
+                req = execution["request"]
+                if (
+                    candidate.get("verified_uid") != req["expected_uid"]
+                    or candidate.get("path") != req["path"]
+                    or type(candidate.get("exists")) is not bool
+                ):
+                    raise ValueError()
+                exists = candidate["exists"]
+                item = candidate.get("item")
+                if exists:
+                    if (
+                        not isinstance(item, dict)
+                        or item.get("path") != req["path"]
+                        or type(item.get("isdir")) is not int
+                        or item["isdir"] not in (0, 1)
+                        or type(item.get("fs_id")) is not int
+                        or item["fs_id"] <= 0
+                        or type(item.get("size")) is not int
+                        or item["size"] < 0
+                    ):
+                        raise ValueError()
+                    md5 = item.get("md5")
+                    observation = {
+                        "platform": "baidu",
+                        "owner_kind": execution["owner_kind"],
+                        "verified_uid": candidate["verified_uid"],
+                        "path": candidate["path"],
+                        "exists": True,
+                        "is_dir": item["isdir"] == 1,
+                        "remote_fs_id": str(item["fs_id"]),
+                        "size": item["size"],
+                        "md5": md5 if isinstance(md5, str) and md5 else None,
+                        "queried_at": queried_at,
+                        "query_id": operation["id"],
+                    }
+                else:
+                    if item is not None:
+                        raise ValueError()
+                    observation = {
+                        "platform": "baidu",
+                        "owner_kind": execution["owner_kind"],
+                        "verified_uid": candidate["verified_uid"],
+                        "path": candidate["path"],
+                        "exists": False,
+                        "is_dir": None,
+                        "remote_fs_id": None,
+                        "size": None,
+                        "md5": None,
+                        "queried_at": queried_at,
+                        "query_id": operation["id"],
+                    }
+                return observation, None
+            err = candidate.get("error")
+            code = err.get("code") if isinstance(err, dict) else None
+            if code == "CREDENTIAL_INVALID":
+                return None, "CREDENTIAL_INVALID"
+            return None, "query_failed"
+        except (OSError, ValueError, KeyError, RecursionError, OverflowError):
+            return None, "query_invalid_or_unavailable"
+
+    def _finish_exited_baidu(self, identifier):
+        with self.database.read() as conn:
+            operation = db.get(conn, db.remote_queries, identifier)
+        if operation["status"] == "FINISHED":
+            return 200, operation
+        execution = operation["execution"]
+        if execution.get("exit_confirmed") is not True:
+            raise Problem("query_exit_unconfirmed", "百度查询退出未确认，账号维护保持等待", 409)
+        at = self.service.clock()
+        observation, error = self._read_baidu_result(operation, at)
+        with self.database.transaction() as conn:
+            operation = db.get(conn, db.remote_queries, identifier)
+            if operation["status"] == "FINISHED":
+                return 200, operation
+            if error == "CREDENTIAL_INVALID":
+                from upload_platform.application.accounts import schedule_renewal
+
+                schedule_renewal(
+                    conn,
+                    operation["account_id"],
+                    {
+                        "credential_reference": execution["request"]["credential_reference"],
+                        "engine_build_id": execution["engine_build_id"],
+                    },
+                    at,
+                )
+            if execution["owner_kind"] == "task":
+                task_id = operation["task_id"]
+                task = db.get(conn, db.tasks, task_id)
+                receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
+                same_version = task["version"] == execution["owner_version"]
+                # 绝不倒改 receipt.evidence，也不因 stat 找到同名文件而自动将 UNCERTAIN 升级为 SUCCEEDED！
+                if (
+                    receipt
+                    and same_version
+                    and receipt["query_generation"] < operation["generation"]
+                ):
+                    values = {
+                        "query_started_at": operation["started_at"],
+                        "query_generation": operation["generation"],
+                        "query_error": error,
+                    }
+                    if observation is not None:
+                        values.update(review_status=observation, last_query_at=at)
+                    conn.execute(
+                        update(db.receipts)
+                        .where(db.receipts.c.id == receipt["id"])
+                        .values(**values)
+                    )
+                db.add_event(
+                    conn,
+                    task_id,
+                    "task.remote_queried",
+                    {
+                        "query_id": operation["id"],
+                        "exists": observation["exists"] if observation else None,
+                        "remote_fs_id": observation["remote_fs_id"] if observation else None,
+                        "error": error,
+                    },
+                    task_id=task_id,
+                    at=at,
+                )
+            else:
+                dir_id = operation["directory_operation_id"]
+                op = db.get(conn, db.directory_operations, dir_id)
+                same_version = op["version"] == execution["owner_version"]
+                prev_gen = (
+                    op["last_observation"].get("generation", 0)
+                    if isinstance(op.get("last_observation"), dict)
+                    else 0
+                )
+                # 查询失败保留此前可靠观察；仅当版本一致、查询成功且代次更新时追加最新只读观察（不改 evidence / result_source）
+                if observation is not None and same_version and operation["generation"] > prev_gen:
+                    conn.execute(
+                        update(db.directory_operations)
+                        .where(db.directory_operations.c.id == dir_id)
+                        .values(
+                            last_observation={
+                                **observation,
+                                "generation": operation["generation"],
+                            }
+                        )
+                    )
+                db.add_event(
+                    conn,
+                    dir_id,
+                    "directory_operation.remote_queried",
+                    {
+                        "query_id": operation["id"],
+                        "exists": observation["exists"] if observation else None,
+                        "is_dir": observation["is_dir"] if observation else None,
+                        "remote_fs_id": observation["remote_fs_id"] if observation else None,
+                        "error": error,
+                    },
+                    directory_operation_id=dir_id,
+                    at=at,
+                )
+            conn.execute(
+                update(db.remote_queries)
+                .where(db.remote_queries.c.id == operation["id"])
+                .values(status="FINISHED", result=observation, error=error, ended_at=at)
+            )
+            return 200, db.get(conn, db.remote_queries, operation["id"])
 
     @staticmethod
     def _read_result(operation):

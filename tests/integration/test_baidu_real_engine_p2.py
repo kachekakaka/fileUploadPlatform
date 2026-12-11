@@ -311,7 +311,7 @@ def test_p2_baidu_qr_login_relogin_preferences_remote_ls_and_two_phase_supervise
             assert platforms["baidu"]["enabled"] is True
             assert platforms["baidu"]["capabilities"]["login"] is True
             assert platforms["baidu"]["capabilities"]["remote_directory_browse"] is True
-            assert platforms["baidu"]["capabilities"]["remote_query"] is False
+            assert platforms["baidu"]["capabilities"]["remote_query"] is True
             assert (
                 platforms["baidu"]["capabilities"]["verified_execution"] is False
             )  # fixture honest

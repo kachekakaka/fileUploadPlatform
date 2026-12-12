@@ -607,8 +607,17 @@ def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
     resolved_backup = backup_dir.resolve()
     seen_files: set[Path] = set()
     seen_dirs: set[Path] = set()
-    discovered_state_roots: list[tuple[str, Path]] = []
+    discovered_state_roots: list[tuple[str, Path, bool]] = []
     is_portable_layout = config.data_dir.name.lower() == "core"
+    sibling_bili = config.data_dir.parent / "bilibili-private"
+    sibling_baidu = config.data_dir.parent / "baidu-private"
+    with closing(sqlite3.connect(config.database.as_uri() + "?mode=ro", uri=True)) as conn:
+        platforms_with_accounts = {
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT platform FROM accounts WHERE platform IN ('bilibili','baidu')"
+            ).fetchall()
+        }
 
     def _validate_private_dir(candidate: Path, *, required: bool) -> Path | None:
         if not candidate.exists():
@@ -702,7 +711,17 @@ def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
                         f"引擎配置文件中的外部私有目录不受支持（拒绝 UNC/相对路径/重解析点）\n{raw_state_root}",
                         503,
                     ) from exc
-                discovered_state_roots.append((f"{prefix}-ext", normalized_root))
+                platform_for_prefix = "bilibili" if prefix == "engine" else "baidu"
+                default_sibling = sibling_bili if prefix == "engine" else sibling_baidu
+                is_unused_default_sibling = (
+                    is_portable_layout
+                    and os.path.normcase(str(normalized_root))
+                    == os.path.normcase(str(Path(lexical_root(str(default_sibling)))))
+                    and platform_for_prefix not in platforms_with_accounts
+                )
+                discovered_state_roots.append(
+                    (f"{prefix}-ext", normalized_root, not is_unused_default_sibling)
+                )
         elif is_portable_layout and engine_file.parent == config.data_dir.parent:
             # 便携布局下记录升级前原本不存在的同级引擎配置，回退时清理本次升级新建的配置
             companions.append({"kind": "absent_file", "source": str(engine_file), "backup": None})
@@ -718,16 +737,14 @@ def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
         dir_candidates.append(("bilibili-private", config.bilibili.state_root, False))
     if config.baidu is not None:
         dir_candidates.append(("baidu-private", config.baidu.state_root, False))
-    sibling_bili = config.data_dir.parent / "bilibili-private"
-    sibling_baidu = config.data_dir.parent / "baidu-private"
     dir_candidates.append(("bilibili-private", sibling_bili, False))
     dir_candidates.append(("baidu-private", sibling_baidu, False))
     if is_portable_layout:
         for absent_dir in (sibling_bili, sibling_baidu):
             if not absent_dir.exists():
                 companions.append({"kind": "absent_dir", "source": str(absent_dir), "backup": None})
-    for label, ext_root in discovered_state_roots:
-        dir_candidates.append((label, ext_root, True))
+    for label, ext_root, required in discovered_state_roots:
+        dir_candidates.append((label, ext_root, required))
 
     for idx, (label, private_dir, required) in enumerate(dir_candidates):
         resolved = _validate_private_dir(private_dir, required=required)

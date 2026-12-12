@@ -727,6 +727,53 @@ def test_portable_offline_validation_active_ops_companion_safety_and_os_exit_loc
         upgrade_v5_to_v6(Config(missing_ext_dir / "core"))
     assert ext_exc.value.code == "migration_failed"
 
+    # 6b. 存在 B 站账号时，缺失默认 bilibili-private 仍必须阻断升级；
+    #     尚未绑定任何 B 站账号的干净 0.2.0 目录（engine.json 指向尚未创建的默认 bilibili-private）允许正常升级与回退
+    missing_default_with_acct = tmp_path / "missing-default-with-acct"
+    _seed_v5_portable_copy(missing_default_with_acct, work_dir, v1_manifest, wal_mode=False)
+    shutil.rmtree(missing_default_with_acct / "bilibili-private")
+    with pytest.raises(Problem) as def_acct_exc:
+        upgrade_v5_to_v6(Config(missing_default_with_acct / "core"))
+    assert def_acct_exc.value.code == "migration_failed"
+
+    unused_default_root = tmp_path / "unused-default-root"
+    unused_dep = uid()
+    unused_core = unused_default_root / "core"
+    unused_core.mkdir(parents=True, exist_ok=True)
+    unused_db = unused_core / "core.sqlite3"
+    with closing(sqlite3.connect(unused_db)) as conn:
+        conn.executescript(SCHEMA_V5_SQL.read_text(encoding="utf-8"))
+        conn.execute(
+            "INSERT INTO schema_version(id, version, deployment_id) VALUES ('core', 5, ?)",
+            (unused_dep,),
+        )
+        conn.execute(
+            "INSERT INTO accounts(id, platform, reference, display_name, status, "
+            "concurrency_limit, enabled, version) "
+            "VALUES (?, 'fake', 'fake-default', 'Fake Account', 'ACTIVE', 2, 1, 1)",
+            (uid(),),
+        )
+        conn.commit()
+    (unused_default_root / "engine.json").write_text(
+        json.dumps(
+            {
+                "executable": "D:/legacy-0.2.0/engines/bue-0.2.0-dev7/bilibili-upload-engine.exe",
+                "build_id": "bue-0.2.0-dev7",
+                "capabilities_file": "D:/legacy-0.2.0/engines/bue-0.2.0-dev7/capabilities.json",
+                "state_root": str(unused_default_root / "bilibili-private").lower(),
+                "allow_self_only": True,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    up_unused = upgrade_v5_to_v6(Config(unused_core))
+    assert up_unused["status"] == "upgraded"
+    assert up_unused["deployment_id"] == unused_dep
+    rb_unused = rollback_v5_upgrade(Config(unused_core), expected_deployment=unused_dep)
+    assert rb_unused["status"] == "rolled_back"
+    assert inspect_database(unused_db)["status"] == "v5_upgradeable"
+
     missing_bkp_dir = tmp_path / "missing-companion-backup"
     _seed_v5_portable_copy(missing_bkp_dir, work_dir, v1_manifest, wal_mode=False)
     upgrade_v5_to_v6(Config(missing_bkp_dir / "core"))

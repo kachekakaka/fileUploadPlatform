@@ -776,7 +776,10 @@ def test_baidu_release_engine_capabilities_inspection(tmp_path):
     assert caps["protocol_version"] == 1
     assert caps["fixture_mode"] is False
     assert caps["supervised_exec"] is True
-    assert caps["verified_supervised_exec"] is False  # Gate 1 前必须诚实为 false
+    assert caps["verified_supervised_exec"] is True  # 2026-12-12 已通过 Gate 1 完整应用真号实证
+    assert (
+        caps["verified_rapid_upload_return_type_2"] is False
+    )  # 未触发真实服务端秒传，保持诚实 false
     assert caps["chunk_concurrency"] == 1
     assert caps["implemented_conflict_fail"] is True
     assert caps["implemented_zero_byte"] is True
@@ -916,7 +919,7 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
         assert rec_a_server["pid"] != rec_b_server["pid"]
         assert rec_a_worker["pid"] != rec_b_worker["pid"]
 
-        # 两套实例同时健康，报告生产引擎 bdu-0.2.0 且 verified_execution 诚实为 false
+        # 两套实例同时健康，报告生产引擎 bdu-0.2.0 且 verified_execution 为 true（Gate 1 已实证）
         for url, dep in ((url_b, dep_b), (url_a, dep_a)):
             with httpx.Client(base_url=url, trust_env=False, timeout=5) as client:
                 health = client.get(
@@ -937,7 +940,7 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
                 assert baidu["capabilities"]["zero_byte"] is True
                 assert baidu["capabilities"]["conflict_fail"] is True
                 assert baidu["capabilities"]["remote_query"] is True
-                assert baidu["capabilities"]["verified_execution"] is False
+                assert baidu["capabilities"]["verified_execution"] is True
 
                 assert client.get("/upload").status_code == 200
 

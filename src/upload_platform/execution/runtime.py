@@ -435,14 +435,15 @@ class Worker:
             from upload_platform.execution.collection_worker import CollectionWorker
 
             collections = CollectionWorker(self.database)
-            while not self.stop.is_set():
-                try:
-                    collections.tick(stop=self.stop)
-                    if not self.stop.is_set():
-                        accounts.run_automatic_once()
-                except Exception as exc:
-                    logger.warning("account maintenance deferred: %s", type(exc).__name__)
-                self.stop.wait(max(self.config.poll_seconds, 1))
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="account-check") as checks:
+                while not self.stop.is_set():
+                    try:
+                        collections.tick(stop=self.stop)
+                        if not self.stop.is_set():
+                            accounts.run_automatic_once(checks)
+                    except Exception as exc:
+                        logger.warning("account maintenance deferred: %s", type(exc).__name__)
+                    self.stop.wait(max(self.config.poll_seconds, 1))
 
         maintenance_thread = threading.Thread(target=maintenance_loop, daemon=True)
         maintenance_thread.start()

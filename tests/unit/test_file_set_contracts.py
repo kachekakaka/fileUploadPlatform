@@ -1,4 +1,6 @@
 from copy import deepcopy
+import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -142,6 +144,20 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
     import builtins
 
     actual_open = builtins.open
+    resolve = Path.resolve
+    fstat = os.fstat
+    roots = []
+    inspected = []
+
+    def counted_resolve(path, *args, **kwargs):
+        if path == root:
+            roots.append(path)
+        return resolve(path, *args, **kwargs)
+
+    def counted_fstat(fd):
+        info = fstat(fd)
+        inspected.append(info.st_size)
+        return info
 
     class NoRead:
         def __init__(self, stream):
@@ -163,8 +179,13 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
         return stream
 
     monkeypatch.setattr(builtins, "open", guarded)
+    monkeypatch.setattr(Path, "resolve", counted_resolve)
+    monkeypatch.setattr(os, "fstat", counted_fstat)
 
     prepared = validate_manifest(str(root), manifest)
+    assert roots == [root]  # 3 个文件和 3 个目录共用一次根解析
+    assert inspected == [len(b"hello baidu"), len(b"fake-video-bytes"), 0]
+    assert prepared["directory"] == str(root)
     assert prepared["manifest"]["version"] == 2
     assert prepared["assets"]["file_empty"]["size"] == 0
     assert prepared["assets"]["file_notes"]["size"] == len(b"hello baidu")
@@ -191,6 +212,51 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
         ("dir_empty", "/备份/项目A/空目录", "dir_root"),
         ("dir_videos", "/备份/项目A/视频", "dir_root"),
     ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")
+def test_file_set_rechecks_shared_parent_when_referencing_video(tmp_path, monkeypatch):
+    from upload_platform.application import manifest as validation
+
+    root = tmp_path / "media"
+    folder = root / "shared"
+    folder.mkdir(parents=True)
+    videos = [{"id": name, "path": f"shared/{name}.mp4"} for name in ("a", "b")]
+    for item in videos:
+        (root / item["path"]).write_bytes(b"sample")
+    manifest = _v2_file_set_manifest(
+        files=videos, directories=[{"id": "d", "relative_path": "shared"}]
+    )
+    manifest["assets"] = {"videos": videos}
+    inspect = validation.asset_info_at
+    inspected = []
+
+    def swap_after_first(base, relative, **kwargs):
+        info = inspect(base, relative, **kwargs)
+        inspected.append(relative)
+        if len(inspected) == 1:
+            # 目标仍在根内，仅检查最终位置无法发现这次联接替换。
+            moved = root / "moved"
+            folder.rename(moved)
+            subprocess.run(
+                [
+                    "pwsh",
+                    "-NoProfile",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:LINK_TARGET",
+                ],
+                env={**os.environ, "LINK_PATH": str(folder), "LINK_TARGET": str(moved)},
+                check=True,
+                capture_output=True,
+            )
+        return info
+
+    monkeypatch.setattr(validation, "asset_info_at", swap_after_first)
+    with pytest.raises(Problem) as error:
+        validate_manifest(str(root), manifest, fixed_root=True)
+    assert error.value.code == "unsupported_reparse_point"
+    assert error.value.details["relative_path"] == "shared/b.mp4"
+    assert inspected == ["shared/a.mp4"]
 
 
 def test_v2_directory_only_file_set_and_mixed_bilibili_baidu_work(tmp_path):

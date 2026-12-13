@@ -1,6 +1,8 @@
 """P3 跨仓故障恢复与远端回查矩阵：使用真实编译的 baidu-upload-engine (protocol-fixture) 验证全套上传边界与恢复决策。"""
 
 import hashlib
+from dataclasses import replace
+import multiprocessing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -280,7 +282,7 @@ class ConfigurableMockBaidu:
                             gate_event = None
                 if parsed.path == "/rest/2.0/pcs/superfile2":
                     if gate_event is not None:
-                        gate_event.wait(timeout=10)
+                        gate_event.wait(timeout=90)
                     with fixture.lock:
                         ctype = self.headers.get("Content-Type", "")
                         boundary = ctype.split("boundary=")[-1].strip().encode("utf-8")
@@ -1064,6 +1066,275 @@ def test_p3_finalize_drop_uncertain_readonly_remote_query_immutability_and_manua
             assert len(cred_blocks) == 1
             assert renew_rows == []
     finally:
+        database.close()
+        fixture.close()
+
+
+def _worker_process(cfg, stop):
+    database = db.Database(cfg)
+    try:
+        Worker(database, stop=stop).run()
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("interruption", ["tree", "worker", "running"])
+def test_worker_loss_with_default_leases(tmp_path, interruption):
+    exe = _find_fixture_exe()
+    if not exe:
+        pytest.skip("requires baidu protocol fixture")
+    fixture = ConfigurableMockBaidu()
+    cfg = replace(_make_config(tmp_path, exe, fixture.base_url), poll_seconds=0.25)
+    database = db.Database(cfg)
+    service = Service(database)
+    ctx = multiprocessing.get_context("spawn")
+    gate = threading.Event()
+    processes = []
+
+    def launch():
+        # A terminated process can strand waiters on a shared multiprocessing.Event.
+        stop = ctx.Event()
+        proc = ctx.Process(target=_worker_process, args=(cfg, stop))
+        proc.start()
+        processes.append((proc, stop))
+        return proc
+
+    try:
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            account_id = _login_baidu(api)
+            directory = tmp_path / "input"
+            directory.mkdir()
+            (directory / "large.bin").write_bytes(b"x" * (9 * 1024 * 1024))
+            (directory / "next.bin").write_bytes(b"small")
+            target = dict(
+                platform="baidu",
+                account=account_id,
+                enabled=True,
+                options=dict(remote_directory="/", conflict_policy="fail"),
+            )
+
+            def submit(name):
+                work_id = uid()
+                manifest = dict(
+                    version=2,
+                    work=dict(id=work_id, title="resume"),
+                    assets=dict(files=[dict(id="f", path=name)]),
+                    upload_units=[
+                        dict(
+                            id="u",
+                            mode="file_set",
+                            files=[dict(asset="f", relative_path=name)],
+                            targets=[target],
+                        )
+                    ],
+                )
+                service.registration(
+                    uid(), Registration(directory=str(directory), manifest=manifest)
+                )
+                return service.submit(
+                    work_id, uid(), Submission(directory=str(directory), manifest=manifest)
+                )[1]["tasks"][0]["task_id"]
+
+            fixture.pause_chunk_gate = ("/large.bin", 1, gate)
+            task = submit("large.bin")
+            worker = launch()
+            deadline = time.monotonic() + 55
+            while time.monotonic() < deadline:
+                attempt = service.task(task)["attempt"]
+                if attempt and attempt["phase"] == "uploading_chunks" and fixture.chunk_uploads:
+                    break
+                time.sleep(0.05)
+            assert worker.is_alive() and fixture.chunk_uploads
+            if interruption == "tree":
+                subprocess.run(
+                    ["taskkill", "/PID", str(worker.pid), "/T", "/F"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+            else:
+                worker.kill()
+            worker.join(10)
+            assert not worker.is_alive()
+            if interruption != "running":
+                gate.set()
+            launch()
+            following = submit("next.bin")
+            if interruption == "running":
+                from upload_platform.infrastructure.windows import stop_verified
+
+                assert stop_verified(attempt["execution"], timeout=0.1, terminate=False) == (
+                    False,
+                    "exit_unconfirmed",
+                )
+                deadline = time.monotonic() + 65
+                while time.monotonic() < deadline:
+                    with database.read() as conn:
+                        old = db.get(conn, db.attempts, attempt["id"])
+                    if old["exit_confirmed"]:
+                        break
+                    time.sleep(0.25)
+                assert old["exit_confirmed"] and old["recovery_generation"] == 1
+                gate.set()
+            deadline = time.monotonic() + 130
+            while time.monotonic() < deadline:
+                current = service.task(task)
+                if (
+                    current["status"] == "SUCCEEDED"
+                    and service.task(following)["status"] == "SUCCEEDED"
+                ):
+                    break
+                time.sleep(0.25)
+            with database.read() as conn:
+                old = db.get(conn, db.attempts, attempt["id"])
+                assert (
+                    old["exit_confirmed"]
+                    and old["execution"]["exit_proof"] == "job_empty_and_host_exited"
+                ), old["error"]
+                assert not conn.scalar(
+                    select(db.leases.c.id).where(
+                        db.leases.c.attempt_id == old["id"], db.leases.c.released_at.is_(None)
+                    )
+                )
+                assert (
+                    len(db.many(conn, select(db.receipts).where(db.receipts.c.task_id == task)))
+                    == 1
+                )
+            assert (
+                current["status"] == "SUCCEEDED"
+                and service.task(following)["status"] == "SUCCEEDED"
+            )
+            assert (
+                current["attempt"]["execution"]["operation_id"] == old["execution"]["operation_id"]
+            )
+            if interruption == "worker":
+                assert old["status"] == "SUCCEEDED" and current["attempt"]["id"] == old["id"]
+            else:
+                assert current["receipt"]["evidence"]["resumed_chunks"] >= 1
+                assert current["receipt"]["evidence"]["uploaded_chunks"] <= 2
+            assert (
+                fixture.precreate_calls.count("/large.bin")
+                == fixture.create_calls.count("/large.bin")
+                == 1
+            )
+    finally:
+        gate.set()
+        for proc, stop in processes:
+            if proc.is_alive():
+                stop.set()
+            proc.join(15)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(10)
+        database.close()
+        fixture.close()
+
+
+@pytest.mark.parametrize("window", ["retained", "saved", "lost", "offline"])
+def test_directory_exit_proof_and_api_restart(tmp_path, clock, window):
+    from upload_platform.execution.job_observer import JobObserver
+    from upload_platform.infrastructure.windows import stop_verified
+
+    exe = _find_fixture_exe()
+    if not exe:
+        pytest.skip("requires baidu protocol fixture")
+    fixture = ConfigurableMockBaidu()
+    cfg = replace(_make_config(tmp_path, exe, fixture.base_url), poll_seconds=0.25)
+    database = db.Database(cfg)
+    service = Service(database, clock)
+    observer = JobObserver(database)
+    try:
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            account_id = _login_baidu(api)
+        database.initialize()
+        directory = tmp_path / "source"
+        (directory / "folder").mkdir(parents=True)
+        work_id = uid()
+        manifest = dict(
+            version=2,
+            work=dict(id=work_id, title="directory"),
+            assets=dict(files=[]),
+            upload_units=[
+                dict(
+                    id="u",
+                    mode="file_set",
+                    files=[],
+                    directories=[dict(id="d", relative_path="folder")],
+                    targets=[
+                        dict(
+                            platform="baidu",
+                            account=account_id,
+                            enabled=True,
+                            options=dict(remote_directory="/", conflict_policy="fail"),
+                        )
+                    ],
+                )
+            ],
+        )
+        service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+        service.submit(work_id, uid(), Submission(directory=str(directory), manifest=manifest))
+        store = ExecutionStore(database, clock=clock)
+        store.register()
+        if window != "offline":
+            observer.start()
+        original = store.claim_directory()
+        point = "after_result_before_commit" if window == "saved" else "before_tree_verification"
+
+        def interrupt(stage):
+            if stage == point and window != "offline":
+                raise RuntimeError("simulated interruption")
+
+        Supervisor(store, fault=interrupt).execute_directory(original)
+        entry = service.directory_operation(original["operation_id"])
+        assert fixture.mkdir_calls == ["/folder"]
+        if window == "offline":
+            assert entry["status"] == "SUCCEEDED"
+            return
+        assert entry["attempt"]["exit_confirmed"] == (window == "saved")
+        if window != "saved":
+            assert original["id"] in observer.handles
+            assert stop_verified(entry["attempt"]["execution"], terminate=False)[0]
+        if window != "retained":
+            observer.close()
+            observer = JobObserver(database)
+            observer.start()
+        clock.value += cfg.lease_seconds + 1
+        takeover = ExecutionStore(database, clock=clock)
+        takeover.register()
+        Supervisor(takeover).recover_directory(takeover.recovery_claim_directory())
+        entry = service.directory_operation(original["operation_id"])
+        assert fixture.mkdir_calls == ["/folder"]
+        if window == "lost":
+            assert entry["status"] == "RECOVERY_PENDING"
+            assert entry["attempt"]["error"] == "job_exit_unconfirmed"
+            clock.value += cfg.lease_seconds + 1
+            Supervisor(takeover).recover_directory(takeover.recovery_claim_directory())
+            clock.value += cfg.lease_seconds + 1
+            assert takeover.recovery_claim_directory() is None
+            with database.read() as conn:
+                assert (
+                    len(
+                        conn.scalars(
+                            select(db.leases.c.id).where(
+                                db.leases.c.directory_attempt_id == original["id"],
+                                db.leases.c.released_at.is_(None),
+                            )
+                        ).all()
+                    )
+                    == 2
+                )
+        else:
+            assert entry["status"] == "SUCCEEDED" and entry["attempt"]["exit_confirmed"]
+    finally:
+        observer.close()
+        assert not observer.handles
         database.close()
         fixture.close()
 

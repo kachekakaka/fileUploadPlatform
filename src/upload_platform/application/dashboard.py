@@ -5,7 +5,7 @@ from pydantic import Field
 
 from upload_platform.application.collections import attach
 from upload_platform.application.contracts import CollectionSummary, StrictModel
-from upload_platform.domain.core import DEFINITE, Problem, timestamp
+from upload_platform.domain.core import DEFINITE, Problem, timestamp, aggregate
 from upload_platform.infrastructure import database as db
 
 
@@ -267,6 +267,58 @@ class Dashboard:
             for worker in db.many(conn, select(db.workers))
         ]
 
+    def batch_progress(self, batch_id):
+        batch, member = db.submission_batches.c, db.batch_members.c
+        task, directory = db.tasks.c, db.directory_operations.c
+        with self.database.read() as conn:
+            header = db.one(
+                conn,
+                select(batch.id, batch.work_id, batch.kind, batch.created_at).where(
+                    batch.id == batch_id
+                ),
+            )
+            if header is None:
+                raise Problem("not_found", "批次不存在", 404)
+            tasks = db.many(
+                conn,
+                select(
+                    task.id,
+                    task.status,
+                    task.created_at,
+                    member.ownership,
+                    task.snapshot["remote_path"].as_string().label("remote_path"),
+                    task.snapshot["metadata"]["title"].as_string().label("title"),
+                    task.snapshot["blocked_reason"].as_string().label("blocked_reason"),
+                )
+                .select_from(db.batch_members.join(db.tasks, member.task_id == task.id))
+                .where(member.batch_id == batch_id)
+                .order_by(member.position),
+            )
+            directories = db.many(
+                conn,
+                select(
+                    directory.id,
+                    directory.version,
+                    directory.status,
+                    directory.remote_path,
+                    directory.blocked_reason,
+                    directory.remote_fs_id,
+                    directory.result_source,
+                    directory.last_observation,
+                    directory.cancel_requested_at,
+                    member.ownership,
+                )
+                .select_from(
+                    db.batch_members.join(
+                        db.directory_operations, member.directory_operation_id == directory.id
+                    )
+                )
+                .where(member.batch_id == batch_id)
+                .order_by(member.position),
+            )
+        progress = aggregate([row["status"] for row in tasks + directories])
+        return {**header, **progress, "tasks": tasks, "directory_operations": directories}
+
     def overview(self, version):
         with self.database.read() as conn:
             counts = dict(
@@ -285,6 +337,7 @@ class Dashboard:
                 .limit(5),
             )
             workers = self.workers(conn)
+            self.service.restore_manifests(conn, recent + incidents)
         return {
             "version": version,
             "api": "ready",
@@ -341,6 +394,7 @@ class Dashboard:
                 )
             rows = db.many(conn, query.limit(limit + 1))
             attach(conn, rows)
+            self.service.restore_manifests(conn, rows[:limit])
         return {
             "items": rows[:limit],
             "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None,

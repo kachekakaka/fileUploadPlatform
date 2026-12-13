@@ -46,13 +46,15 @@ def lexical_root(value):
     return os.path.normcase(os.path.normpath(value))
 
 
-def root_path(value):
+def root_path(value, *, fixed_root=False):
     path = Path(lexical_root(str(value)))
     try:
         path = path.resolve(strict=True)
         if not path.is_dir():
             raise OSError()
         lexical_root(str(path))
+        if fixed_root and path != Path(value):
+            raise Problem("invalid_path", "已校验的目录位置已改变")
         return path
     except (OSError, RuntimeError) as exc:
         raise Problem("invalid_path", "作品目录不存在或不可访问") from exc
@@ -86,10 +88,11 @@ def reject_reparse_root(raw_directory: str) -> None:
 
 
 def directory_info(directory, relative, *, fixed_root=False):
-    """校验 file_set 声明的本地目录真实存在、可读、非普通文件且不经由任何重解析点。"""
-    root = root_path(directory)
-    if fixed_root and root != Path(directory):
-        raise Problem("invalid_path", "已校验的目录位置已改变")
+    return directory_info_at(root_path(directory, fixed_root=fixed_root), relative)
+
+
+def directory_info_at(root: Path, relative):
+    """在本次已解析的素材根下检查目录，逐项复核路径链和可读性。"""
     rel = relative_path(relative)
     reject_reparse_chain(root, rel)
     candidate = root / rel
@@ -145,10 +148,7 @@ def reject_reparse_chain(root: Path, rel: str):
 
 
 @contextmanager
-def open_asset(directory, relative, *, text=False, fixed_root=False, reject_reparse=False):
-    root = root_path(directory)
-    if fixed_root and root != Path(directory):
-        raise Problem("invalid_path", "已校验的目录位置已改变")
+def _open_asset_at(root: Path, relative, *, text=False, reject_reparse=False):
     rel = relative_path(relative)
     if reject_reparse:
         reject_reparse_chain(root, rel)
@@ -159,7 +159,8 @@ def open_asset(directory, relative, *, text=False, fixed_root=False, reject_repa
         if not resolved.is_relative_to(root) or not resolved.is_file():
             raise OSError()
         handle = open(candidate, "r" if text else "rb", **({"encoding": "utf-8"} if text else {}))
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise OSError()
         if os.name == "nt":
             import msvcrt
@@ -185,21 +186,27 @@ def open_asset(directory, relative, *, text=False, fixed_root=False, reject_repa
             details={"relative_path": rel},
         ) from exc
     try:
-        yield handle
+        yield handle, rel, info
     finally:
         handle.close()
 
 
+@contextmanager
+def open_asset(directory, relative, *, text=False, fixed_root=False, reject_reparse=False):
+    root = root_path(directory, fixed_root=fixed_root)
+    with _open_asset_at(root, relative, text=text, reject_reparse=reject_reparse) as (handle, _, _):
+        yield handle
+
+
+def asset_info_at(root: Path, relative, *, reject_reparse=True):
+    """只复用本次已解析的根路径，元信息取自实际打开且已核准的文件。"""
+    with _open_asset_at(root, relative, reject_reparse=reject_reparse) as (_, rel, info):
+        return {"relative_path": rel, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
 def asset_info(directory, relative, *, fixed_root=False, reject_reparse=False):
-    with open_asset(
-        directory, relative, fixed_root=fixed_root, reject_reparse=reject_reparse
-    ) as handle:
-        info = os.fstat(handle.fileno())
-        return {
-            "relative_path": relative_path(relative),
-            "size": info.st_size,
-            "mtime_ns": info.st_mtime_ns,
-        }
+    root = root_path(directory, fixed_root=fixed_root)
+    return asset_info_at(root, relative, reject_reparse=reject_reparse)
 
 
 def read_manifest(directory):

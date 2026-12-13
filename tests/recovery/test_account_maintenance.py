@@ -1,6 +1,7 @@
 import json
 import time
 import queue
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import select
@@ -52,6 +53,120 @@ def run_operation(accounts, operation, before_complete=None):
         return accounts.complete(operation["id"], uid())[1]
     finally:
         host.close()
+
+
+@pytest.mark.parametrize("relogin", [False, True])
+def test_readonly_retry_survives_restart_and_yields_to_login(setup_bilibili, clock, relogin):
+    database, service, store, task_id, control = setup_bilibili
+    service.clock = clock
+    account_id = service.task(task_id)["account_id"]
+    control.write_text(json.dumps({"offline_mid": "42"}))
+    accounts = Accounts(service)
+    accounts.startup_validate()
+    accounts.run_automatic_once()
+    assert store.claim() is None
+    with database.read() as conn:
+        failed = db.one(conn, select(db.account_maintenance))
+        assert failed["status"] == "FAILED" and failed["error"] == "IDENTITY_QUERY_FAILED"
+        assert "validation_execution" not in failed["execution"]
+        due = failed["execution"]["retry_at"]
+    control.write_text("{}")
+    restarted = Accounts(service)
+    restarted.startup_validate()
+    restarted.run_automatic_once()
+    with database.read() as conn:
+        assert len(db.many(conn, select(db.account_maintenance))) == 1
+    if relogin:
+        operation = restarted.create(uid(), MaintenanceRequest(account_id=account_id))[1]
+        assert run_operation(restarted, operation)["status"] == "SUCCEEDED"
+    clock.value = due
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda runner: runner.run_automatic_once(), [accounts, restarted]))
+    with database.read() as conn:
+        rows = db.many(conn, select(db.account_maintenance))
+        assert len(rows) == 2
+        success = next(row for row in rows if row["status"] == "SUCCEEDED")
+        assert success["kind"] == ("login" if relogin else "validate")
+        assert ("validation_execution" in success["execution"]) == relogin
+    assert store.claim()["task_id"] == task_id
+
+
+def test_slow_check_does_not_hold_other_account(setup_bilibili, tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    from upload_platform.execution.collection_worker import EngineCollection
+    from upload_platform.execution.runtime import Worker
+
+    database, service, _, task_id, control = setup_bilibili
+    slow_id = uid()
+    caps = tmp_path / "capabilities.json"
+    capabilities = json.loads(caps.read_text())
+    capabilities["collection_modes"] = {"single": ["public"], "multipart": ["public"]}
+    caps.write_text(json.dumps(capabilities))
+    with database.transaction() as conn:
+        snapshot = db.get(conn, db.tasks, task_id)["snapshot"]
+        conn.execute(
+            db.tasks.update()
+            .where(db.tasks.c.id == task_id)
+            .values(snapshot={**snapshot, "collection_name": "test"})
+        )
+        conn.execute(
+            db.accounts.insert().values(
+                id=slow_id,
+                platform="bilibili",
+                reference="bilibili:43",
+                display_name="slow",
+                concurrency_limit=1,
+                remote_user_id="43",
+                credential_reference=f"43-{uid()}.json",
+            )
+        )
+    gate = tmp_path / "validate.gate"
+    control.write_text(
+        json.dumps({"slow_mid": "43", "offline_mid": "43", "validate_gate": str(gate)})
+    )
+
+    def collection(self, action, job):
+        return {"find": {"first": 7, "count": 1}, "inspect": {"joined": True}}[action]
+
+    monkeypatch.setattr(EngineCollection, "__call__", collection)
+    stop = Event()
+    worker = Thread(target=Worker(database, stop=stop).run, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            task = service.task(task_id)
+            if (
+                task["status"] == "FAILED"
+                or (task.get("collection") or {}).get("state") == "joined"
+            ):
+                break
+            time.sleep(0.1)
+        assert task["status"] == "SUCCEEDED" and task["collection"]["state"] == "joined"
+        with database.read() as conn:
+            assert (
+                conn.scalar(
+                    select(db.account_maintenance.c.status).where(
+                        db.account_maintenance.c.account_id == slow_id
+                    )
+                )
+                == "RUNNING"
+            )
+    finally:
+        gate.touch()
+        stop.set()
+        worker.join(25)
+    assert not worker.is_alive()
+    with database.read() as conn:
+        assert (
+            conn.scalar(
+                select(db.account_maintenance.c.error).where(
+                    db.account_maintenance.c.account_id == slow_id
+                )
+            )
+            == "IDENTITY_QUERY_FAILED"
+        )
 
 
 def test_registration_same_mid_retains_account_and_manual_disable(setup_bilibili):

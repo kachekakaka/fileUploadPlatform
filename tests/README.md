@@ -6,20 +6,26 @@
 
 本地验证分为三层：仓库内置的 Python 模拟夹具与核心测试、独立引擎仓库的 Rust 与本地 HTTP 夹具测试，以及本仓库的跨仓联调与成品验包。
 
-完整本地测试运行在 Windows、PowerShell 7 与 Python 3.11+，依赖 Windows Job Object、WMI、本机 SQLite、回环 HTTP 与创建 Junction 的能力。依赖范围见 [pyproject.toml](../pyproject.toml)，锁定版本见 [requirements-dev.lock](../requirements-dev.lock)，仓外虚拟环境安装见[Core 安装说明](../docs/operations/core-mvp.md#安装与启动)（开发安装可用 `python -m pip install -e ".[test]"`）。
+完整本地测试运行在 Windows、PowerShell 7 与 Python 3.11+，依赖 Windows Job Object、WMI、本机 SQLite、回环 HTTP 与创建 Junction 的能力。依赖范围见 [pyproject.toml](../pyproject.toml)，锁定版本见 [requirements-dev.lock](../requirements-dev.lock)。本仓命令在仓库根目录执行。
 
 ## 命令和覆盖
 
-每轮测试默认在仓外 `../fileUploadPlatform_tmp/core-mvp-tests/<随机UUID>/` 保留数据库、合成素材、执行结果与日志，不清除旧轮次；可通过 `UPLOAD_PLATFORM_TEST_ROOT` 指定其他仓外父目录。
+先选用[安装时的虚拟环境](../docs/operations/core-mvp.md#安装与启动)。以下路径对应安装示例，已有环境放在别处时，直接将 `$pythonExe` 指向该环境的 `Scripts/python.exe`。仅查文档时，执行下面两行即可，无需创建测试轮次。
+
+```powershell
+$pythonExe = Join-Path (Split-Path (Get-Location) -Parent) 'fileUploadPlatform_datas/venv/Scripts/python.exe'
+& $pythonExe -B tools/check_docs.py
+```
+
+测试按[影响范围](../docs/测试/README.md#失败结果复用与停止条件)选用下表中的目录、文件或用例。测试夹具默认在仓外 `../fileUploadPlatform_tmp/core-mvp-tests/<随机UUID>/` 留存数据库、合成素材与日志，父目录可用 `UPLOAD_PLATFORM_TEST_ROOT` 指定。以下演示需要完整本地回归时如何另存本轮日志与 JUnit。
 
 ```powershell
 $evidenceRoot = Join-Path (Split-Path (Get-Location) -Parent) 'fileUploadPlatform_tmp'
 $testRun = Join-Path $evidenceRoot ('test-run-' + [guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $testRun | Out-Null
-python -m ruff check src tests tools
-python -m ruff format --check src tests tools
-python tools/check_docs.py
-python -m pytest tests -q --junitxml="$testRun/results.xml" *> "$testRun/pytest.log"
+& $pythonExe -m ruff check src tests tools
+& $pythonExe -m ruff format --check src tests tools
+& $pythonExe -m pytest tests -q --junitxml="$testRun/results.xml" *> "$testRun/pytest.log"
 $LASTEXITCODE
 ```
 
@@ -27,11 +33,11 @@ $LASTEXITCODE
 
 | 范围 | 命令 | 实际覆盖 |
 | --- | --- | --- |
-| 单元 | `python -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
-| 契约 | `python -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
-| 集成（SQLite / 文件 / 接口） | `python -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、SSE 写锁响应与分批投递、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API |
-| 恢复（Windows 进程与故障） | `python -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
-| 端到端（CLI / Server / Worker） | `python -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
+| 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
+| 契约 | `& $pythonExe -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
+| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、SSE 写锁响应与分批投递、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API |
+| 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
+| 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 
 时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql` 为有意冻结的历史库结构负向夹具，用于验证 `Database.initialize()` 在只读探查阶段拒开旧库且不修改原库或生成 WAL。
 
@@ -45,55 +51,63 @@ $LASTEXITCODE
 $env:NO_PROXY = '127.0.0.1,localhost'
 $env:BUE_TEST_EXECUTABLE = '<fixture EXE 的绝对路径>'
 $env:BUE_HTTP_TEST_MODULE = '<独立引擎仓库>/tests/test_maintenance.py'
-python -m pytest tests/integration/test_bilibili_real_engine.py tests/integration/test_collection_recovery.py tests/integration/test_login_sessions.py tests/recovery/test_gui_login_recovery.py -q
+& $pythonExe -m pytest tests/integration/test_bilibili_real_engine.py tests/integration/test_collection_recovery.py tests/integration/test_login_sessions.py tests/recovery/test_gui_login_recovery.py -q
 ```
 
 缺少 `BUE_*` 环境变量时上述 4 份文件显式跳过；需要验证跨仓引擎协议、归集或托管扫码恢复时必须提供环境并实跑通过。`test_collection_recovery.py` 中的浏览器用例另需已构建的 `web/dist`、Playwright 与 `UPLOAD_PLATFORM_TEST_CHROME`。
 
-独立引擎仓库自身测试：`cargo test --locked -p biliup -p bilibili-upload-engine`（保持 `NO_PROXY=127.0.0.1,localhost`，真实网络线路测试维持 ignored 状态），以及在引擎仓库运行 `python -m pytest tests -q --basetemp=<本轮唯一仓外目录>`。生产构建禁止启用 `protocol-fixture`。
+独立引擎仓库自身测试：`cargo test --locked -p biliup -p bilibili-upload-engine`（保持 `NO_PROXY=127.0.0.1,localhost`，真实网络线路测试维持 ignored 状态），以及在引擎仓库用该仓已安装依赖的解释器运行 `& $enginePythonExe -m pytest tests -q --basetemp '<本轮唯一仓外目录>'`。生产构建禁止启用 `protocol-fixture`。
 
 ## 契约再生成
 
 ```powershell
 $env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $testRun 'contract-export'
-python tools/export_contracts.py
+& $pythonExe tools/export_contracts.py
 ```
 
 命令重新生成 `schemas/` 且不初始化业务库；生成后请核对契约差异。
 
 ## Dashboard 与统一投稿
 
-浏览器 E2E 拆分为 5 份职责清晰的套件，分别覆盖独立面板核心流程与跨源投稿（`test_dashboard.py`）、作品草稿与丢回执/跨工作区恢复（`test_dashboard_works.py`）、B 站扫码 UI 与 601 提示（`test_dashboard_bilibili.py`）、百度网盘扫码账号/网页手动上传/不可变批次详情（`test_dashboard_baidu.py`），以及完整嵌入 `/embed/app/*`、旧单页 `/embed/*` 协议与端口接管拦截（`test_full_embed.py`）（未设置 `UPLOAD_PLATFORM_TEST_CHROME` 或未安装 Playwright 时显式跳过）：
+浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入五组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`，覆盖扫码、预览、提交和批次详情展示。按实际缺失条件记录跳过的用例。
 
 ```powershell
 npm --prefix web ci
 npm --prefix web run build
-python -m pip install playwright
+& $pythonExe -m pip install playwright
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路径>'
-python -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_dashboard_baidu.py tests/e2e/test_full_embed.py -q
+& $pythonExe -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_dashboard_baidu.py tests/e2e/test_full_embed.py -q
 ```
 
 ## 百度网盘独立引擎、跨进程恢复与 P5 便携隔离/升级
 
-- **跨仓受监督协议与恢复测试**：在同级引擎仓构建夹具版 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，设置 `BAIDU_FIXTURE_ENGINE_EXE` 后运行 `tests/integration/test_baidu_real_engine_p2.py` 与 `tests/recovery/test_baidu_upload_recovery_p3.py`（覆盖多平台扫码、共享名额租约、强杀分片续传、同大小内容篡改 `SOURCE_CHANGED`、0 字节、秒传、冲突 `fail`、`precreate`/`create`/`mkdir` 失联与只读远端查验）；纯主仓契约、草稿与迁移验证见 `tests/integration/test_v6_schema_and_migration.py` 与 `tests/integration/test_baidu_manual_drafts_and_dashboard_p4.py`。
-- **P5 正式生产引擎、A/B 隔离与 0.2.0(v5) 副本升级回退**：构建生产版 `cargo build --release --locked -p baidu-upload-engine` 并产出 `capabilities.json`，设置 `BAIDU_RELEASE_ENGINE_DIR` 后运行 `tests/e2e/test_p5_portable_isolation_and_upgrade.py`（覆盖生产 `baidu-upload-engine.exe` 能力核验、A/B 同机双实例隔离、v5→v6 便携升级/中断拦截/回退复原及 A33 三路 POST 重放）。
+- **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、首次提交复查及轻量进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[数据库迁移](integration/test_v6_schema_and_migration.py)。
+- **协议与恢复**。在同级引擎仓构建 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，将 `BAIDU_FIXTURE_ENGINE_EXE` 指向生成的测试 EXE。运行 [P2](integration/test_baidu_real_engine_p2.py) 和 [P3](recovery/test_baidu_upload_recovery_p3.py) 可验证扫码、名额、分片接管、源变更、冲突、0 字节、秒传及失联查验。真实 Windows 进程连接的是本机模拟服务。
+- **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof" -q -rs` 验证默认租期接管和 API 句柄边界。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[批次浏览器测试](e2e/test_dashboard_baidu.py)使用隔离库模拟部分失败，验证断线、超时、刷新、定向重提和同端口切换部署。
+- **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。运行 [P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py) 可验证打包输入、引擎能力、A/B 隔离及合成 v5 副本升级回退。仅补验迁移与历史重放时可选下面的单项。
 
-如需用成品解压目录验证完整嵌入、端口接管防误写和跨工作区切换，另设 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 指向解压后的包根目录（内含 `runtime` 与 `dashboard`），运行 `python -m pytest tests/e2e/test_full_embed.py tests/e2e/test_dashboard_works.py::test_works_restores_only_current_deployment -q`。原生目录选择器需在交互式 Windows 会话中人工核对选择目录与取消。
+```powershell
+& $pythonExe -m pytest tests/e2e/test_p5_portable_isolation_and_upgrade.py::test_v5_copy_db_portable_upgrade_rehearsal_a31_a33_and_rollback -q -rs
+```
+
+验证成品嵌入、端口接管和跨工作区切换时，将 `UPLOAD_PLATFORM_TEST_EMBED_BUNDLE` 指向含 `runtime` 与 `dashboard` 的解压根目录，运行 `& $pythonExe -m pytest tests/e2e/test_full_embed.py tests/e2e/test_dashboard_works.py::test_works_restores_only_current_deployment -q`。原生选择器需在交互式 Windows 会话中人工核对选择与取消。
 
 ### Windows 联调包验收
 
-`tests/e2e/test_windows_package.py` 包含两项联调包验收用例：
+[联调包用例](e2e/test_windows_package.py)会直接导入指定 MuMu 仓的模块。`$pythonExe` 所在联调环境需有本仓测试依赖、Playwright 以及 MuMu 调度模块使用的依赖（如 `psutil`），版本见对应 MuMu 仓的 `requirements.txt`。
 
 1. **基础联调与丢回执恢复（`test_unpacked_zip_with_real_mumu_client`）**：需提供已构建的候选 ZIP、匹配的 MuMu 客户端目录（含 `release.json` 中的 `platform_version`、`python_version` 与 `mumu_revision` 动态校验）、本机 Chrome 及空闲 8765 端口（不要求 FFmpeg）。
-2. **任务原片直传与 MuMu 控制台嵌入（`test_task_files_reach_receiver_and_mumu_reads_original_slices`）**：在上述前提外，另需设置 `UPLOAD_PLATFORM_TEST_FFMPEG`、空闲 8000 端口及已构建的 MuMu 前端（可选 `UPLOAD_PLATFORM_TEST_MUMU_WEB`），通过 MuMu 生产调度生成录制样本并验证 `/embed/app/tasks/{task}` 嵌入。
+2. **任务原片直传与 MuMu 控制台嵌入（`test_task_files_reach_receiver_and_mumu_reads_original_slices`）**：在上述前提外，另需设置 `UPLOAD_PLATFORM_TEST_FFMPEG`、空闲 8000 端口及已构建的 MuMu 前端（可选 `UPLOAD_PLATFORM_TEST_MUMU_WEB`），通过 MuMu 生产调度生成录制样本并验证 `/embed/app/tasks/{task}` 嵌入。 页面分组及切片显示分别查 MuMu 的 `web/src/views/SegmentsView.vue` 和 `web/src/components/SegmentTable.vue`。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_ZIP = '<Windows ZIP 的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_MUMU = '<MuMu 仓库的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_FFMPEG = '<FFmpeg 可执行文件的绝对路径>' # 仅第二项原片直传用例需要
-python -m pytest tests/e2e/test_windows_package.py -q -rs
+& $pythonExe -m pytest tests/e2e/test_windows_package.py -q -rs
 ```
+
+仅修改第二项的页面定位且第一项的包、公共夹具和环境未变时，可沿用第一项结果，单跑 `& $pythonExe -m pytest tests/e2e/test_windows_package.py::test_task_files_reach_receiver_and_mumu_reads_original_slices -q -rs`。交付验包按实际构建和约定范围执行。
 
 ### MuMu 便携版验收
 
@@ -102,7 +116,7 @@ python -m pytest tests/e2e/test_windows_package.py -q -rs
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<Windows 便携 ZIP 的绝对路径>'
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 的绝对路径>'
-python -m pytest tests/e2e/test_windows_portable.py -q -rs --basetemp '<较短的新仓外目录>'
+& $pythonExe -m pytest tests/e2e/test_windows_portable.py -q -rs --basetemp '<较短的新仓外目录>'
 ```
 
 上述外部包或浏览器用例因缺环境变量而显示 `SKIPPED` 时，须在交付记录中明确记为未验证项。

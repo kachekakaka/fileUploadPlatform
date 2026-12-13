@@ -29,12 +29,12 @@ def _unchanged_fake(account: dict, target: dict) -> bool:
     return True
 
 
-def _validate_fake_item(item: dict, config: object) -> None:
+def _validate_fake_item(item: dict, config: object, *, capabilities=None) -> None:
     if item["mode"] not in ("multipart", "independent"):
         raise Problem("invalid_manifest", "模拟平台当前仅支持视频投稿单元")
 
 
-def _reject_directories(directory_item: dict, config: object) -> None:
+def _reject_directories(directory_item: dict, config: object, *, capabilities=None) -> None:
     raise Problem(
         "unsupported_operation", f"平台 {directory_item['target']['platform']} 不支持目录操作"
     )
@@ -64,12 +64,12 @@ def _unchanged_bilibili(account: dict, target: dict) -> bool:
     return target.get("expected_mid") == account.get("remote_user_id")
 
 
-def _validate_bilibili_item(item: dict, config: object) -> None:
+def _validate_bilibili_item(item: dict, config: object, *, capabilities=None) -> None:
     if item["mode"] not in ("multipart", "independent"):
         raise Problem("invalid_manifest", "Bilibili 仅支持 multipart/independent 视频单元")
     from upload_platform.adapters.bilibili.mapping import validate_item
 
-    validate_item(item, config.bilibili)
+    validate_item(item, config.bilibili, capabilities=capabilities)
 
 
 def _describe_bilibili(config: object, login_capabilities: dict, available: int) -> dict:
@@ -132,11 +132,14 @@ def _unchanged_baidu(account: dict, target: dict) -> bool:
     return target.get("expected_uid") == account.get("remote_user_id")
 
 
-def _validate_baidu_target_and_engine(target: dict, remote_path: str, config: object) -> None:
+def _validate_baidu_target_and_engine(
+    target: dict, remote_path: str, config: object, capabilities=None
+) -> None:
     deployment = getattr(config, "baidu", None)
     if deployment is None:
         raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
-    capabilities = deployment.capabilities()
+    if capabilities is None:
+        capabilities = deployment.capabilities()
     if target["options"].get("conflict_policy") != "fail":
         raise Problem("UNSUPPORTED_OPTION", "百度网盘首版冲突策略仅支持 fail")
     if capabilities.get("implemented_conflict_fail") is not True:
@@ -148,15 +151,15 @@ def _validate_baidu_target_and_engine(target: dict, remote_path: str, config: ob
     target["engine_build_id"] = deployment.build_id
 
 
-def _validate_baidu_item(item: dict, config: object) -> None:
+def _validate_baidu_item(item: dict, config: object, *, capabilities=None) -> None:
     if item["mode"] != "file_set":
         raise Problem("invalid_manifest", "百度网盘仅支持 file_set 通用文件单元")
-    _validate_baidu_target_and_engine(item["target"], item["remote_path"], config)
+    _validate_baidu_target_and_engine(item["target"], item["remote_path"], config, capabilities)
 
 
-def _validate_baidu_directory(directory_item: dict, config: object) -> None:
+def _validate_baidu_directory(directory_item: dict, config: object, *, capabilities=None) -> None:
     _validate_baidu_target_and_engine(
-        directory_item["target"], directory_item["remote_path"], config
+        directory_item["target"], directory_item["remote_path"], config, capabilities
     )
 
 

@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { embeddedDeployment, embedPrefix, initialBindingError } from '../embed/context'
+import type { BatchProgress } from './types'
 
 const prefix = '/api/v1'
 const deploymentHeader = 'X-Upload-Platform-Deployment'
@@ -13,7 +14,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function send(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers)
   if (embedded) {
     if (!embeddedDeployment || bindingError.value) throw new ApiError(409, 'binding', bindingError.value)
@@ -34,11 +35,29 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     throw new ApiError(response.status, body.code ?? 'http_error',
       body.message ?? `请求失败（${response.status}）`)
   }
-  if (embedded && response.headers.get(deploymentHeader) !== embeddedDeployment) {
-    bindingError.value = '上传平台未确认此 MuMu 工作区的部署编号'
-    throw new ApiError(409, 'binding', bindingError.value)
+  const expected = headers.get(deploymentHeader)
+  if (expected && response.headers.get(deploymentHeader) !== expected) {
+    if (embedded) {
+      bindingError.value = '上传平台未确认此 MuMu 工作区的部署编号'
+      throw new ApiError(409, 'binding', bindingError.value)
+    }
+    throw new ApiError(409, 'binding', '上传平台未确认原部署，请核对原单')
   }
-  return response.json()
+  return response
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  return (await send(path, options)).json()
+}
+
+export async function batchProgress(id: string, signal: AbortSignal, deployment?: string) {
+  const response = await send('/dashboard/batches/' + encodeURIComponent(id), {
+    signal, headers: deployment ? { [deploymentHeader]: deployment } : {},
+  })
+  const bound = response.headers.get(deploymentHeader)
+  if (!bound) throw new ApiError(409, 'binding', '上传平台未确认原部署，请核对原单')
+  const data: BatchProgress = await response.json()
+  return { data, deployment: bound }
 }
 
 export function get<T>(path: string) {

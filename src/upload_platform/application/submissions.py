@@ -133,7 +133,7 @@ def local_root(value):
     return directory
 
 
-def read_submission_manifest(paths, expected=None):
+def _read_submission_bytes(paths):
     path = Path(paths.manifest_path)
     if path.name != "upload.yaml":
         raise Problem("invalid_path", "配置文件名必须是 upload.yaml")
@@ -143,14 +143,18 @@ def read_submission_manifest(paths, expected=None):
         content = handle.read(YAML_LIMIT + 1)
     if len(content) > YAML_LIMIT:
         raise Problem("invalid_manifest", "配置超过 1 MiB")
-    revision = version(content)
+    return content, str(asset_root), version(content)
+
+
+def read_submission_manifest(paths, expected=None):
+    content, root, revision = _read_submission_bytes(paths)
     if expected is not None and revision != expected:
         raise Problem("version_conflict", "配置版本已变化，请重新预览或更新预期版本", 409)
     try:
         manifest = parse_yaml(content.decode("utf-8-sig"))
     except UnicodeDecodeError as exc:
         raise Problem("invalid_manifest", "配置必须使用 UTF-8 编码") from exc
-    return manifest, str(asset_root), revision
+    return manifest, root, revision
 
 
 class UnifiedSubmissions:
@@ -159,34 +163,56 @@ class UnifiedSubmissions:
         self.lock = Lock()
         self.previews = OrderedDict()
 
-    def prepare(self, paths, expected=None, *, for_registration=False):
-        manifest, root, revision = read_submission_manifest(paths, expected)
-        prepared = self.service.prepare_work(root, manifest, fixed_root=True)
+    def _prepare_work(self, paths, root, manifest, *, for_registration=False):
+        prepared = self.service.prepare_work(
+            root, manifest, fixed_root=True, raw_asset_root=paths.asset_root
+        )
         has_targets = bool(prepared["expanded"] or prepared.get("expanded_directories"))
         if not for_registration and not has_targets:
             raise Problem("no_targets", "没有启用的上传目标")
+        return prepared
+
+    def prepare(self, paths, expected=None, *, for_registration=False):
+        manifest, root, revision = read_submission_manifest(paths, expected)
+        prepared = self._prepare_work(paths, root, manifest, for_registration=for_registration)
         return {
             **prepared,
             "manifest_path": paths.manifest_path,
             "config_version": revision,
         }
 
-    def preview(self, paths, *, for_registration=False):
-        prepared = self.prepare(paths, for_registration=for_registration)
+    def _issue_preview(self, paths, revision):
         identifier = uid()
-        revision = prepared["config_version"]
         with self.lock:
             expires = self.service.clock() + PREVIEW_TTL
             self.previews[identifier] = Preview(paths, revision, expires)
             if len(self.previews) > PREVIEW_LIMIT:
                 self.previews.popitem(last=False)
-        response = {
+        return {
             "preview_id": identifier,
-            "work_id": prepared["manifest"]["work"]["id"],
             "config_version": revision,
-            "manifest": self.service.public_manifest(prepared["manifest"]),
             "warnings": [],
             "expires_at": utc(expires),
+        }
+
+    def preview_draft(self, paths, manifest, written_bytes):
+        """仅供生成私有草稿的本次调用使用，提交和外部清单始终重新解析。"""
+        content, root, revision = _read_submission_bytes(paths)
+        if content != written_bytes:
+            raise Problem("version_conflict", "草稿已变化，请重新预览", 409)
+        prepared = self._prepare_work(paths, root, manifest)
+        return (
+            self._issue_preview(paths, revision),
+            prepared["expanded"],
+            prepared["expanded_directories"],
+        )
+
+    def preview(self, paths, *, for_registration=False):
+        prepared = self.prepare(paths, for_registration=for_registration)
+        response = {
+            **self._issue_preview(paths, prepared["config_version"]),
+            "work_id": prepared["manifest"]["work"]["id"],
+            "manifest": self.service.public_manifest(prepared["manifest"]),
         }
         if for_registration:
             response["has_enabled_targets"] = bool(
@@ -228,7 +254,7 @@ class UnifiedSubmissions:
             return value
 
         def action(conn, prepared):
-            saved = self.service.submit_prepared(conn, prepared, Submission())
+            saved = self.service.submit_prepared(conn, prepared, Submission(), compact=True)
             receipt = {
                 "work_id": saved["work_id"],
                 "task_ids": [task["task_id"] for task in saved["tasks"]],

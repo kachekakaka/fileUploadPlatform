@@ -305,6 +305,33 @@ def test_rest_manual_resolution_requires_nonblank_references(setup_bilibili, con
                 assert child["id"] == replacement.json()["tasks"][0]["task_id"]
 
 
+def test_rejected_query_and_automatic_check_release_maintenance(setup_bilibili, tmp_path):
+    database, service, store, task_id, _ = setup_bilibili
+    Supervisor(store).execute(store.claim())
+    original = database.config
+    invalid = tmp_path / "invalid.exe"
+    invalid.write_bytes(b"not an image")
+    database.config = replace(original, bilibili=replace(original.bilibili, executable=invalid))
+    accounts = Accounts(service)
+    queries = RemoteQueries(service)
+    key = uid()
+    with pytest.raises(Problem) as rejected:
+        queries.query(task_id, key)
+    assert rejected.value.code == "query_launch_failed"
+    query = queries.query(task_id, key)[1]
+    assert query["status"] == "FINISHED" and query["error"].startswith("query_launch_failed:")
+    accounts.startup_validate()
+    accounts.run_automatic_once()
+    with database.read() as conn:
+        row = db.one(conn, select(db.account_maintenance))
+        assert row["status"] == "FAILED" and row["error"].startswith("maintenance_launch:")
+    database.config = original
+    with database.read() as conn:
+        assert accounts.waiting_reason(conn, row["account_id"]) is None
+    operation = accounts.create(uid(), MaintenanceRequest(account_id=row["account_id"]))[1]
+    assert operation["status"] == "WAITING"
+
+
 def test_invalid_credential_schedules_one_noninteractive_renewal(setup_bilibili):
     database, service, store, task_id, control = setup_bilibili
     control.write_text(json.dumps({"outcome": "retryable", "error_code": "CREDENTIAL_INVALID"}))

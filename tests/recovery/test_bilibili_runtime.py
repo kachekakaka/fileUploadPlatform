@@ -140,8 +140,8 @@ def test_bound_submission_rechecks_disabled_account_before_acceptance(
     if after_prepare:
         prepare = service.current_description
 
-        def disable_after_read(*args):
-            result = prepare(*args)
+        def disable_after_read(*args, **kwargs):
+            result = prepare(*args, **kwargs)
             disable()
             return result
 

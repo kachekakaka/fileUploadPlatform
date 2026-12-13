@@ -7,13 +7,14 @@ import subprocess
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 
 from upload_platform.adapters.baidu.config import BaiduEngineConfig
 from upload_platform.api.app import create_app
+from upload_platform.application import drafts, submissions
 from upload_platform.application.service import Service
 from upload_platform.config import Config
-from upload_platform.domain.core import uid
+from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 
 
@@ -196,6 +197,30 @@ def test_p4_manual_baidu_draft_preview_no_source_pollution_unified_submit_and_ba
             assert receipt["batch_id"]
             assert len(receipt["task_ids"]) == 2
             assert len(receipt["directory_operation_ids"]) == 3
+            progress_url = f"/api/v1/dashboard/batches/{receipt['batch_id']}"
+            progress = api.get(progress_url, headers=read_h)
+            assert progress.status_code == 200, progress.text
+            assert [t["id"] for t in progress.json()["tasks"]] == receipt["task_ids"]
+            assert [d["id"] for d in progress.json()["directory_operations"]] == receipt[
+                "directory_operation_ids"
+            ]
+            assert all(
+                k not in progress.text
+                for k in (
+                    "manifest",
+                    "snapshot",
+                    "credential_reference",
+                    "state_root",
+                    "asset_root",
+                )
+            )
+            assert api.get(progress_url).status_code == 403
+            assert (
+                api.get(
+                    progress_url, headers={**read_h, "X-Upload-Platform-Deployment": uid()}
+                ).status_code
+                == 409
+            )
 
             # 6. GET /api/v1/batches & /batches/{id} accessible from dashboard!
             batches_res = api.get("/api/v1/batches", headers=read_h)
@@ -268,6 +293,146 @@ def test_p4_manual_baidu_draft_preview_no_source_pollution_unified_submit_and_ba
             ).json()
             assert len(page2["items"]) == 1
             assert page2["items"][0]["id"] == receipt["batch_id"]
+    finally:
+        database.close()
+
+
+def test_draft_uses_checked_file_size_and_revalidates_on_first_submit(tmp_path, clock, monkeypatch):
+    cfg, database, service, account = _baidu_env(tmp_path, clock)
+    try:
+        unified = submissions.UnifiedSubmissions(service)
+        manual = drafts.BaiduUploadDrafts(service, unified)
+        folder = tmp_path / "资料"
+        (folder / "空目录").mkdir(parents=True)
+        source = folder / "测试.txt"
+        source.write_bytes(b"initial")
+        request = drafts.DraftBuildRequest(
+            account_id=account, remote_directory="/备份", paths=[str(folder)]
+        )
+        write, parse = drafts.atomic_write, submissions.parse_yaml
+        parsed = []
+
+        def shrink_after_scan(path, text):
+            write(path, text)
+            source.write_bytes(b"")
+
+        def track_parse(text):
+            parsed.append(text)
+            return parse(text)
+
+        monkeypatch.setattr(drafts, "atomic_write", shrink_after_scan)
+        monkeypatch.setattr(submissions, "parse_yaml", track_parse)
+        preview = manual.build_and_preview(request)
+        assert not parsed
+        assert preview.summary.total_bytes == preview.files[0].size == 0
+        assert preview.files[0].is_zero_byte and preview.summary.zero_byte_count == 1
+        assert any("1 个 0 字节文件" in warning for warning in preview.warnings)
+        assert preview.summary.directory_count == 2
+        assert [d.remote_path for d in preview.directories] == ["/备份/资料", "/备份/资料/空目录"]
+
+        path = cfg.data_dir / "drafts" / preview.draft_id / "upload.yaml"
+        paths = submissions.SubmissionPaths(manifest_path=str(path), asset_root=preview.asset_root)
+        public = unified.preview(paths)
+        assert len(parsed) == 1
+        assert (
+            preview.config_version
+            == public["config_version"]
+            == submissions.version(path.read_bytes())
+        )
+        body = submissions.ManualSubmission(preview_id=preview.preview_id)
+        key = uid()
+        moved = tmp_path / "moved"
+        source.rename(moved)
+        with pytest.raises(Problem) as error:
+            unified.submit(key, body)
+        assert error.value.code == "invalid_path"
+        with database.read() as conn:
+            for table in (db.submission_batches, db.tasks, db.directory_operations, db.idempotency):
+                assert conn.execute(select(table)).first() is None
+        moved.rename(source)
+        receipt = unified.submit(key, body)[1]
+        assert len(parsed) == 3  # 外部预览和两次首次受理尝试分别读盘
+        batch = service.batch(receipt["batch_id"])
+        snapshot = batch["tasks"][0]["snapshot"]
+        assert snapshot["manifest"] == public["manifest"]
+        assert snapshot["config_version"] == preview.config_version
+        assert snapshot["remote_path"] == preview.files[0].remote_path == "/备份/资料/测试.txt"
+        assert snapshot["size"] == 0
+        path.rename(path.with_suffix(".moved"))
+        assert unified.submit(key, body)[1] == receipt
+        assert len(parsed) == 3
+    finally:
+        database.close()
+
+
+def test_submit_cannot_follow_replaced_draft_root(tmp_path, clock):
+    _, database, service, account = _baidu_env(tmp_path, clock)
+    try:
+        unified = submissions.UnifiedSubmissions(service)
+        folder, other = tmp_path / "source", tmp_path / "other"
+        for path in (folder, other):
+            path.mkdir()
+            (path / "one.txt").write_text(path.name)
+        preview = drafts.BaiduUploadDrafts(service, unified).build_and_preview(
+            drafts.DraftBuildRequest(
+                account_id=account,
+                remote_directory="/",
+                paths=[str(folder)],
+                keep_top_directory=False,
+            )
+        )
+        folder.rename(tmp_path / "original")
+        subprocess.run(
+            [
+                "pwsh",
+                "-NoProfile",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:LINK_TARGET",
+            ],
+            env={**os.environ, "LINK_PATH": str(folder), "LINK_TARGET": str(other)},
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(Problem) as error:
+            unified.submit(uid(), submissions.ManualSubmission(preview_id=preview.preview_id))
+        assert error.value.code == "unsupported_reparse_point"
+        with database.read() as conn:
+            assert conn.execute(select(db.submission_batches)).first() is None
+    finally:
+        database.close()
+
+
+def test_replaced_and_oversized_draft_cannot_issue_preview(tmp_path, clock, monkeypatch):
+    _, database, service, account = _baidu_env(tmp_path, clock)
+    try:
+        unified = submissions.UnifiedSubmissions(service)
+        manual = drafts.BaiduUploadDrafts(service, unified)
+        source = tmp_path / "one.txt"
+        source.write_bytes(b"a")
+        request = drafts.DraftBuildRequest(
+            account_id=account, remote_directory="/", paths=[str(source)]
+        )
+        first = manual.build_and_preview(request)
+        request.draft_id = first.draft_id
+        write = drafts.atomic_write
+
+        def replace_before_read(path, text):
+            write(path, text)
+            write(path, text + "\n# another edit\n")
+
+        with monkeypatch.context() as change:
+            change.setattr(drafts, "atomic_write", replace_before_read)
+            with pytest.raises(Problem) as error:
+                manual.build_and_preview(request)
+            assert error.value.code == "version_conflict"
+        with pytest.raises(Problem) as stale:
+            unified.submit(uid(), submissions.ManualSubmission(preview_id=first.preview_id))
+        assert stale.value.code == "version_conflict"
+        monkeypatch.setattr(submissions, "YAML_LIMIT", 32)
+        with pytest.raises(Problem) as oversized:
+            manual.build_and_preview(request)
+        assert oversized.value.code == "invalid_manifest"
+        assert list(unified.previews) == [first.preview_id]
     finally:
         database.close()
 

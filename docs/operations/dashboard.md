@@ -18,7 +18,7 @@ Windows x64 联调 ZIP 内置后端、嵌入式 Python、已构建的 Dashboard 
 
 ## 从源码构建与启动
 
-在仓库根目录使用 PowerShell 7 执行（Python 环境准备见 [Core 安装说明](core-mvp.md#安装与启动)，前端构建需要 Node.js）：
+从仓库根目录使用 PowerShell 7。按 [Core 安装说明](core-mvp.md#安装与启动)设置 `$pythonExe`，在启动 API 和 Worker 的两个终端使用同一数据目录、地址与[所需平台配置](core-mvp.md#配置)。前端构建需要 Node.js。
 
 ```powershell
 npm --prefix web ci
@@ -26,16 +26,16 @@ npm --prefix web run build
 
 $env:UPLOAD_PLATFORM_API_URL = 'http://127.0.0.1:8765'
 $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
-python -m upload_platform server
+& $pythonExe -m upload_platform server
 ```
 
-另开 PowerShell 设置同一个 `UPLOAD_PLATFORM_DATA_DIR`（使用 B 站时设置 `UPLOAD_PLATFORM_BILIBILI_CONFIG`，使用百度网盘时设置 `UPLOAD_PLATFORM_BAIDU_CONFIG`）并运行 `python -m upload_platform worker`。首次使用空目录会初始化数据库结构版本 6，发现未升级的 0.2.0（v5）或更早旧版本结构时拒绝启动并保留原库（0.2.0 升级步骤见 [百度网盘操作说明](baidu.md#从-020格式-v5一步升级与回退)）；可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
+另开已设置相同环境的终端运行 `& $pythonExe -m upload_platform worker`。空库首次启动创建 v6 结构。遇到不兼容的库会保留原库并拒绝启动，原 0.2.0（v5）见[升级步骤](baidu.md#从-020格式-v5一步升级与回退)。可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
 
 ## 面板操作
 
 - **概览**：查看数据库、平台能力、Worker 心跳，以及排队、执行、重试与待核验任务。
 - **账号**：按平台管理 Bilibili 与百度网盘账号及扫码登录；扫码进行中刷新页面可恢复显示活动会话，百度账号支持配置默认远端目录偏好。
-- **网盘上传**（仅独立面板显示，不改变 MuMu 嵌入 6 栏导航）：选择本机文件或文件夹、百度账号与云端父目录，在 Core 私有区生成固定草稿并预览层级/空目录/0 字节/路径冲突，再统一提交生成不可变批次。
+- **网盘上传**。独立面板提供[本机文件和文件夹上传](baidu.md#网页手动上传与不可变批次)，可以预览文件树、查看受理批次并处理失败项。MuMu 嵌入保留六栏导航。
 - **作品与批次**：填写素材根目录（清单分离存放时另填清单绝对路径）并预览 `upload.yaml`；提交百度 `file_set` 后进入批次详情页查看文件任务与目录操作逐项状态、远端只读查验与局部重试。尚无启用目标时可点「仅登记作品」，启用目标后重新预览再点「提交上传任务」。等待回执时离开或刷新页面，回到同一工作区可选择「查回原请求」或「重试原请求」；切换其他工作区互不干扰。原生文件/目录选择器需从交互式 Windows 会话启动 API，不可用时可手动输入路径。
 - **任务**：支持筛选、事件时间线、回执、取消、重提、远端查询、人工核验与合集补办。
 - **定时规则**：创建、修改和启停每日/每周扫描规则并查看每轮运行摘要。

@@ -1,8 +1,12 @@
 # 文件上传平台
 
-目标是独立运行的上传应用，提供 REST API、Python SDK、CLI 和 Web Dashboard，首批支持 Bilibili 与百度网盘。
+Windows 本机可通过 REST API、CLI 和 Web 面板提交任务、查看进度与回执。MuMu 可启动配套后台并嵌入六栏面板。Fake 仅提供模拟结果。
 
-当前已落地 Windows 本机 Core（数据库格式 v6）、Dashboard 独立面板与 MuMu 嵌入六栏视图、统一投稿 API、MuMu 无窗口配套启停与 0.2.0（v5）→ v6 一步升级/回退引导，并已交付 0.2.0 Windows x64 便携正式包（见[0.2.0 正式版归档](archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)与[便携版说明](docs/operations/dashboard.md#windows-便携版)）。Bilibili 普通入口支持单 P 与多 P 的公开、仅自己可见和空间列表隐藏设置，以及扫码登录、主动审核查询和按名称归入合集（真实账号合集创建待验证）；百度网盘已实现独立 Rust 引擎（`baidu-upload-engine`）、受监督执行/恢复协议、网页手动文件与文件夹上传、不可变批次与 A/B 隔离便携运行，已通过完整应用真实百度账号 `/upload_platform_test` 端到端实证、真实 0.2.0（v5）副本升级/回退演练与双引擎便携包交接级 E2E，并产出 B 站+百度双引擎便携交付包供 MuMu 侧正式实测（待实测反馈收口后归档）；Fake 回执为模拟结果。Python SDK、网页文件接收、Cron 与远程认证部署仍在后续范围。各阶段验收记录见[归档入口](archive/README.md)。
+- **Bilibili** 支持扫码、单 P 和多 P 投稿、公开或仅自己可见、空间列表隐藏与主动审核查询。按名称归入合集已实现，[真实账号归集仍待验证](docs/方案/20261130-B站按名称归入合集实施方案.md#实际验收记录)。
+- **百度网盘** 可在独立面板扫码、上传本机文件或文件夹、按批次查看结果。默认配置下 Worker 崩溃后仍可能卡在等待恢复，见[真实验收记录](docs/方案/20261123-百度网盘接入与第二平台扩展实施方案.md#16-当前状态与修订记录)。
+- **便携包** [原 0.2.0 正式包](archive/方案/20261210-Bilibili-0.2.0正式版打包与验收方案.md#归档结论)使用 v5 库。双引擎包使用 v6，已完成隔离副本升级与回退演练，供 MuMu 侧正式测试，日常部署尚未切换。[便携版说明](docs/operations/dashboard.md#windows-便携版)
+
+Python SDK、其他电脑通过网页传入文件、Cron 和远程认证部署仍在后续范围。
 
 ## 按任务查阅
 
@@ -13,7 +17,7 @@
 | 在面板投稿，或让其他程序、网页交单并查回 | [面板操作](docs/operations/dashboard.md#面板操作) · [公开投稿和查询](docs/operations/dashboard.md#程序和网页投稿) |
 | 管理 B 站账号、指定合集、补办归集 | [扫码登录](docs/operations/bilibili.md#界面扫码接口core--引擎侧) · [合集和分 P](docs/operations/bilibili.md#指定合集和分-p-标题) |
 | 管理百度网盘账号、手动上传、A/B 隔离与 0.2.0 升级回退 | [百度网盘运行与操作](docs/operations/baidu.md#扫码登录与账号管理) · [一步升级与回退](docs/operations/baidu.md#从-020格式-v5一步升级与回退) |
-| 协作、授权、工具和数据红线 | [AGENTS.md](AGENTS.md) |
+| 项目授权、故障隔离和数据保护 | [AGENTS.md](AGENTS.md) |
 | 确认当前产品范围、业务规则与验收目标 | [需求说明](docs/需求说明.md) |
 | 理解模块职责、关键流程和设计边界 | [设计说明](docs/设计说明.md) |
 | 理解业务概念及容易混淆的关系 | [CONTEXT.md](CONTEXT.md) |
@@ -29,9 +33,7 @@
 
 ## 仓库与当前范围
 
-仓库根目录为 `D:\Projects\litleTools\fileUploadPlatform`，远程为 [kachekakaka/fileUploadPlatform](https://github.com/kachekakaka/fileUploadPlatform)。项目在本地执行检查，不配置 CI。数据库支持空库初始化与版本/结构匹配的既有库重开；百度日常交付的迁移起点与范围见[待办 DB-MIGRATION](docs/待办.md)。
-
-后续改动先依据现行需求与设计编写实施方案，取得明确实施指令后执行，完成必要验证与文档同步后归档（流程见[文档规范](docs/README.md)）。
+[项目仓库](https://github.com/kachekakaka/fileUploadPlatform)在本地执行检查，不配置 CI。数据库支持空库初始化和结构匹配的既有库重开。跨版本换包见[升级与回退](docs/operations/baidu.md#从-020格式-v5一步升级与回退)。
 
 ## 初始依据资料
 

@@ -278,8 +278,8 @@ def test_management_submission_binds_registered_file_and_root(setup, change, tmp
         if change == "during-prepare":
             prepare = service.current_description
 
-            def move_after_read(*args):
-                prepared = prepare(*args)
+            def move_after_read(*args, **kwargs):
+                prepared = prepare(*args, **kwargs)
                 register(replacement)
                 return prepared
 

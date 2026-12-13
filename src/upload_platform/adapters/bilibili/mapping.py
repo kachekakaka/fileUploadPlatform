@@ -3,10 +3,11 @@ from pathlib import Path
 from upload_platform.domain.core import Problem
 
 
-def validate_item(item, deployment):
+def validate_item(item, deployment, *, capabilities=None):
     if deployment is None:
         raise Problem("engine_not_configured", "尚未配置 Bilibili 引擎", 409)
-    capabilities = deployment.capabilities()
+    if capabilities is None:
+        capabilities = deployment.capabilities()
     metadata = item["metadata"]
     options = item["target"]["options"]
     publish_mode = options["publish_mode"]

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { get, manage } from '../../api/client'
-import type { BatchDetail, DirectoryOperation } from '../../api/types'
+import { ApiError, batchProgress, manage } from '../../api/client'
+import type { BatchProgress, ProgressDirectory as DirectoryOperation } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
 import { embedPrefix } from '../../embed/context'
 import { date, dirResultSource, message, shortId, state } from '../../shared/display'
@@ -11,7 +11,10 @@ import Status from '../../shared/Status.vue'
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
 const route = useRoute()
 const id = String(route.params.id)
-const batch = ref<BatchDetail>()
+const batch = ref<BatchProgress>()
+let deployment: string | undefined
+let pending: AbortController | undefined
+let retryDelay = 2000
 const loading = ref(true)
 const error = ref('')
 const actionError = ref('')
@@ -28,31 +31,13 @@ let alive = true
 let issued = 0
 const actionKeys = new Map<string, string>()
 
-const ownershipByTask = computed(() => {
-  const map = new Map<string, string>()
-  for (const m of batch.value?.members ?? []) {
-    if (m.member_kind === 'task' && m.task_id) map.set(m.task_id, m.ownership)
-  }
-  return map
-})
-
-const ownershipByDir = computed(() => {
-  const map = new Map<string, string>()
-  for (const m of batch.value?.members ?? []) {
-    if (m.member_kind === 'directory_operation' && m.directory_operation_id) {
-      map.set(m.directory_operation_id, m.ownership)
-    }
-  }
-  return map
-})
-
 const hasActiveOwned = computed(() => {
   if (!batch.value) return false
   const activeTask = batch.value.tasks.some(
-    t => ownershipByTask.value.get(t.id) === 'owned' && !TERMINAL_STATES.has(t.status),
+    t => t.ownership === 'owned' && !TERMINAL_STATES.has(t.status),
   )
   const activeDir = batch.value.directory_operations.some(
-    d => ownershipByDir.value.get(d.id) === 'owned' && !TERMINAL_STATES.has(d.status),
+    d => d.ownership === 'owned' && !TERMINAL_STATES.has(d.status),
   )
   return activeTask || activeDir
 })
@@ -82,20 +67,58 @@ function keyFor(signature: string) {
   return fresh
 }
 
-async function load() {
+function invalidate(failure: unknown) {
+  ++issued
+  pending?.abort()
   clearPoll()
+  batch.value = undefined
+  createdTarget.value = null
+  actionNotice.value = ''
+  resolvingDirId.value = null
+  error.value = message(failure)
+  loading.value = false
+}
+
+function actionFailed(failure: unknown) {
+  if (failure instanceof ApiError && (failure.code === 'binding' || [401, 403].includes(failure.status))) {
+    invalidate(failure)
+  } else {
+    actionError.value = message(failure)
+  }
+}
+
+async function load() {
+  if (!alive) return
+  clearPoll()
+  pending?.abort()
+  const controller = new AbortController()
+  pending = controller
+  const timeout = setTimeout(() => controller.abort(), 15000)
   const seq = ++issued
   try {
-    const data = await get<BatchDetail>('/batches/' + encodeURIComponent(id))
+    const result = await batchProgress(id, controller.signal, deployment)
     if (!alive || seq !== issued) return
+    const data = result.data
+    deployment = result.deployment
+    retryDelay = 2000
     batch.value = data
     error.value = ''
-    if (hasActiveOwned.value || data.status === 'IN_PROGRESS') {
+    if (hasActiveOwned.value) {
       pollTimer = setTimeout(() => void load(), 2000)
     }
   } catch (failure) {
-    if (alive && seq === issued) error.value = message(failure)
+    if (!alive || seq !== issued) return
+    if (failure instanceof ApiError && failure.status && ![408, 429].includes(failure.status) && failure.status < 500) {
+      invalidate(failure)
+      return
+    }
+    const problem = controller.signal.aborted ? '读取进度超时' : message(failure)
+    error.value = problem + (batch.value ? ' 当前显示上次进度，正在自动重试。' : ' 正在自动重试。')
+    pollTimer = setTimeout(() => void load(), retryDelay)
+    retryDelay = Math.min(retryDelay * 2, 30000)
   } finally {
+    clearTimeout(timeout)
+    if (pending === controller) pending = undefined
     if (alive && seq === issued) loading.value = false
   }
 }
@@ -111,12 +134,12 @@ async function cancelBatch() {
     const res = await manage<{
       cancelled_task_ids: string[]
       cancelled_directory_operation_ids: string[]
-    }>(`/batches/${encodeURIComponent(id)}/cancel`, {}, 'POST', keyFor(sig))
+    }>(`/batches/${encodeURIComponent(id)}/cancel`, {}, 'POST', keyFor(sig), deployment)
     actionKeys.delete(sig)
     actionNotice.value = `已请求取消 ${res.cancelled_task_ids.length} 个文件任务与 ${res.cancelled_directory_operation_ids.length} 个目录操作。`
     await load()
   } catch (failure) {
-    actionError.value = message(failure)
+    actionFailed(failure)
   } finally {
     busy.value = false
   }
@@ -142,6 +165,7 @@ async function dirAction(op: DirectoryOperation, kind: 'cancel' | 'query' | 'res
       {},
       'POST',
       keyFor(sig),
+      deployment,
     )
     actionKeys.delete(sig)
     if (kind === 'query') {
@@ -165,7 +189,7 @@ async function dirAction(op: DirectoryOperation, kind: 'cancel' | 'query' | 'res
     }
     await load()
   } catch (failure) {
-    actionError.value = message(failure)
+    actionFailed(failure)
   } finally {
     busy.value = false
   }
@@ -193,6 +217,7 @@ async function submitDirResolve(op: DirectoryOperation) {
       body,
       'POST',
       keyFor(sig),
+      deployment,
     )
     actionKeys.delete(sig)
     resolvingDirId.value = null
@@ -201,7 +226,7 @@ async function submitDirResolve(op: DirectoryOperation) {
     actionNotice.value = `已记录目录 ${op.remote_path} 的人工核验结论。`
     await load()
   } catch (failure) {
-    actionError.value = message(failure)
+    actionFailed(failure)
   } finally {
     busy.value = false
   }
@@ -220,6 +245,7 @@ async function resubmitTask(taskId: string) {
       {},
       'POST',
       keyFor(sig),
+      deployment,
     )
     actionKeys.delete(sig)
     resubmittedIds.value = new Set([...resubmittedIds.value, taskId])
@@ -240,7 +266,7 @@ async function resubmitTask(taskId: string) {
     }
     await load()
   } catch (failure) {
-    actionError.value = message(failure)
+    actionFailed(failure)
   } finally {
     busy.value = false
   }
@@ -249,6 +275,7 @@ async function resubmitTask(taskId: string) {
 onMounted(() => void load())
 onUnmounted(() => {
   alive = false
+  pending?.abort()
   clearPoll()
 })
 </script>
@@ -314,7 +341,7 @@ onUnmounted(() => {
                   <code>{{ op.remote_path }}</code>
                   <small v-if="op.blocked_reason" class="cell-detail">阻塞原因：{{ op.blocked_reason }}</small>
                 </td>
-                <td>{{ ownershipByDir.get(op.id) === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
+                <td>{{ op.ownership === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
                 <td><Status :value="op.status" /></td>
                 <td>
                   {{ dirResultSource(op.result_source) }}
@@ -341,7 +368,7 @@ onUnmounted(() => {
                   >
                     远端查询
                   </ElButton>
-                  <template v-if="ownershipByDir.get(op.id) === 'owned'">
+                  <template v-if="op.ownership === 'owned'">
                     <ElButton
                       v-if="op.status === 'UNCERTAIN'"
                       size="small"
@@ -412,18 +439,18 @@ onUnmounted(() => {
             <tr v-for="task in batch.tasks" :key="task.id">
               <td>
                 <RouterLink :to="detailPath('tasks', task.id)">
-                  {{ task.snapshot.remote_path || task.snapshot.metadata?.title || shortId(task.id) }}
+                  {{ task.remote_path || task.title || shortId(task.id) }}
                 </RouterLink>
-                <small v-if="task.snapshot.blocked_reason" class="cell-detail">
-                  阻塞原因：{{ task.snapshot.blocked_reason }}
+                <small v-if="task.blocked_reason" class="cell-detail">
+                  阻塞原因：{{ task.blocked_reason }}
                 </small>
               </td>
-              <td>{{ ownershipByTask.get(task.id) === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
+              <td>{{ task.ownership === 'referenced_terminal' ? '历史终态引用' : '本批拥有' }}</td>
               <td><Status :value="task.status" /></td>
               <td>{{ date(task.created_at) }}</td>
               <td>
                 <ElButton
-                  v-if="ownershipByTask.get(task.id) === 'owned' && ['FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED'].includes(task.status)"
+                  v-if="task.ownership === 'owned' && ['FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED'].includes(task.status)"
                   size="small"
                   :disabled="busy || resubmittedIds.has(task.id)"
                   @click="resubmitTask(task.id)"

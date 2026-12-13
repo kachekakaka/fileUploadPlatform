@@ -83,10 +83,6 @@ def _stable_id(prefix: str, rel: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def _join_remote(remote_dir: str, rel: str) -> str:
-    return ("/" + rel) if remote_dir == "/" else (remote_dir + "/" + rel)
-
-
 class BaiduUploadDrafts:
     def __init__(self, service, submissions):
         self.service = service
@@ -235,7 +231,7 @@ class BaiduUploadDrafts:
         reject_reparse_root(str(asset_root))
 
         # 3. 枚举目录树（仅读取元信息，绝不读取文件内容字节，不计算任何文件哈希）
-        files_map: dict[str, int] = {}  # rel_path -> size
+        file_paths: set[str] = set()
         dirs_set: set[str] = set()
         dirs_with_children: set[str] = set()
         total_entries = 0
@@ -258,6 +254,13 @@ class BaiduUploadDrafts:
                 if ancestor not in dirs_set:
                     check_entry_limit()
                     dirs_set.add(ancestor)
+
+        def add_file(path: Path) -> None:
+            rel = relative_path(os.path.relpath(str(path), str(asset_root)))
+            ensure_ancestors(rel)
+            if rel not in file_paths:
+                check_entry_limit()
+                file_paths.add(rel)
 
         def walk_dir(current_dir: Path) -> None:
             try:
@@ -299,18 +302,7 @@ class BaiduUploadDrafts:
                 if is_sub_dir:
                     walk_dir(entry_path)
                 elif is_sub_file:
-                    rel_file = relative_path(os.path.relpath(str(entry_path), str(asset_root)))
-                    ensure_ancestors(rel_file)
-                    if rel_file not in files_map:
-                        check_entry_limit()
-                        try:
-                            files_map[rel_file] = entry.stat(follow_symlinks=False).st_size
-                        except OSError as exc:
-                            raise Problem(
-                                "invalid_path",
-                                f"无法读取文件元信息: {entry_path}",
-                                details={"path": str(entry_path)},
-                            ) from exc
+                    add_file(entry_path)
                 else:
                     raise Problem(
                         "invalid_path",
@@ -322,57 +314,24 @@ class BaiduUploadDrafts:
             if is_dir:
                 walk_dir(item_path)
             else:
-                rel_file = relative_path(os.path.relpath(str(item_path), str(asset_root)))
-                ensure_ancestors(rel_file)
-                if rel_file not in files_map:
-                    check_entry_limit()
-                    try:
-                        files_map[rel_file] = item_path.lstat().st_size
-                    except OSError as exc:
-                        raise Problem(
-                            "invalid_path",
-                            f"无法读取文件元信息: {item_path}",
-                            details={"path": str(item_path)},
-                        ) from exc
+                add_file(item_path)
 
-        if not files_map and not dirs_set:
+        if not file_paths and not dirs_set:
             raise Problem("invalid_manifest", "所选范围内没有可上传的文件或空目录")
 
         # 4. 生成确定性逻辑 ID 与完整 v2 manifest，仅写入平台私有 drafts/{draft_id}/upload.yaml
         draft_id, work_id = self._resolve_draft_identity(body.draft_id)
-        sorted_files = sorted(files_map.items(), key=lambda item: item[0].casefold())
-        sorted_dirs = sorted(dirs_set, key=lambda item: (item.count("/"), item.casefold()))
-
         manifest_files = []
         unit_files = []
-        preview_files: list[DraftFileItem] = []
-        for rel, size in sorted_files:
+        for rel in sorted(file_paths, key=str.casefold):
             asset_id = _stable_id("f", rel)
             manifest_files.append({"id": asset_id, "path": rel})
             unit_files.append({"asset": asset_id, "relative_path": rel})
-            preview_files.append(
-                DraftFileItem(
-                    asset_id=asset_id,
-                    relative_path=rel,
-                    remote_path=_join_remote(remote_dir, rel),
-                    size=size,
-                    is_zero_byte=size == 0,
-                )
-            )
 
-        unit_dirs = []
-        preview_dirs: list[DraftDirectoryItem] = []
-        for rel in sorted_dirs:
-            dir_id = _stable_id("d", rel)
-            unit_dirs.append({"id": dir_id, "relative_path": rel})
-            preview_dirs.append(
-                DraftDirectoryItem(
-                    directory_id=dir_id,
-                    relative_path=rel,
-                    remote_path=_join_remote(remote_dir, rel),
-                    is_empty=rel not in dirs_with_children,
-                )
-            )
+        unit_dirs = [
+            {"id": _stable_id("d", rel), "relative_path": rel}
+            for rel in sorted(dirs_set, key=lambda item: (item.count("/"), item.casefold()))
+        ]
 
         default_title = (
             body.title.strip()
@@ -411,10 +370,8 @@ class BaiduUploadDrafts:
         draft_dir = self.config.data_dir / "drafts" / draft_id
         draft_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = draft_dir / "upload.yaml"
-        atomic_write(
-            manifest_path,
-            yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False),
-        )
+        text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
+        atomic_write(manifest_path, text)
         write_json(
             draft_dir / "draft.json",
             {
@@ -429,10 +386,35 @@ class BaiduUploadDrafts:
             },
         )
 
-        # 5. 通过完全统一的 UnifiedSubmissions.preview 完成契约/目标/碰撞校验并生成可提交 preview_id
-        unified = self.submissions.preview(
-            SubmissionPaths(manifest_path=str(manifest_path), asset_root=str(asset_root))
+        # 5. 本地名称与顺序沿用原选区，只展示统一校验实际取得的大小与网盘路径。
+        unified, expanded, directories = self.submissions.preview_draft(
+            SubmissionPaths(manifest_path=str(manifest_path), asset_root=str(asset_root)),
+            manifest,
+            text.encode("utf-8"),
         )
+        by_asset = {item["item_key"]: item for item in expanded}
+        preview_files = []
+        for asset in manifest_files:
+            item = by_asset[asset["id"]]
+            preview_files.append(
+                DraftFileItem(
+                    asset_id=asset["id"],
+                    relative_path=asset["path"],
+                    remote_path=item["remote_path"],
+                    size=item["size"],
+                    is_zero_byte=item["size"] == 0,
+                )
+            )
+        remote_dirs = {d["directory_logical_id"]: d["remote_path"] for d in directories}
+        preview_dirs = [
+            DraftDirectoryItem(
+                directory_id=d["id"],
+                relative_path=d["relative_path"],
+                remote_path=remote_dirs[d["id"]],
+                is_empty=d["relative_path"] not in dirs_with_children,
+            )
+            for d in unit_dirs
+        ]
         summary = DraftSummary(
             file_count=len(preview_files),
             directory_count=len(preview_dirs),

@@ -13,7 +13,7 @@ from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import (
-    BadExecutableFormat,
+    ProcessNotStarted,
     JobHost,
     boot_id,
     stop_verified,
@@ -54,14 +54,20 @@ class RemoteQueries:
             ),
         ):
             raise Problem("maintenance_active", "账号维护期间不能启动远端查询", 409)
-        if db.one(
-            conn,
-            select(db.account_blocks).where(
-                db.account_blocks.c.account_id == account["id"],
-                db.account_blocks.c.reason.in_(["credential_invalid", "credential_unverified"]),
-            ),
-        ):
+        blocks = set(
+            conn.scalars(
+                select(db.account_blocks.c.reason).where(
+                    db.account_blocks.c.account_id == account["id"],
+                    db.account_blocks.c.reason.in_(["credential_invalid", "credential_unverified"]),
+                )
+            )
+        )
+        if "credential_invalid" in blocks:
             raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
+        if "credential_unverified" in blocks:
+            raise Problem(
+                "credential_unverified", "百度账号凭据尚未核实，请等待核验或重新扫码", 409
+            )
 
     def prepare(self, task_id):
         with self.database.read() as conn:
@@ -215,24 +221,7 @@ class RemoteQueries:
                 for name in ("remote_user_id", "credential_reference", "version")
             ):
                 raise Problem("version_conflict", "查询账号已经变化或被禁用", 409)
-            if db.one(
-                conn,
-                select(db.account_maintenance).where(
-                    db.account_maintenance.c.account_id == account["id"],
-                    db.account_maintenance.c.status.in_(
-                        ["WAITING", "READY", "STARTING", "RUNNING", "VERIFYING", "UNCERTAIN"]
-                    ),
-                ),
-            ):
-                raise Problem("maintenance_active", "账号维护期间不能启动远端查询", 409)
-            if db.one(
-                conn,
-                select(db.account_blocks).where(
-                    db.account_blocks.c.account_id == account["id"],
-                    db.account_blocks.c.reason.in_(["credential_invalid", "credential_unverified"]),
-                ),
-            ):
-                raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
+            self._check_baidu_account_queryable(conn, current_account, account["remote_user_id"])
             identifier, at = uid(), self.service.clock()
             latest = db.one(
                 conn,
@@ -294,21 +283,6 @@ class RemoteQueries:
             return self._finish_exited_baidu(operation["id"])
         recovering = bool(execution.get("launch_claimed"))
         engine = self.database.config.baidu
-        if not recovering and (engine is None or engine.build_id != execution["engine_build_id"]):
-            with self.database.transaction() as conn:
-                conn.execute(
-                    update(db.remote_queries)
-                    .where(
-                        db.remote_queries.c.id == operation["id"],
-                        db.remote_queries.c.status != "FINISHED",
-                    )
-                    .values(
-                        status="FINISHED",
-                        error="engine_incompatible",
-                        ended_at=self.service.clock(),
-                    )
-                )
-            raise Problem("engine_incompatible", "原百度查询引擎版本不可用", 409)
         if recovering:
             proof, _ = stop_verified(execution)
             if not proof:
@@ -329,7 +303,6 @@ class RemoteQueries:
                 .where(db.remote_queries.c.id == operation["id"])
                 .values(execution=execution)
             )
-        directory = Path(execution["result_path"]).parent
 
         def persist(value):
             with self.database.transaction() as conn:
@@ -342,35 +315,10 @@ class RemoteQueries:
                     .values(execution=value, status="RUNNING")
                 )
 
-        def fail_unstarted(err_code: str):
-            with self.database.transaction() as conn:
-                current = db.get(conn, db.remote_queries, operation["id"])
-                if current["status"] != "FINISHED" and current["execution"].get("pid") is None:
-                    conn.execute(
-                        update(db.remote_queries)
-                        .where(db.remote_queries.c.id == operation["id"])
-                        .values(
-                            status="FINISHED",
-                            error=err_code,
-                            ended_at=self.service.clock(),
-                        )
-                    )
-
         host = None
         try:
             if not recovering:
-                try:
-                    directory.mkdir(parents=True, exist_ok=False)
-                    host = JobHost(
-                        execution,
-                        persist,
-                        command=[*engine.command, "supervised-stat"],
-                    )
-                except (OSError, BadExecutableFormat, Problem) as exc:
-                    fail_unstarted("query_invalid_or_unavailable")
-                    if isinstance(exc, Problem):
-                        raise
-                    raise Problem("query_launch_failed", "无法启动百度远端查询进程", 503) from exc
+                host = self._launch(operation, execution, persist, engine, "supervised-stat")
                 host.send(execution["request"])
                 deadline = time.monotonic() + 45
                 while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
@@ -398,6 +346,53 @@ class RemoteQueries:
                 host.close()
         self.service.fault("query_exit_confirmed")
         return self._finish_exited_baidu(operation["id"])
+
+    def _launch(self, operation, execution, persist, engine, subcommand):
+        try:
+            if engine is None or engine.build_id != execution["engine_build_id"]:
+                raise Problem("engine_incompatible", "原查询引擎版本不可用", 409)
+            try:
+                Path(execution["result_path"]).parent.mkdir(parents=True, exist_ok=False)
+            except OSError as exc:
+                raise ProcessNotStarted(exc.errno, str(exc)) from exc
+            return JobHost(
+                execution, persist, command=[*engine.command, subcommand], classify_start=True
+            )
+        except (ProcessNotStarted, Problem) as exc:
+            if isinstance(exc, Problem) and exc.code not in (
+                "invalid_engine_command",
+                "engine_incompatible",
+            ):
+                raise
+            incompatible = isinstance(exc, Problem) and exc.code == "engine_incompatible"
+            reason = (
+                getattr(exc, "winerror", None)
+                or getattr(exc, "errno", None)
+                or "invalid_engine_command"
+            )
+            with self.database.transaction() as conn:
+                current = db.get(conn, db.remote_queries, operation["id"])
+                if (
+                    current["status"] == "STARTING"
+                    and current["generation"] == operation["generation"]
+                    and current["execution"] == execution
+                    and execution.get("launch_claimed")
+                    and not execution.get("pid")
+                ):
+                    conn.execute(
+                        update(db.remote_queries)
+                        .where(db.remote_queries.c.id == operation["id"])
+                        .values(
+                            status="FINISHED",
+                            error="engine_incompatible"
+                            if incompatible
+                            else f"query_launch_failed:{reason}",
+                            ended_at=self.service.clock(),
+                        )
+                    )
+            if incompatible:
+                raise
+            raise Problem("query_launch_failed", "无法启动远端查询进程", 503) from exc
 
     def _query(self, task_id, key, candidate=None):
         # Reserve a durable account operation before any credential process can be started.
@@ -491,8 +486,6 @@ class RemoteQueries:
             return self._finish_exited(operation["id"])
         recovering = bool(execution.get("launch_claimed"))
         engine = self.database.config.bilibili
-        if engine is None or engine.build_id != execution["engine_build_id"]:
-            raise Problem("engine_incompatible", "原查询引擎版本不可用", 409)
         if recovering:
             proof, _ = stop_verified(execution)
             if not proof:
@@ -510,9 +503,6 @@ class RemoteQueries:
                 .where(db.remote_queries.c.id == operation["id"])
                 .values(execution=execution)
             )
-        directory = Path(execution["result_path"]).parent
-        if not recovering:
-            directory.mkdir(parents=True, exist_ok=False)
 
         def persist(value):
             with self.database.transaction() as conn:
@@ -528,7 +518,7 @@ class RemoteQueries:
         host = None
         try:
             if not recovering:
-                host = JobHost(execution, persist, command=[*engine.command, "query"])
+                host = self._launch(operation, execution, persist, engine, "query")
                 host.send(execution["request"])
                 deadline = time.monotonic() + 100
                 while (not host.exited() or host.active_count()) and time.monotonic() < deadline:

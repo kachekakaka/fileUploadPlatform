@@ -140,6 +140,19 @@ export interface BatchSummary {
   task_count: number
   directory_count: number
 }
+
+export type ProgressDirectory = Pick<DirectoryOperation,
+  'id' | 'remote_path' | 'status' | 'result_source' | 'remote_fs_id' | 'blocked_reason' |
+  'last_observation' | 'version' | 'cancel_requested_at'> & { ownership: BatchMember['ownership'] }
+export type BatchProgress = Pick<BatchDetail, 'id' | 'work_id' | 'kind' | 'created_at' | 'status' | 'counts'> & {
+  tasks: Array<Pick<Task, 'id' | 'status' | 'created_at'> & {
+    ownership: BatchMember['ownership']
+    remote_path: string | null
+    title: string | null
+    blocked_reason: string | null
+  }>
+  directory_operations: ProgressDirectory[]
+}
 export interface RemoteDirectoryItem {
   fs_id: number
   path: string

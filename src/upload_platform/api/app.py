@@ -88,13 +88,18 @@ def create_app(config=None, database=None, service=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        from upload_platform.execution.job_observer import JobObserver
+
         app.state.deployment_id = database.initialize()
         await asyncio.to_thread(remote_queries.recover_exited)
         accounts.recover_observers()
         login_sessions.start()
+        observer = JobObserver(database)
+        observer.start()
         try:
             yield
         finally:
+            await asyncio.to_thread(observer.close)
             await asyncio.to_thread(login_sessions.close)
             database.close()
 
@@ -439,9 +444,18 @@ def create_app(config=None, database=None, service=None):
     def task_query(task_id: str, body: Empty, request: Request):
         return response(remote_queries.query(task_id, key(request)), request)
 
+    def member_work_id(relation, identifier):
+        # A history lookup or a resubmit only needs membership, not the full
+        # manifest, receipts and last attempt of a large batch.
+        with database.read() as conn:
+            work_id = conn.scalar(select(relation.c.work_id).where(relation.c.id == identifier))
+        if work_id is None:
+            raise Problem("not_found", "资源不存在", 404)
+        return work_id
+
     @app.get(prefix + "/tasks/{task_id}/queries")
     def task_queries(task_id: str, request: Request):
-        service.task(task_id)
+        member_work_id(db.tasks, task_id)
         with database.read() as conn:
             value = {
                 "items": db.many(
@@ -480,8 +494,8 @@ def create_app(config=None, database=None, service=None):
     @app.post(prefix + "/tasks/{task_id}/resubmit", status_code=201)
     def resubmit(task_id: str, body: Submission, request: Request):
         # Reading the task is safe on replay; never access its files before key lookup.
-        old = service.task(task_id)
-        return response(service.submit(old["work_id"], key(request), body, previous=task_id))
+        work_id = member_work_id(db.tasks, task_id)
+        return response(service.submit(work_id, key(request), body, previous=task_id))
 
     @app.post(prefix + "/tasks/{task_id}/resolve")
     def resolve(task_id: str, body: ResolutionRequest, request: Request):
@@ -494,14 +508,14 @@ def create_app(config=None, database=None, service=None):
         limit: int = Query(50, ge=1, le=200),
         cursor: str | None = None,
     ):
-        service.task(task_id)
+        member_work_id(db.tasks, task_id)
         return web.management_view(
             request, service.listing(db.attempts, limit, cursor, task_id=task_id)
         )
 
     @app.get(prefix + "/tasks/{task_id}/resolutions")
     def resolutions(task_id: str, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
-        service.task(task_id)
+        member_work_id(db.tasks, task_id)
         return service.listing(db.resolutions, limit, cursor, task_id=task_id)
 
     @app.get(prefix + "/tasks/{task_id}/events")
@@ -512,7 +526,7 @@ def create_app(config=None, database=None, service=None):
 
     @app.get(prefix + "/tasks/{task_id}/events/stream")
     async def stream(task_id: str, request: Request, after_sequence: int = Query(0, ge=0)):
-        await asyncio.to_thread(service.task, task_id)
+        await asyncio.to_thread(member_work_id, db.tasks, task_id)
         try:
             after = int(request.headers.get("last-event-id", after_sequence))
             if after < 0:
@@ -585,6 +599,12 @@ def create_app(config=None, database=None, service=None):
     def schedule_run(run_id: str):
         return schedules.run_detail(run_id)
 
+    @app.get(prefix + "/dashboard/batches/{batch_id}", include_in_schema=False)
+    def batch_progress(batch_id: str, request: Request):
+        if not request.state.dashboard:
+            raise Problem("forbidden_source", "批次进度仅供本机面板读取", 403)
+        return web.management_view(request, dashboard_data.batch_progress(batch_id))
+
     @app.get(prefix + "/batches", response_model=BatchPage)
     def batches(
         limit: int = Query(20, ge=1, le=200),
@@ -630,7 +650,7 @@ def create_app(config=None, database=None, service=None):
         response_model_exclude_unset=True,
     )
     def directory_operation_queries(operation_id: str, request: Request):
-        service.directory_operation(operation_id)
+        member_work_id(db.directory_operations, operation_id)
         with database.read() as conn:
             value = {
                 "items": db.many(

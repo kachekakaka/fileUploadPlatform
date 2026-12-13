@@ -5,16 +5,23 @@ import os
 from pathlib import Path
 import threading
 import time
+from weakref import WeakValueDictionary
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from upload_platform.application.contracts import StrictModel, Empty
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
-from upload_platform.infrastructure.windows import JobHost, boot_id, stop_verified
+from upload_platform.infrastructure.windows import (
+    JobHost,
+    ProcessNotStarted,
+    boot_id,
+    stop_verified,
+)
 
 
 class MaintenanceRequest(StrictModel):
@@ -111,6 +118,8 @@ class Accounts:
         self.database = service.database
         self.lock = threading.RLock()
         self.observers = {}
+        self.completions = WeakValueDictionary()
+        self.pending = {}
 
     def observe(self, operation_id):
         """Retain independent Job handles across terminal loss, without killing uploads."""
@@ -192,19 +201,32 @@ class Accounts:
             return engine
         raise Problem("unsupported_platform", f"不支持平台维护操作: {platform}", 409)
 
-    def run_automatic_once(self):
+    def run_automatic_once(self, pool=None):
         import pywintypes
 
+        for identifier, future in list(self.pending.items()):
+            if future.done():
+                del self.pending[identifier]
+                future.result()
+        if len(self.pending) >= 2:
+            return
+        self.startup_validate(retries_only=True)
         with self.database.read() as conn:
             operations = db.many(
                 conn,
-                select(db.account_maintenance).where(
+                select(db.account_maintenance)
+                .where(
                     db.account_maintenance.c.kind.in_(["renew", "validate"]),
                     db.account_maintenance.c.status.in_(ACTIVE),
+                )
+                .order_by(
+                    db.account_maintenance.c.status != "WAITING",
+                    db.account_maintenance.c.updated_at,
                 ),
             )
         for operation in operations:
-            if not operation["execution"].get("automatic"):
+            identifier = operation["id"]
+            if not operation["execution"].get("automatic") or identifier in self.pending:
                 continue
             if operation["status"] != "WAITING":
                 owner = operation["execution"].get("coordinator_pid")
@@ -233,93 +255,178 @@ class Accounts:
                                 continue
                         finally:
                             handle.Close()
+                started = None
+            else:
                 try:
-                    self.observe(operation["id"])
-                    self.complete(operation["id"], uid())
-                except (OSError, Problem):
+                    started = self.start(identifier, uid())[1]
+                except Problem as exc:
+                    if exc.code in ("engine_incompatible", "engine_not_configured"):
+                        self._unstarted(operation, "WAITING", exc.code)
+                    elif exc.code not in ("maintenance_waiting", "maintenance_already_started"):
+                        raise
                     continue
+                except OSError as exc:
+                    self._unstarted(operation, "WAITING", f"maintenance_prepare:{exc.errno}")
+                    continue
+            if pool is None:
+                self._automatic(operation, started)
                 return
-            try:
-                started = self.start(operation["id"], uid())[1]
-            except Problem as exc:
-                if exc.code in ("maintenance_waiting", "maintenance_already_started"):
-                    continue
-                raise
+            self.pending[identifier] = pool.submit(self._automatic, operation, started)
+            if len(self.pending) >= 2:
+                break
 
-            def persist(value):
-                self.process(
-                    operation["id"],
-                    uid(),
-                    ProcessIdentity(**{k: value[k] for k in ("pid", "creation_time", "assigned")}),
-                )
+    def _unstarted(self, operation, stage, reason):
+        with self.database.transaction() as conn:
+            current = db.get(conn, db.account_maintenance, operation["id"])
+            ex = current["execution"]
+            if (
+                current["status"] != stage
+                or current["generation"] != operation["generation"]
+                or not ex.get("automatic")
+                or ex.get("pid")
+                or (stage == "STARTING" and ex.get("coordinator_pid") != os.getpid())
+            ):
+                return
+            conn.execute(
+                update(db.account_maintenance)
+                .where(db.account_maintenance.c.id == current["id"])
+                .values(status="FAILED", error=reason, updated_at=self.service.clock())
+            )
+            self._finish_block(
+                conn,
+                current["account_id"],
+                current["id"],
+                current["old_credential_reference"],
+                False,
+            )
 
-            host = JobHost(started["execution"], persist, command=started["command"])
+    def _automatic(self, operation, started):
+        import pywintypes
+
+        if started is None:
             try:
-                host.send(started["engine_request"])
-                deadline = time.monotonic() + 150
-                while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                if not host.exited() or host.active_count():
-                    if not host.stop():
-                        return
+                self.observe(operation["id"])
                 self.complete(operation["id"], uid())
-            finally:
-                host.close()
+            except (OSError, pywintypes.error, Problem):
+                # Recovery cannot infer an exit from unavailable process evidence.
+                return
             return
 
-    def startup_validate(self):
-        configured = [
-            (platform, engine)
+        def persist(value):
+            self.process(
+                operation["id"],
+                uid(),
+                ProcessIdentity(**{k: value[k] for k in ("pid", "creation_time", "assigned")}),
+            )
+
+        try:
+            host = JobHost(
+                started["execution"], persist, command=started["command"], classify_start=True
+            )
+        except ProcessNotStarted as exc:
+            self._unstarted(
+                operation, "STARTING", f"maintenance_launch:{exc.winerror or exc.errno}"
+            )
+            return
+        except Problem as exc:
+            if exc.code != "invalid_engine_command":
+                raise
+            self._unstarted(operation, "STARTING", exc.code)
+            return
+        try:
+            host.send(started["engine_request"])
+            deadline = time.monotonic() + 150
+            while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not host.exited() or host.active_count():
+                if not host.stop():
+                    return
+            self.complete(operation["id"], uid(), supervised=host.execution)
+        finally:
+            host.close()
+
+    def startup_validate(self, *, retries_only=False):
+        configured = {
+            platform: engine
             for platform, engine in (
                 ("bilibili", self.database.config.bilibili),
                 ("baidu", self.database.config.baidu),
             )
             if engine is not None
-        ]
+        }
         if not configured:
             return
+        a, b, m = db.accounts.c, db.account_blocks.c, db.account_maintenance.c
+        # The current unverified block points to the operation that last checked
+        # this credential. No sorting of history, even on long-lived deployments.
+        candidates = (
+            select(db.accounts, m.execution.label("prior"))
+            .select_from(db.accounts)
+            .join(
+                db.account_blocks,
+                and_(
+                    b.account_id == a.id,
+                    b.owner == a.credential_reference,
+                    b.reason == "credential_unverified",
+                ),
+                isouter=not retries_only,
+            )
+            .outerjoin(
+                db.account_maintenance,
+                and_(m.id == b.id, m.account_id == a.id, m.old_credential_reference == b.owner),
+            )
+            .where(a.platform.in_(configured))
+        )
+        if retries_only:
+            candidates = candidates.where(
+                m.execution["retry_at"].as_float() <= self.service.clock()
+            )
+            with self.database.read() as conn:
+                if conn.execute(candidates.limit(1)).first() is None:
+                    return
         with self.database.transaction() as conn:
-            for platform, engine in configured:
-                for account in db.many(
-                    conn, select(db.accounts).where(db.accounts.c.platform == platform)
+            for account in db.many(conn, candidates):
+                platform = account["platform"]
+                engine = configured[platform]
+                at = self.service.clock()
+                prior = account["prior"] or {}
+                retry = prior.get("retry_at")
+                if retry and at < retry:
+                    continue
+                if conn.scalar(
+                    select(m.id).where(m.account_id == account["id"], m.status.in_(ACTIVE))
                 ):
-                    if db.one(
-                        conn,
-                        select(db.account_maintenance).where(
-                            db.account_maintenance.c.account_id == account["id"],
-                            db.account_maintenance.c.status.in_(ACTIVE),
-                        ),
-                    ):
-                        continue
-                    identifier, at = uid(), self.service.clock()
-                    conn.execute(
-                        insert(db.account_maintenance).values(
-                            id=identifier,
-                            platform=platform,
-                            account_id=account["id"],
-                            kind="validate",
-                            status="WAITING",
-                            generation=1,
-                            expected_mid=account["remote_user_id"],
-                            old_credential_reference=account["credential_reference"],
-                            execution={
-                                "engine_build_id": engine.build_id,
-                                "automatic": True,
-                                "reason": "worker_startup",
-                            },
-                            created_at=at,
-                            updated_at=at,
-                        )
+                    continue
+                identifier = uid()
+                conn.execute(
+                    insert(db.account_maintenance).values(
+                        id=identifier,
+                        platform=platform,
+                        account_id=account["id"],
+                        kind="validate",
+                        status="WAITING",
+                        generation=1,
+                        expected_mid=account["remote_user_id"],
+                        old_credential_reference=account["credential_reference"],
+                        execution={
+                            "engine_build_id": engine.build_id,
+                            "automatic": True,
+                            "reason": "credential_retry" if retry else "worker_startup",
+                            "retry_count": prior.get("retry_count", 0) + 1 if retry else 0,
+                        },
+                        created_at=at,
+                        updated_at=at,
                     )
-                    conn.execute(
-                        insert(db.account_blocks).values(
-                            id=uid(),
-                            account_id=account["id"],
-                            reason="maintenance",
-                            owner=identifier,
-                            created_at=at,
-                        )
+                )
+                conn.execute(
+                    insert(db.account_blocks).values(
+                        id=uid(),
+                        account_id=account["id"],
+                        reason="maintenance",
+                        owner=identifier,
+                        created_at=at,
                     )
+                )
 
     @staticmethod
     def waiting_reason(conn, account_id):
@@ -727,7 +834,8 @@ class Accounts:
             raise ValueError("unsafe result")
         result = json.loads(path.read_text(encoding="utf-8"))
         if (
-            type(result.get("protocol_version")) is not int
+            not isinstance(result, dict)
+            or type(result.get("protocol_version")) is not int
             or result["protocol_version"] != 1
             or result.get("engine_build_id") != operation["execution"]["engine_build_id"]
             or result.get("operation_id") != operation["id"]
@@ -796,13 +904,21 @@ class Accounts:
 
     def _validate(self, operation, mid, reference):
         """Independent read-only engine invocation. Never accepts CLI assertions as proof."""
+        previous = operation["execution"].get("validation_execution")
+        if previous and not previous.get("exit_confirmed"):
+            proof, _ = stop_verified(previous)
+            if not proof:
+                raise Problem("maintenance_exit_unconfirmed", "前次凭据验证进程树尚未确认退出", 409)
         platform = operation.get("platform", "bilibili")
         engine = self.deployment(platform)
         if engine.build_id != operation["execution"]["engine_build_id"]:
             raise Problem("engine_incompatible", "原维护引擎版本不可用", 409)
         identifier = uid()
         directory = self.database.config.data_dir / "maintenance" / operation["id"] / identifier
-        directory.mkdir()
+        try:
+            directory.mkdir()
+        except OSError as exc:
+            return f"validation_prepare:{exc.errno}"
         execution = {
             "boot_id": boot_id(),
             "job_name": "Local\\UploadPlatform-Validate-" + identifier,
@@ -820,15 +936,20 @@ class Accounts:
                     .values(execution={**current["execution"], "validation_execution": value})
                 )
 
-        # A previous validation process must be gone before another uses the credential.
-        previous = operation["execution"].get("validation_execution")
-        if previous and not previous.get("exit_confirmed"):
-            proof, _ = stop_verified(previous)
-            if not proof:
-                raise Problem("maintenance_exit_unconfirmed", "前次凭据验证进程树尚未确认退出", 409)
         persist(execution)
         subcmd = "supervised-validate" if platform == "baidu" else "validate"
-        host = JobHost(execution, persist, command=[*engine.command, subcmd])
+        try:
+            host = JobHost(
+                execution, persist, command=[*engine.command, subcmd], classify_start=True
+            )
+        except ProcessNotStarted as exc:
+            persist({**execution, "exit_confirmed": True, "exit_proof": "create_process_rejected"})
+            return f"validation_launch:{exc.winerror or exc.errno}"
+        except Problem as exc:
+            if exc.code != "invalid_engine_command":
+                raise
+            persist({**execution, "exit_confirmed": True, "exit_proof": "invalid_engine_command"})
+            return exc.code
         try:
             if platform == "baidu":
                 payload = dict(
@@ -849,7 +970,13 @@ class Accounts:
                     credential_reference=reference,
                     import_file=None,
                 )
-            host.send(payload)
+            try:
+                host.send(payload)
+            except OSError as exc:
+                if not host.stop():
+                    raise Problem(
+                        "maintenance_exit_unconfirmed", "凭据验证进程尚未退出", 409
+                    ) from exc
             deadline = time.monotonic() + 75
             while not host.exited() and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -857,6 +984,9 @@ class Accounts:
                 if not host.stop():
                     raise Problem("maintenance_exit_unconfirmed", "凭据验证进程尚未退出", 409)
             persist({**host.execution, "exit_confirmed": True})
+        finally:
+            host.close()
+        try:
             checked = self._evidence(
                 {
                     "id": identifier,
@@ -865,16 +995,49 @@ class Accounts:
                     "execution": execution,
                 }
             )
-            return (
-                checked["outcome"] == "succeeded" and checked["credential_reference"] == reference
-            )
+            if checked["outcome"] == "succeeded" and checked["credential_reference"] == reference:
+                return None
+            return checked.get("error", "credential_reference_mismatch")
         except (OSError, ValueError, KeyError):
-            return False
-        finally:
-            host.close()
+            return "maintenance_result_missing_or_invalid"
 
-    def complete(self, operation_id, key):
+    def _finish_block(self, conn, account_id, operation_id, reference, verified, *, retry=False):
+        block = db.account_blocks.c
+        conn.execute(
+            delete(db.account_blocks).where(
+                block.account_id == account_id,
+                block.owner == operation_id,
+                block.reason == "maintenance",
+            )
+        )
+        target = (block.account_id == account_id, block.owner == reference)
+        if verified:
+            reasons = (
+                ["credential_unverified"]
+                if retry
+                else ["credential_unverified", "credential_invalid"]
+            )
+            conn.execute(delete(db.account_blocks).where(*target, block.reason.in_(reasons)))
+        else:
+            conn.execute(
+                sqlite_insert(db.account_blocks)
+                .values(
+                    id=operation_id,
+                    account_id=account_id,
+                    owner=reference,
+                    reason="credential_unverified",
+                    created_at=self.service.clock(),
+                )
+                .on_conflict_do_update(
+                    index_elements=[block.account_id, block.reason, block.owner],
+                    set_={"id": operation_id},
+                )
+            )
+
+    def complete(self, operation_id, key, *, supervised=None):
         with self.lock:
+            completion = self.completions.setdefault(operation_id, threading.RLock())
+        with completion:
             operation = self.get(operation_id)
             if operation["status"] in ("SUCCEEDED", "FAILED"):
                 return 200, operation
@@ -918,7 +1081,25 @@ class Accounts:
                 if succeeded
                 else operation["old_credential_reference"]
             )
-            verified = bool(mid and reference and self._validate(operation, mid, reference))
+            local_check = (
+                supervised is not None
+                and operation["kind"] == "validate"
+                and execution.get("automatic")
+                and all(
+                    supervised.get(k) == execution.get(k)
+                    for k in ("job_name", "pid", "creation_time", "engine_build_id")
+                )
+                and execution.get("coordinator_pid") == os.getpid()
+            )
+            if local_check:
+                validation_error = result.get("error")
+                if succeeded and reference != operation["old_credential_reference"]:
+                    validation_error = "credential_reference_mismatch"
+            elif mid and reference:
+                validation_error = self._validate(operation, mid, reference)
+            else:
+                validation_error = "credential_missing"
+            verified = validation_error is None
 
             def action(conn, _):
                 current = db.get(conn, db.account_maintenance, operation_id)
@@ -926,6 +1107,13 @@ class Accounts:
                     return current
                 account_id = current["account_id"]
                 old_reference = current["old_credential_reference"]
+                if current["generation"] != operation["generation"] or (
+                    account_id
+                    and old_reference
+                    and db.get(conn, db.accounts, account_id)["credential_reference"]
+                    != old_reference
+                ):
+                    raise Problem("maintenance_fenced", "维护代次或凭据已变化", 409)
                 if succeeded and verified:
                     platform = current["platform"]
                     existing = db.one(
@@ -1020,47 +1208,28 @@ class Accounts:
                             )
                         )
                 status = "SUCCEEDED" if succeeded and verified else "FAILED"
+                meta = current["execution"]
                 if account_id:
-                    conn.execute(
-                        delete(db.account_blocks).where(
-                            db.account_blocks.c.account_id == account_id,
-                            db.account_blocks.c.owner == operation_id,
-                            db.account_blocks.c.reason == "maintenance",
-                        )
-                    )
-                    if verified:
-                        conn.execute(
-                            delete(db.account_blocks).where(
-                                db.account_blocks.c.account_id == account_id,
-                                db.account_blocks.c.owner == old_reference,
-                                db.account_blocks.c.reason.in_(
-                                    ["credential_unverified", "credential_invalid"]
-                                ),
-                            )
-                        )
-                    elif not db.one(
+                    self._finish_block(
                         conn,
-                        select(db.account_blocks).where(
-                            db.account_blocks.c.account_id == account_id,
-                            db.account_blocks.c.owner == old_reference,
-                            db.account_blocks.c.reason == "credential_unverified",
-                        ),
-                    ):
-                        conn.execute(
-                            insert(db.account_blocks).values(
-                                id=uid(),
-                                account_id=account_id,
-                                owner=old_reference,
-                                reason="credential_unverified",
-                                created_at=self.service.clock(),
-                            )
-                        )
+                        account_id,
+                        operation_id,
+                        old_reference,
+                        verified,
+                        retry=meta.get("reason") == "credential_retry",
+                    )
+                    if validation_error == "IDENTITY_QUERY_FAILED" and reference == old_reference:
+                        delay = min(30 * 2 ** min(meta.get("retry_count", 0), 5), 900)
+                        meta = {**meta, "retry_at": self.service.clock() + delay}
                 changes = dict(
                     account_id=account_id,
+                    execution=meta,
                     status=status,
                     result=result,
                     credential_reference=reference if succeeded and verified else None,
-                    error=None if succeeded and verified else "maintenance_not_verified",
+                    error=None
+                    if succeeded and verified
+                    else validation_error or "maintenance_not_verified",
                     updated_at=self.service.clock(),
                 )
                 conn.execute(

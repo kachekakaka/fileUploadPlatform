@@ -847,6 +847,7 @@ class Database:
                 ):
                     raise
                 time.sleep(0.02)
+        self.deployment_id = deployment_id
         return deployment_id
 
     def _validate_structure(self, existing):

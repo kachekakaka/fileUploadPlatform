@@ -84,6 +84,10 @@ def main():
         root = Path(req["state_root"])
         root.mkdir(parents=True, exist_ok=True)
         mid = req.get("expected_mid") or "42"
+        if args.operation == "validate" and control.get("slow_mid") == mid:
+            gate = Path(control["validate_gate"])
+            while not gate.exists():
+                time.sleep(0.05)
         failure = control.get("maintenance_failure") and args.operation != "validate"
         failure = failure or (args.operation == "validate" and control.get("invalid_credential"))
         result = {
@@ -140,7 +144,9 @@ def main():
             save(Path(req["result_path"]), result)
             print(json.dumps(result), flush=True)
             return
-        if failure:
+        if args.operation == "validate" and control.get("offline_mid") == mid:
+            result.update(outcome="failed", error={"code": "IDENTITY_QUERY_FAILED"})
+        elif failure:
             result.update(outcome="failed", error={"code": "FIXTURE_FAILURE"})
         else:
             if req.get("coordinate_registration"):

@@ -16,7 +16,11 @@ import time
 from upload_platform.domain.core import Problem
 
 
-class BadExecutableFormat(OSError):
+class ProcessNotStarted(OSError):
+    """The launcher knows that no child was created."""
+
+
+class BadExecutableFormat(ProcessNotStarted):
     """CreateProcessW rejected the image before creating a process."""
 
 
@@ -141,8 +145,10 @@ class JobHost:
         output_limit=1024 * 1024,
         output_queue_size=256,
         kill_on_close=False,
+        classify_start=False,
     ):
         import msvcrt
+        import pywintypes
         import winerror
         import win32api
         import win32job
@@ -169,12 +175,13 @@ class JobHost:
         self.messages = queue.Queue(maxsize=output_queue_size)
         self.protocol_overflow = False
         self.write_in_progress = False
-        kernel = _kernel()
         owned_fds = set()
         private_stderr = not terminal_stderr and "engine_build_id" in execution
         attribute_list = None
-        self.job = win32job.CreateJobObject(None, execution["job_name"])
+        self.job = None
         try:
+            kernel = _kernel()
+            self.job = win32job.CreateJobObject(None, execution["job_name"])
             limits = win32job.QueryInformationJobObject(
                 self.job, win32job.JobObjectExtendedLimitInformation
             )
@@ -295,7 +302,8 @@ class JobHost:
             reader = threading.Thread(target=self._read_output, args=(output_limit,), daemon=True)
             reader.start()
             self.reader = reader
-        except BaseException:
+        except BaseException as exc:
+            created = self.process is not None
             try:
                 if self.process:
                     try:
@@ -305,6 +313,15 @@ class JobHost:
                         win32job.TerminateJobObject(self.job, 75)
             finally:
                 self.close()
+            if (
+                classify_start
+                and not created
+                and isinstance(exc, (OSError, pywintypes.error))
+                and not isinstance(exc, ProcessNotStarted)
+            ):
+                raise ProcessNotStarted(
+                    getattr(exc, "errno", None), str(exc), argv[0], getattr(exc, "winerror", None)
+                ) from exc
             raise
         finally:
             if attribute_list:

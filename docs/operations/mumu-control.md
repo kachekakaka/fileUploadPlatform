@@ -22,13 +22,15 @@ def upload_control(action, bundle, data, deployment=None):
     return completed.returncode, json.loads(completed.stdout)
 ```
 
-首次启动调用 `upload_control("start", bundle, data)` 并保存返回的 `deployment_id`。已有绑定时传入 `deployment`。退出调用 `upload_control("stop", bundle, data, deployment)`；命令会等待在途任务与归集收尾后再返回，调用方应在后台等待。切换版本请解压到新的程序目录。
+首次调用 `upload_control("start", bundle, data)` 后保存返回的 `deployment_id`。以后传入原 `deployment`，再次 `start` 可补齐缺失的后台角色。控制命令返回后不持续监视 Worker，`repaired` 只表示角色已补齐，原任务进度仍需查回。
+
+明确退出时调用 `upload_control("stop", bundle, data, deployment)`。命令等待在途任务和归集收尾，调用方应在后台等待。切换版本请解压到新程序目录。
 
 ## 首次启动与换包
 
 本包使用数据库结构版本 6。首次集成请提供独立的空数据目录，保存启动返回的 `deployment_id`，并在新部署的面板「账号」页配置投稿账号。
 
-- **从 0.2.0（格式 v5）一步升级**：先用旧 0.2.0 包、原数据目录和原 `deployment_id` 正常退出；将新版解压到新程序目录，先在私有副本用 `upgrade` 命令完成一致备份、结构升级（含移除废弃 `accounts.status` 列）与回退演练。私有副本启动验证时必须使用独立的 `--profile`、空闲 `--api-url` 并附加 `--no-worker`（仅启动 API 供核验历史任务/合集/原键重放，禁止 Worker 自动领单与定时派发）。演练通过后再停服对日常目录执行 `upgrade` 并以原 `deployment_id` 完整启动。未升级的 v5 库直接 `start` 会被拒绝并保持原库不变；升级中断未收尾时 `start` 返回 `migration_incomplete` 且不会启动 Worker。
+- **从 0.2.0（格式 v5）一步升级**。先在私有一致副本用 `upgrade` 演练备份与升级。使用独立配置名、数据目录和空闲回环端口，副本 `start` 必须带 `--no-worker`，仅核验历史任务、合集及原键重放。停止副本后用 `rollback` 验证回退。正式切换需获授权并完成演练，再以旧包和原绑定正常退出日常后台，对正式目录执行 `upgrade`，保留原编号启动。未升级的 v5 库直接 `start` 会被拒绝，升级未收尾时返回 `migration_incomplete` 并阻止派发。
 - **开发测试 A/B 隔离**：如需与日常 0.2.0/MuMu 并存运行候选包，可附加 `--profile <独立名称>` 与 `--api-url http://127.0.0.1:<空闲端口>` 隔离启停记录、锁、端口与数据目录。`--no-worker` 仅允许与非 `MuMu` 的独立 `--profile` 及 `start` 动作配合使用。
 - **其他跨数据库格式换包**：不支持从早于 v5 的历史格式直接升级；新包指向不兼容旧格式目录时会拒绝启动并保留原库。如需查阅旧任务，先正常退出新包，再用旧包、原目录和原编号启动。
 - **同格式换包**：先用原绑定正常退出旧后台，再用新包解压目录、原数据目录和原 `deployment_id` 启动。

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select, insert, update
+from sqlalchemy import func, insert, literal_column, select, update
 
 from upload_platform.adapters.registry import get_platform
 from upload_platform.application.contracts import (
@@ -220,8 +220,16 @@ class Service:
         self.fault("after_commit")
         return status, response
 
-    def prepare_work(self, directory, manifest, *, fixed_root=False):
-        prepared = validate_manifest(directory, manifest, fixed_root=fixed_root)
+    def prepare_work(
+        self, directory, manifest, *, fixed_root=False, selection=None, raw_asset_root=None
+    ):
+        prepared = validate_manifest(
+            directory,
+            manifest,
+            fixed_root=fixed_root,
+            selection=selection,
+            raw_asset_root=raw_asset_root,
+        )
         with self.database.read() as conn:
             accounts = db.many(conn, select(db.accounts))
         for unit in prepared["manifest"]["upload_units"]:
@@ -254,12 +262,21 @@ class Service:
                     raise Problem("invalid_account", "目标账号已手动停用", 409)
                 spec.bind_account(account, target)
         # Expanded targets refer to the same objects in the normalized manifest.
+        capabilities = {}
+
+        def validate(item, directory=False):
+            platform = item["target"]["platform"]
+            spec = get_platform(platform)
+            deployment = getattr(self.database.config, platform, None)
+            if deployment and platform not in capabilities:
+                capabilities[platform] = deployment.capabilities()
+            check = spec.validate_directory if directory else spec.validate_item
+            check(item, self.database.config, capabilities=capabilities.get(platform))
+
         for item in prepared["expanded"]:
-            get_platform(item["target"]["platform"]).validate_item(item, self.database.config)
+            validate(item)
         for dir_item in prepared.get("expanded_directories", []):
-            get_platform(dir_item["target"]["platform"]).validate_directory(
-                dir_item, self.database.config
-            )
+            validate(dir_item, True)
         return prepared
 
     @staticmethod
@@ -272,6 +289,13 @@ class Service:
                 target.pop("expected_uid", None)
                 target.pop("engine_build_id", None)
         return public
+
+    def _frozen_manifest(self, prepared):
+        if "full_manifest" in prepared:
+            return prepared["full_manifest"]
+        if "_public" not in prepared:
+            prepared["_public"] = self.public_manifest(prepared["manifest"])
+        return prepared["_public"]
 
     def save_work(self, conn, prepared, *, preserve_file_registration=False, save_details=True):
         at, manifest = self.clock(), prepared["manifest"]
@@ -291,7 +315,7 @@ class Service:
                 raise Problem("version_conflict", "作品登记位置已变化，请重新预览", 409)
             prepared["source"] = existing["source"]
         # Internal account IDs belong to the snapshot, not the public manifest.
-        public = self.public_manifest(manifest)
+        public = self._frozen_manifest(prepared)
         metadata = ("manifest_path", "config_version", "source")
         if (
             existing
@@ -308,7 +332,7 @@ class Service:
             **{field: prepared.get(field) for field in metadata},
         }
         # An independent inline description can create a task without replacing its file registration.
-        keep_registration = (
+        keep_registration = "full_manifest" in prepared or (
             preserve_file_registration
             and existing is not None
             and existing["manifest_path"] is not None
@@ -329,7 +353,7 @@ class Service:
         if not keep_registration:
             db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
         if not save_details:
-            return
+            return {"root_id": root["id"]}
         asset_ids, unit_ids, target_ids = {}, {}, {}
         for logical, asset in prepared["assets"].items():
             asset_ids[logical] = uid()
@@ -459,6 +483,73 @@ class Service:
         )
         return op_id
 
+    def _snapshot(self, item, prepared, saved, batch_id):
+        snapshot = {**item, "root_id": saved["root_id"], "directory": prepared["directory"]}
+        if prepared.get("config_version"):
+            snapshot.update(
+                manifest_path=prepared["manifest_path"],
+                config_version=prepared["config_version"],
+                source=prepared.get("source"),
+            )
+            if batch_id:
+                snapshot["manifest_batch_id"] = batch_id
+            else:
+                snapshot["manifest"] = self._frozen_manifest(prepared)
+        return snapshot
+
+    @staticmethod
+    def restore_manifests(conn, rows, *, batch=None, members=()):
+        """Expand only public full responses. A later referencing batch is never the owner."""
+        refs = {}
+        for row in rows:
+            snap = row["snapshot"]
+            owner = snap.get("manifest_batch_id")
+            if owner:
+                refs.setdefault(owner, []).append(row)
+        if not refs:
+            return
+        b = db.submission_batches.c
+        m = db.batch_members.c
+        owners = {batch["id"]: batch} if batch else {}
+        membership = {
+            (member["batch_id"], member["task_id"] or member["directory_operation_id"])
+            for member in members
+            if member["ownership"] == "owned"
+        }
+        missing = refs.keys() - owners.keys()
+        if missing:
+            owners.update(
+                (r["id"], r)
+                for r in db.many(conn, select(db.submission_batches).where(b.id.in_(missing)))
+            )
+            identifiers = [r.get("id") or r["task_id"] for owner in missing for r in refs[owner]]
+            member_id = func.coalesce(m.task_id, m.directory_operation_id)
+            membership.update(
+                conn.execute(
+                    select(m.batch_id, member_id).where(
+                        m.batch_id.in_(missing), m.ownership == "owned", member_id.in_(identifiers)
+                    )
+                )
+            )
+        for bid, group in refs.items():
+            batch = owners.get(bid)
+            for row in group:
+                identifier = row.get("id") or row["task_id"]
+                snapshot = row["snapshot"].copy()
+                del snapshot["manifest_batch_id"]
+                if (
+                    not batch
+                    or (bid, identifier) not in membership
+                    or batch["config_version"] != snapshot.get("config_version")
+                    or batch["root_id"] != snapshot.get("root_id")
+                    or batch["work_id"] != row.get("work_id", batch["work_id"])
+                ):
+                    snapshot["manifest_error"] = {"member_id": identifier, "batch_id": bid}
+                else:
+                    frozen = batch["manifest_snapshot"]
+                    snapshot["manifest"] = frozen.get("manifest", frozen)
+                row["snapshot"] = snapshot
+
     def create_directory_operation(
         self,
         conn,
@@ -471,20 +562,14 @@ class Service:
         parent_operation_id=None,
         parent_status=None,
         previous=None,
+        batch_id=None,
     ):
         at, op_id = self.clock(), uid()
         planned = (
             timestamp(execution.scheduled_at) if execution.execution_type == "scheduled" else at
         )
         initial_status, blocked_reason = _dependency_initial_state(parent_status)
-        snapshot = {**item, "root_id": saved["root_id"], "directory": prepared["directory"]}
-        if prepared.get("config_version"):
-            snapshot.update(
-                manifest=self.public_manifest(prepared["manifest"]),
-                manifest_path=prepared["manifest_path"],
-                config_version=prepared["config_version"],
-                source=prepared.get("source"),
-            )
+        snapshot = self._snapshot(item, prepared, saved, batch_id)
         account_id = item["target"]["account_id"]
         submission_round = ledger["round"] + 1
         values = dict(
@@ -583,20 +668,14 @@ class Service:
         *,
         parent_directory_operation_id=None,
         parent_directory_status=None,
+        batch_id=None,
     ):
         at, task_id = self.clock(), uid()
         planned = (
             timestamp(execution.scheduled_at) if execution.execution_type == "scheduled" else at
         )
         initial_status, blocked_reason = _dependency_initial_state(parent_directory_status)
-        snapshot = {**item, "root_id": saved["root_id"], "directory": prepared["directory"]}
-        if prepared.get("config_version"):
-            snapshot.update(
-                manifest=self.public_manifest(prepared["manifest"]),
-                manifest_path=prepared["manifest_path"],
-                config_version=prepared["config_version"],
-                source=prepared.get("source"),
-            )
+        snapshot = self._snapshot(item, prepared, saved, batch_id)
         snapshot["assets"] = [
             {**ref, "relative_path": prepared["assets"][ref["asset_id"]]["relative_path"]}
             for ref in item["assets"]
@@ -711,21 +790,29 @@ class Service:
         execution_type,
         expected_members,
     ):
-        existing_batches = db.many(
-            conn,
-            select(db.submission_batches)
+        # Sort only candidate IDs. A one-member retry cannot match a longer
+        # batch, and older versions need never enter the JSON decoder.
+        b, m = db.submission_batches.c, db.batch_members.c
+        last_kind, last_id = expected_members[-1]
+        member = m.task_id if last_kind == "task" else m.directory_operation_id
+        candidates = conn.scalars(
+            select(b.id)
             .where(
-                db.submission_batches.c.work_id == work_id,
-                db.submission_batches.c.root_id == root_id,
-                db.submission_batches.c.execution_type == execution_type,
+                b.work_id == work_id,
+                b.root_id == root_id,
+                b.execution_type == execution_type,
+                b.config_version == config_version,
+                select(m.id)
+                .where(
+                    m.batch_id == b.id, m.position == len(expected_members) - 1, member == last_id
+                )
+                .exists(),
             )
-            .order_by(db.submission_batches.c.created_at.desc()),
+            .order_by(b.created_at.desc(), literal_column("submission_batches.rowid").desc())
         )
-        for batch in existing_batches:
-            if (
-                batch["config_version"] != config_version
-                or batch["manifest_snapshot"] != public_manifest
-            ):
+        for identifier in candidates:
+            batch = db.get(conn, db.submission_batches, identifier)
+            if batch["manifest_snapshot"] != public_manifest:
                 continue
             members = db.many(
                 conn,
@@ -744,7 +831,42 @@ class Service:
                 return batch, members
         return None, None
 
-    def submit_prepared(self, conn, prepared, execution, *, previous=None, from_schedule=False):
+    def _matching_parent(self, conn, prepared, item):
+        parent_id = item.get("parent_directory_logical_id")
+        if not parent_id:
+            return None
+        work_id = prepared["manifest"]["work"]["id"]
+        expected = {d["directory_logical_id"]: d for d in prepared["expanded_directories"]}
+        direct = None
+        child = None
+        while parent_id:
+            parent = expected[parent_id]
+            ledger = self.directory_ledger(conn, self.directory_identity(work_id, parent))
+            if not ledger or not ledger["current_operation_id"]:
+                raise Problem(
+                    "parent_directory_missing", f"请先提交父目录 {parent['remote_path']}", 409
+                )
+            operation = db.get(conn, db.directory_operations, ledger["current_operation_id"])
+            if (
+                operation["remote_path"] != parent["remote_path"]
+                or operation["snapshot"]["target"]["expected_uid"] != item["target"]["expected_uid"]
+                or (child and child["parent_operation_id"] != operation["id"])
+            ):
+                raise Problem(
+                    "parent_directory_changed",
+                    f"父目录已变化，请重新预览并核对 {parent['remote_path']}",
+                    409,
+                )
+            direct = direct or operation
+            child = operation
+            parent_id = parent["parent_directory_logical_id"]
+        if child["parent_operation_id"] is not None:
+            raise Problem("parent_directory_changed", "目标根目录已变化，请重新预览", 409)
+        return direct
+
+    def submit_prepared(
+        self, conn, prepared, execution, *, previous=None, from_schedule=False, compact=False
+    ):
         expanded_dirs = prepared.get("expanded_directories", [])
         if not prepared["expanded"] and not expanded_dirs:
             raise Problem("no_targets", "没有启用的上传目标")
@@ -774,7 +896,7 @@ class Service:
             expanded_dirs = []
 
         # 对于新增的 file_set / 混合批次：必须同时比对 work_id、root_id、config_version、manifest_snapshot 与完整冻结成员列表
-        public_manifest = self.public_manifest(manifest) if has_file_set else None
+        public_manifest = self._frozen_manifest(prepared) if has_file_set else None
         reusable_batch, reusable_members = None, None
         if has_file_set and not previous:
             existing_root = db.one(
@@ -845,6 +967,8 @@ class Service:
                     },
                 )
 
+        is_batch_submission = has_file_set and (not previous or items[0]["mode"] == "file_set")
+        batch_id = uid() if is_batch_submission and reusable_batch is None else None
         saved = None
         dir_response = []
         dir_lookup: dict[tuple[str, str, str, str], dict] = {}
@@ -900,6 +1024,7 @@ class Service:
                 execution,
                 parent_operation_id=parent_op["id"] if parent_op else None,
                 parent_status=parent_op["status"] if parent_op else None,
+                batch_id=batch_id,
             )
             dir_lookup[key] = db.get(
                 conn, db.directory_operations, created_dir["directory_operation_id"]
@@ -914,7 +1039,12 @@ class Service:
             identity = self.identity(work_id, item)
             ledger = self.ledger(conn, identity)
             if ledger and not previous:
-                task = db.get(conn, db.tasks, ledger["current_task_id"])
+                task_id = ledger["current_task_id"]
+                if compact:
+                    response.append({"task_id": task_id, "created": False})
+                    batch_member_rows.append(("task", task_id, "referenced_terminal"))
+                    continue
+                task = db.get(conn, db.tasks, task_id)
                 response.append(
                     {
                         "task_id": task["id"],
@@ -942,30 +1072,7 @@ class Service:
                 )
                 parent_dir_op = dir_lookup.get(parent_key)
                 if parent_dir_op is None and previous:
-                    parent_ledger = self.directory_ledger(
-                        conn,
-                        {
-                            "work_id": work_id,
-                            "unit_logical_id": item["unit_id"],
-                            "directory_logical_id": item["parent_directory_logical_id"],
-                            "platform": item["target"]["platform"],
-                            "account_id": item["target"]["account_id"],
-                        },
-                    )
-                    if parent_ledger and parent_ledger["current_operation_id"]:
-                        parent_dir_op = db.get(
-                            conn, db.directory_operations, parent_ledger["current_operation_id"]
-                        )
-                    elif old and old["parent_directory_operation_id"]:
-                        parent_dir_op = db.get(
-                            conn, db.directory_operations, old["parent_directory_operation_id"]
-                        )
-                    if parent_dir_op is None:
-                        raise Problem(
-                            "parent_directory_missing",
-                            "父目录操作不存在，请先提交或重提父目录",
-                            409,
-                        )
+                    parent_dir_op = self._matching_parent(conn, prepared, item)
             created_task = self.create_task(
                 conn,
                 item,
@@ -976,8 +1083,11 @@ class Service:
                 previous,
                 parent_directory_operation_id=parent_dir_op["id"] if parent_dir_op else None,
                 parent_directory_status=parent_dir_op["status"] if parent_dir_op else None,
+                batch_id=batch_id,
             )
-            response.append(created_task)
+            response.append(
+                {"task_id": created_task["task_id"], "created": True} if compact else created_task
+            )
             batch_member_rows.append(("task", created_task["task_id"], "owned"))
 
         if saved is None:
@@ -985,10 +1095,16 @@ class Service:
                 conn,
                 prepared,
                 preserve_file_registration=not from_schedule,
-                save_details=not from_schedule,
+                save_details=not (from_schedule or has_file_set),
             )
 
-        is_batch_submission = has_file_set and (not previous or items[0]["mode"] == "file_set")
+        if not compact and not from_schedule:
+            # Existing members may belong to a different immutable batch.
+            self.restore_manifests(conn, [r for r in response if not r["created"]])
+            for row in response:
+                if row["created"] and "manifest_batch_id" in row["snapshot"]:
+                    row["snapshot"].pop("manifest_batch_id")
+                    row["snapshot"]["manifest"] = public_manifest
         if not is_batch_submission:
             return {"work_id": work_id, "tasks": response}
 
@@ -1028,10 +1144,6 @@ class Service:
             }
 
         # 冻结新不可变批次及成员归属（owned / referenced_terminal）；单任务重提显式标记，不与普通整单批次混淆
-        root_row = db.one(
-            conn, select(db.roots).where(db.roots.c.directory == prepared["directory"])
-        )
-        batch_id = uid()
         batch_kind = "mixed" if (has_video and not previous) else "file_set"
         batch_snapshot = (
             {"resubmit_of_task": previous, "manifest": public_manifest}
@@ -1042,7 +1154,7 @@ class Service:
             insert(db.submission_batches).values(
                 id=batch_id,
                 work_id=work_id,
-                root_id=saved["root_id"] if saved else root_row["id"],
+                root_id=saved["root_id"],
                 config_version=prepared.get("config_version"),
                 manifest_snapshot=batch_snapshot,
                 source=prepared.get("source"),
@@ -1115,10 +1227,21 @@ class Service:
             pass
         return None
 
-    def current_description(self, work_id, request=None):
+    def current_description(self, work_id, request=None, *, previous=None, directory_op=False):
+        selection = None
         with self.database.read() as conn:
             work = db.get(conn, db.works, work_id)
             root = db.get(conn, db.roots, work["root_id"])
+            if previous:
+                old = db.get(conn, db.directory_operations if directory_op else db.tasks, previous)
+                if directory_op or old["snapshot"]["mode"] == "file_set":
+                    ledger = db.get(
+                        conn, db.directory_ledgers if directory_op else db.ledgers, old["ledger_id"]
+                    )
+                    account = db.get(conn, db.accounts, ledger["account_id"])
+                    if old["snapshot"]["target"]["expected_uid"] != account["remote_user_id"]:
+                        raise Problem("account_identity_changed", "目标账号 UID 已变化", 409)
+                    selection = {**ledger, "reference": account["reference"]}
         directory = (
             request.directory if request and request.directory is not None else root["directory"]
         )
@@ -1139,7 +1262,13 @@ class Service:
             )
         if contents is not None:
             manifest, directory, revision = contents
-            prepared = self.prepare_work(directory, manifest, fixed_root=True)
+            prepared = self.prepare_work(
+                directory,
+                manifest,
+                fixed_root=True,
+                selection=selection,
+                raw_asset_root=paths.asset_root,
+            )
             prepared.update(
                 manifest_path=work["manifest_path"], config_version=revision, source=work["source"]
             )
@@ -1147,7 +1276,9 @@ class Service:
                 prepared["registered_root_id"] = work["root_id"]
         else:
             prepared = self.prepare_work(
-                directory, inline if inline is not None else read_manifest(directory)
+                directory,
+                inline if inline is not None else read_manifest(directory),
+                selection=selection,
             )
         if prepared["manifest"]["work"]["id"] != work_id:
             raise Problem("work_id_mismatch", "manifest.work.id 必须与 URL 作品编号一致")
@@ -1210,6 +1341,15 @@ class Service:
                     for ledger in prior_dirs
                     if canonical({key: ledger[key] for key in dir_fields}) not in dir_identities
                 ]
+            self.restore_manifests(
+                conn,
+                [item["existing_task"] for item in prepared["expanded"] if item["existing_task"]]
+                + [
+                    item["existing_directory_operation"]
+                    for item in prepared["expanded_directories"]
+                    if item["existing_directory_operation"]
+                ],
+            )
         public = json.loads(canonical(prepared))
         public["manifest"] = self.public_manifest(public["manifest"])
         return public
@@ -1224,7 +1364,7 @@ class Service:
             scope,
             key,
             request,
-            lambda: self.current_description(work_id, request),
+            lambda: self.current_description(work_id, request, previous=previous),
             lambda conn, prepared: self.submit_prepared(conn, prepared, request, previous=previous),
             201,
         )
@@ -1493,6 +1633,7 @@ class Service:
             if task["attempt"] and task["snapshot"]["target"]["platform"] == "fake":
                 task["evidence_ref"] = f"fake://{task['attempt']['execution_id']}/observation"
             collections.attach(conn, [task])
+            self.restore_manifests(conn, [task])
             return task
 
     def _directory_actions(self, conn, op):
@@ -1530,6 +1671,7 @@ class Service:
                 ),
             )
             op["available_actions"] = self._directory_actions(conn, op)
+            self.restore_manifests(conn, [op])
             return op
 
     def _cancel_directory_in_tx(self, conn, operation_id, at):
@@ -1586,7 +1728,9 @@ class Service:
         def prepare():
             with self.database.read() as conn:
                 old = db.get(conn, db.directory_operations, operation_id)
-            return self.current_description(old["work_id"], request)
+            return self.current_description(
+                old["work_id"], request, previous=operation_id, directory_op=True
+            )
 
         def action(conn, prepared):
             old = db.get(conn, db.directory_operations, operation_id)
@@ -1607,31 +1751,9 @@ class Service:
             if len(matched) != 1:
                 raise Problem("submission_removed", "原目录操作的单元、目录或目标已经移除或改变")
             dir_item = matched[0]
-            parent_op = None
-            if dir_item.get("parent_directory_logical_id"):
-                parent_ledger = self.directory_ledger(
-                    conn,
-                    {
-                        "work_id": work_id,
-                        "unit_logical_id": dir_item["unit_id"],
-                        "directory_logical_id": dir_item["parent_directory_logical_id"],
-                        "platform": dir_item["target"]["platform"],
-                        "account_id": dir_item["target"]["account_id"],
-                    },
-                )
-                if parent_ledger and parent_ledger["current_operation_id"]:
-                    parent_op = db.get(
-                        conn, db.directory_operations, parent_ledger["current_operation_id"]
-                    )
-                elif old["parent_operation_id"]:
-                    parent_op = db.get(conn, db.directory_operations, old["parent_operation_id"])
-                if parent_op is None:
-                    raise Problem(
-                        "parent_directory_missing",
-                        "父目录操作不存在，无法重提子目录",
-                        409,
-                    )
+            parent_op = self._matching_parent(conn, prepared, dir_item)
             saved = self.save_work(conn, prepared, preserve_file_registration=True)
+            batch_id = uid()
             created_dir = self.create_directory_operation(
                 conn,
                 dir_item,
@@ -1642,8 +1764,8 @@ class Service:
                 parent_operation_id=parent_op["id"] if parent_op else None,
                 parent_status=parent_op["status"] if parent_op else None,
                 previous=operation_id,
+                batch_id=batch_id,
             )
-            batch_id = uid()
             conn.execute(
                 insert(db.submission_batches).values(
                     id=batch_id,
@@ -1652,7 +1774,7 @@ class Service:
                     config_version=prepared.get("config_version"),
                     manifest_snapshot={
                         "resubmit_of_directory_operation": operation_id,
-                        "manifest": self.public_manifest(prepared["manifest"]),
+                        "manifest": self._frozen_manifest(prepared),
                     },
                     source=prepared.get("source"),
                     kind="file_set",
@@ -1954,6 +2076,7 @@ class Service:
             if ordered_tasks:
                 collections.attach(conn, ordered_tasks)
             ordered_dirs = [dir_map[did] for did in dir_ids if did in dir_map]
+            self.restore_manifests(conn, ordered_tasks + ordered_dirs, batch=batch, members=members)
             progress = aggregate(
                 [row["status"] for row in ordered_tasks] + [row["status"] for row in ordered_dirs]
             )
@@ -2020,6 +2143,7 @@ class Service:
             items = db.many(conn, statement.order_by(relation.c.id).limit(limit + 1))
             if relation is db.tasks:
                 collections.attach(conn, items)
+                self.restore_manifests(conn, items[:limit])
         return {
             "items": items[:limit],
             "next_cursor": items[limit - 1]["id"] if len(items) > limit else None,

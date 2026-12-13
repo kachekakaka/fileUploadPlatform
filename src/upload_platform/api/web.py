@@ -48,7 +48,7 @@ PAGE = re.compile(
     rf"(?:accounts|(?:works|tasks|batches)(?:/{IDENTIFIER})?))"
 )
 READ = re.compile(
-    rf"{PREFIX}/(?:dashboard/session|system/(?:health|overview|capabilities)|platforms"
+    rf"{PREFIX}/(?:dashboard/(?:session|batches/{IDENTIFIER})|system/(?:health|overview|capabilities)|platforms"
     rf"|accounts/{IDENTIFIER}/remote-directories"
     rf"|works(?:/{IDENTIFIER}(?:/tasks)?)?|batches(?:/{IDENTIFIER})?"
     rf"|directory-operations/{IDENTIFIER}(?:/(?:events|queries))?"

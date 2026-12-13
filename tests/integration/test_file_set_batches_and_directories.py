@@ -66,6 +66,225 @@ def _post(api, route, body, key=None):
     return api.post("/api/v1" + route, json=body, headers={"Idempotency-Key": key or uid()})
 
 
+def test_selected_retry_and_shared_history(tmp_path, clock, monkeypatch):
+    from upload_platform.application.submissions import (
+        UnifiedSubmissions,
+        SubmissionPaths,
+        ManualSubmission,
+    )
+    from upload_platform.application.dashboard import Dashboard
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, database, service, account = _baidu_env(tmp_path, clock)
+    directory = tmp_path / "selected"
+    directory.mkdir()
+    (directory / "folder").mkdir()
+    for name in ("a", "b"):
+        (directory / name).write_bytes(b"test")
+    work_id = uid()
+    target = dict(
+        account=account,
+        platform="baidu",
+        enabled=True,
+        options=dict(remote_directory="/archive", conflict_policy="fail"),
+    )
+    unit = dict(
+        id="u",
+        mode="file_set",
+        files=[dict(asset=f, relative_path="folder/" + f) for f in ("a", "b")],
+        directories=[dict(id="d", relative_path="folder")],
+        targets=[target],
+    )
+    manifest = dict(
+        version=2,
+        work=dict(id=work_id, title="first"),
+        assets=dict(files=[dict(id=f, path=f) for f in ("a", "b")]),
+        upload_units=[unit],
+    )
+    save_manifest(directory, manifest)
+    paths = SubmissionPaths(asset_root=str(directory), manifest_path=str(directory / "upload.yaml"))
+    calls = []
+    caps = BaiduEngineConfig.capabilities
+
+    def counted(engine):
+        calls.append(engine)
+        return caps(engine)
+
+    monkeypatch.setattr(BaiduEngineConfig, "capabilities", counted)
+    try:
+        unified = UnifiedSubmissions(service)
+        preview = unified.preview(paths)
+        assert len(calls) == 1
+        body = ManualSubmission(preview_id=preview["preview_id"])
+        file = cfg.baidu.capabilities_file
+        initial = file.read_bytes()
+        file.write_text("{}")
+        with pytest.raises(Problem) as invalid:
+            unified.submit(uid(), body)
+        assert invalid.value.code == "engine_incompatible"
+        file.write_bytes(initial)
+        key = uid()
+        receipt = unified.submit(key, body)[1]
+        assert len(calls) == 3
+        batch_id = receipt["batch_id"]
+        a, b = receipt["task_ids"]
+        root, folder = receipt["directory_operation_ids"]
+        with database.transaction() as conn:
+            for table in (db.tasks, db.directory_operations):
+                for row in db.many(conn, select(table)):
+                    assert (
+                        row["snapshot"]["manifest_batch_id"] == batch_id
+                        and "manifest" not in row["snapshot"]
+                    )
+            conn.execute(update(db.tasks).where(db.tasks.c.id == a).values(status="SUCCEEDED"))
+            conn.execute(update(db.tasks).where(db.tasks.c.id == b).values(status="FAILED"))
+            conn.execute(update(db.directory_operations).values(status="SUCCEEDED"))
+        full = preview["manifest"]
+        assert (
+            service.preview(work_id)["expanded"][0]["existing_task"]["snapshot"]["manifest"] == full
+        )
+        assert all(r["snapshot"]["manifest"] == full for r in service.listing(db.tasks)["items"])
+        assert all(
+            r["snapshot"]["manifest"] == full
+            for r in Dashboard(service, None).tasks(
+                10, None, None, None, None, None, None, None, None
+            )["items"]
+        )
+        (directory / "a").unlink()
+        assert unified.submit(key, body)[1] == receipt
+        for path in ("missing", "../outside"):
+            manifest["assets"]["files"][1]["path"] = path
+            save_manifest(directory, manifest)
+            with pytest.raises(Problem) as bad_source:
+                service.submit(work_id, uid(), Submission(), previous=b)
+            assert bad_source.value.code in ("invalid_path", "invalid_manifest")
+        manifest["assets"]["files"][1]["path"] = "b"
+        target["options"]["remote_directory"] = "/changed"
+        save_manifest(directory, manifest)
+        with pytest.raises(Problem) as changed:
+            service.submit(work_id, uid(), Submission(), previous=b)
+        assert changed.value.code == "parent_directory_changed"
+        with pytest.raises(Problem) as changed:
+            service.resubmit_directory_operation(folder, uid(), Submission())
+        assert changed.value.code == "parent_directory_changed"
+        with database.read() as conn:
+            assert conn.scalars(select(db.submission_batches.c.id)).all() == [batch_id]
+            assert set(conn.scalars(select(db.tasks.c.id))) == {a, b}
+        target["options"]["remote_directory"] = "/archive"
+        manifest["work"]["title"] = "edited"
+        other = uid()
+        with database.transaction() as conn:
+            conn.execute(
+                insert(db.accounts).values(
+                    id=other,
+                    platform="baidu",
+                    reference="baidu:42",
+                    display_name="paused",
+                    remote_user_id="42",
+                    credential_reference="42-v1.json",
+                    enabled=False,
+                    concurrency_limit=1,
+                )
+            )
+        unit["targets"].append({**target, "account": other})
+        save_manifest(directory, manifest)
+        with ThreadPoolExecutor(2) as pool:
+            results = [
+                pool.submit(service.submit, work_id, uid(), Submission(), previous=b)
+                for _ in range(2)
+            ]
+        assert sum(f.exception() is None for f in results) == 1
+        assert next(f.exception() for f in results if f.exception()).code == "resubmit_conflict"
+        result = next(f.result()[1] for f in results if not f.exception())
+        assert len(result["tasks"]) == 1
+        new = result["tasks"][0]
+        assert new["snapshot"]["manifest"]["work"]["title"] == "edited"
+        assert new["snapshot"]["manifest"]["assets"]["files"] == full["assets"]["files"]
+        assert service.task(new["task_id"])["parent_directory_operation_id"] == folder
+        assert service.work(work_id)["manifest"] == full
+        assert service.batch(batch_id)["tasks"][1]["snapshot"]["manifest"] == full
+        assert service.directory_operation(root)["snapshot"]["manifest"] == full
+        retry_dir = service.resubmit_directory_operation(folder, uid(), Submission())[1]
+        assert (
+            service.directory_operation(retry_dir["directory_operation_id"])["snapshot"][
+                "manifest"
+            ]["work"]["title"]
+            == "edited"
+        )
+        database.close()
+        database.initialize()
+        assert service.task(b)["snapshot"]["manifest"] == full
+        assert unified.submit(key, body)[1] == receipt
+        # New rounds retain their own source versions. A blocked child must
+        # not silently use the earlier successful directory.
+        current = new["task_id"]
+        parent = retry_dir["directory_operation_id"]
+        unit["targets"].pop()
+        save_manifest(directory, manifest)
+        (directory / "a").write_bytes(b"test")
+        with database.transaction() as conn:
+            conn.execute(
+                update(db.directory_operations)
+                .where(db.directory_operations.c.id == parent)
+                .values(status="FAILED")
+            )
+            conn.execute(update(db.tasks).where(db.tasks.c.id == current).values(status="FAILED"))
+        blocked = service.submit(work_id, uid(), Submission(), previous=current)[1]["tasks"][0]
+        assert service.task(blocked["task_id"])["status"] == "BLOCKED"
+        assert service.task(blocked["task_id"])["parent_directory_operation_id"] == parent
+        current = blocked["task_id"]
+        with database.transaction() as conn:
+            conn.execute(
+                update(db.directory_operations)
+                .where(db.directory_operations.c.id == parent)
+                .values(status="SUCCEEDED")
+            )
+        for _ in range(3):
+            current = service.submit(work_id, uid(), Submission(), previous=current)[1]["tasks"][0][
+                "task_id"
+            ]
+            with database.transaction() as conn:
+                conn.execute(
+                    update(db.tasks).where(db.tasks.c.id == current).values(status="FAILED")
+                )
+        assert service.task(blocked["task_id"])["status"] == "BLOCKED"
+        again = ManualSubmission(preview_id=unified.preview(paths)["preview_id"])
+        batch = unified.submit(uid(), again)[1]
+        assert batch["referenced_task_ids"] == [a, current] and not batch["owned_task_ids"]
+        assert batch["referenced_directory_operation_ids"] == [root, parent]
+        fetched = []
+        get = db.get
+
+        def count_candidate(conn, table, identifier):
+            if table is db.submission_batches:
+                fetched.append(identifier)
+            return get(conn, table, identifier)
+
+        monkeypatch.setattr(db, "get", count_candidate)
+        assert unified.submit(uid(), again)[1] == batch
+        assert fetched == [batch["batch_id"]]
+        original, latest = service.batch(batch["batch_id"])["tasks"]
+        assert original["snapshot"]["manifest"] == full
+        assert latest["snapshot"]["manifest"]["work"]["title"] == "edited"
+        # Simulate an existing v6 inline snapshot and an invalid owner pointer.
+        with database.transaction() as conn:
+            conn.execute(
+                update(db.tasks).where(db.tasks.c.id == a).values(snapshot=original["snapshot"])
+            )
+            invalid = get(conn, db.tasks, current)["snapshot"]
+            invalid["manifest_batch_id"] = batch["batch_id"]
+            conn.execute(update(db.tasks).where(db.tasks.c.id == current).values(snapshot=invalid))
+        assert service.task(a)["snapshot"]["manifest"] == full
+        damaged = service.task(current)
+        assert damaged["status"] == "FAILED" and "manifest" not in damaged["snapshot"]
+        assert damaged["snapshot"]["manifest_error"] == {
+            "member_id": current,
+            "batch_id": batch["batch_id"],
+        }
+    finally:
+        database.close()
+
+
 def test_directory_only_batch_accepted_queried_and_cancelled_via_api(tmp_path, clock):
     cfg, database, service, _ = _baidu_env(tmp_path, clock)
     try:

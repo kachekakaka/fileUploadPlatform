@@ -1,6 +1,6 @@
 # Core MVP 本机运行
 
-本文介绍 Windows 本机 Core 的安装、配置、CLI 操作、Fake 上传闭环与排查方法。API 与 Worker 是独立进程，共用本机可靠文件系统上的 SQLite，CLI 业务操作只走 HTTP。网页面板与统一投稿见 [Dashboard 操作说明](dashboard.md)，Bilibili 引擎配置与账号操作见 [Bilibili 操作说明](bilibili.md)。
+本文介绍 Windows 本机 Core、CLI 和 Fake 模拟上传。API 与 Worker 是独立进程，共用本机 SQLite。CLI 业务操作只走 HTTP。另见 [Dashboard 与统一投稿](dashboard.md)、[Bilibili](bilibili.md) 和[百度网盘](baidu.md)。
 
 ## 安装与启动
 
@@ -17,13 +17,13 @@ $env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $runtimeRoot 'core-mvp'
 & $pythonExe -m upload_platform server
 ```
 
-另开终端，设置同一个 `UPLOAD_PLATFORM_DATA_DIR`，用同一虚拟环境执行 `python -m upload_platform worker`（安装后等价命令为 `upload-platform`）。第三个终端可执行 `python -m upload_platform doctor` 检查状态。API/数据库就绪与 Worker 活跃分开返回；仅启动 API 时任务可排队但不会执行。
+在新终端沿用同一虚拟环境的 `$pythonExe` 路径、数据目录和平台配置。用 `& $pythonExe -m upload_platform worker` 启动 Worker，用 `& $pythonExe -m upload_platform doctor` 检查服务与 Worker 状态。仅启动 API 时任务可以排队，需有活跃 Worker 才会执行。下文的 `upload-platform` 可在激活该虚拟环境后使用。
 
 server 固定绑定 `127.0.0.1`，拒绝转发头和错误 `Host`；当前只支持本机访问。[网页与公开投稿入口](dashboard.md#程序和网页投稿)
 
 ## 配置
 
-API 与 Worker 的数据目录必须一致；更换环境请使用新目录，服务不会把旧版本或陌生数据库当作空库覆盖。
+API 与 Worker 使用相同数据目录和平台配置。按需配置一个或两个真实平台，均未配置时仅使用 Fake。更换环境请使用新目录，服务不会把旧版本或陌生数据库当作空库覆盖。
 
 | 环境变量 | 默认值 / 要求 | 用途 |
 | --- | --- | --- |
@@ -31,7 +31,8 @@ API 与 Worker 的数据目录必须一致；更换环境请使用新目录，�
 | `UPLOAD_PLATFORM_API_URL` | `http://127.0.0.1:8765` | API 监听地址与 CLI 目标，须含端口 |
 | `UPLOAD_PLATFORM_REQUESTS_DIR` | `DATA_DIR/requests` | CLI 请求日志目录，可指定另一仓外绝对路径 |
 | `UPLOAD_PLATFORM_DASHBOARD_DIR` | 仓库 `web/dist` | 构建后的 Dashboard 静态文件目录 |
-| `UPLOAD_PLATFORM_BILIBILI_CONFIG` | 未设置时仅启用 Fake | 指向仓外 Bilibili 引擎配置 JSON（见 [Bilibili 部署边界](bilibili.md#部署边界)） |
+| `UPLOAD_PLATFORM_BILIBILI_CONFIG` | 未设置时不启用 B 站引擎 | 指向仓外 [Bilibili 引擎配置](bilibili.md#部署边界) |
+| `UPLOAD_PLATFORM_BAIDU_CONFIG` | 未设置时不启用百度引擎 | 指向仓外[百度网盘引擎配置](baidu.md#部署边界) |
 | `UPLOAD_PLATFORM_HEARTBEAT_SECONDS` | 10 | Worker 心跳秒数 |
 | `UPLOAD_PLATFORM_LEASE_SECONDS` | 30 | 租期秒数，须大于心跳周期 |
 | `UPLOAD_PLATFORM_HANDSHAKE_TIMEOUT` | 10 | 宿主握手等待秒数 |

@@ -46,7 +46,7 @@ assets:
 - **失败补办与人工核实**：任务详情分别展示投稿回执与归集状态。归集失败后可点「重试加入合集」（复用原稿件，不重传视频）；创建或加稿回包不明时后台先查远端。人工确认成功仅提供证据引用时，可在任务详情补充原稿件 AID，经引擎核验账号与视频键后继续归集。
 - **加稿可能已发出的人工补办**：当后台提示加稿可能已发出时，普通空重试只查合集成员。请用投稿账号在创作中心核实页面列出的稿件与合集编号，确认未加入后点击「我已核实未加入，补办原稿件」（后台补办前会再次复查成员）。经管理 API 操作时，读取任务详情中的 `available_actions["collection/retry"].confirmation_sequence`，作为 `confirmed_absent_at_sequence` 提交到 `POST /api/v1/tasks/{task_id}/collection/retry`（同一次补办重发沿用同一幂等键；返回 `collection_changed` 时重新读取确认）。
 
-该能力需要支持 `collection` 命令的引擎构建与结构版本 5 的 Core 数据库；提交方按原请求键查回进度见[程序和网页投稿](dashboard.md#程序和网页投稿)，真实账号合集验收状态见[合集实施方案](../方案/20261130-B站按名称归入合集实施方案.md#实际验收记录)。
+合集需要支持 `collection` 命令的引擎。合集表自数据库格式 v5 引入，当前双引擎包使用 v6。原 0.2.0 部署换包见[升级与回退](baidu.md#从-020格式-v5一步升级与回退)。提交方按原请求键查回进度见[程序和网页投稿](dashboard.md#程序和网页投稿)，真实账号归集结果见[合集实施方案](../方案/20261130-B站按名称归入合集实施方案.md#实际验收记录)。
 
 ## 使用成品登录
 
@@ -68,7 +68,7 @@ upload-platform account enable <account-id>
 upload-platform account resume <operation-id>
 ```
 
-`--import-file` 仅接受与引擎 `LoginInfo` 相容的完整 JSON（不接受零散浏览器 Cookie 字符串），引擎仍会独立核验 MID。Worker 启动时自动为已有账号安排一次只读校验，凭据失效时安排一次非交互续期（不循环扫码）。登录维护会暂停该账号新领取并等待在途上传、查询与归集退出；终端或服务中断后请用 `account resume <operation-id>` 恢复核验，不要盲目重开扫码。
+`--import-file` 仅接受与引擎 `LoginInfo` 相容的完整 JSON（不接受零散浏览器 Cookie 字符串），引擎仍会独立核验 MID。Worker 启动时安排只读核验。身份查询暂时失败时，保持 Worker 运行即可等它自动复核，等待期间也可主动重登。上传报告凭据失效时沿用一次非交互续期。登录会暂停该账号新领取并等待在途上传、查询与归集退出。登录过程被中断后可用 `account resume <operation-id>` 继续核验原操作。
 
 ## 界面扫码接口（Core / 引擎侧）
 

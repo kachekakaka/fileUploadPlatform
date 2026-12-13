@@ -1,4 +1,4 @@
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from pydantic import ValidationError
 
@@ -10,7 +10,8 @@ from upload_platform.application.contracts import (
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.files import (
     asset_info,
-    directory_info,
+    asset_info_at,
+    directory_info_at,
     reject_reparse_root,
     root_path,
 )
@@ -29,7 +30,50 @@ def _parent_relative(rel: str) -> str | None:
     return rel.rsplit("/", 1)[0]
 
 
-def validate_manifest(directory, value, *, fixed_root=False):
+def _selected_unit(manifest, selection):
+    """Keep the complete public description, but touch only the requested dependency chain."""
+    unit = next(
+        (
+            u
+            for u in manifest["upload_units"]
+            if u["id"] == selection["unit_logical_id"] and u["mode"] == "file_set"
+        ),
+        None,
+    )
+    if unit is None:
+        raise Problem("submission_removed", "原文件集已移除或改变")
+    targets = [
+        dict(t)
+        for t in unit["targets"]
+        if t["enabled"]
+        and t["platform"] == selection["platform"]
+        and t["account"] in (selection["account_id"], selection["reference"])
+    ]
+    if len(targets) != 1:
+        raise Problem("submission_removed", "原目标已移除或重复")
+    files = [f for f in unit["files"] if f["asset"] == selection.get("item_key")]
+    directory_id = selection.get("directory_logical_id")
+    if directory_id == RESERVED_DIRECTORY_LOGICAL_ID:
+        parent = None
+    elif directory_id:
+        parent = next(
+            (d["relative_path"] for d in unit["directories"] if d["id"] == directory_id), None
+        )
+        if not parent:
+            raise Problem("submission_removed", "原目录已移除")
+    elif files:
+        parent = _parent_relative(files[0]["relative_path"])
+    else:
+        raise Problem("submission_removed", "原文件已移除")
+    ancestors = set()
+    while parent:
+        ancestors.add(parent.casefold())
+        parent = _parent_relative(parent)
+    dirs = [d for d in unit["directories"] if d["relative_path"].casefold() in ancestors]
+    return {**unit, "files": files, "directories": dirs, "targets": targets}
+
+
+def validate_manifest(directory, value, *, fixed_root=False, selection=None, raw_asset_root=None):
     try:
         model = value if isinstance(value, Manifest) else Manifest.model_validate(value)
     except ValidationError as exc:
@@ -39,12 +83,18 @@ def validate_manifest(directory, value, *, fixed_root=False):
             details={"errors": exc.errors(include_input=False, include_context=False)},
         ) from exc
     has_file_set = any(unit.mode == "file_set" for unit in model.upload_units)
+    # 统一入口已解析本机路径。文件集须从调用方给出的路径查联接，再与解析结果比对。
+    source = directory
     if has_file_set:
-        reject_reparse_root(directory)
-    root = str(root_path(directory))
-    if fixed_root and root != directory:
+        source = raw_asset_root or directory
+        reject_reparse_root(source)
+    root = root_path(source)
+    if fixed_root and str(root) != directory:
         raise Problem("invalid_path", "已校验的素材根目录位置已改变")
     manifest = model.normalized()
+    full = manifest
+    if selection:
+        manifest = {**manifest, "upload_units": [_selected_unit(manifest, selection)]}
 
     # 识别哪些素材被 file_set 引用，对 file_set 引用强制拒绝符号链接、目录联接与重解析点
     file_set_asset_ids = {
@@ -56,26 +106,20 @@ def validate_manifest(directory, value, *, fixed_root=False):
     assets = {}
     for role, group in manifest["assets"].items():
         for item in group:
-            reject_reparse = role == "files" or item["id"] in file_set_asset_ids
-            assets[item["id"]] = {
-                **item,
-                "role": role,
-                **asset_info(
-                    root,
-                    item["path"],
-                    fixed_root=fixed_root,
-                    reject_reparse=reject_reparse,
-                ),
-            }
+            if selection and item["id"] not in file_set_asset_ids:
+                continue
+            if role == "files" or item["id"] in file_set_asset_ids:
+                info = asset_info_at(root, item["path"])
+            else:
+                info = asset_info(root, item["path"], fixed_root=fixed_root)
+            assets[item["id"]] = {**item, "role": role, **info}
 
     expanded = []
     expanded_directories = []
     fields = ("title", "description", "tags", "cover")
     for unit in manifest["upload_units"]:
         if unit["mode"] == "file_set":
-            _expand_file_set_unit(
-                root, fixed_root, manifest, assets, unit, expanded, expanded_directories
-            )
+            _expand_file_set_unit(root, assets, unit, expanded, expanded_directories)
             continue
         sets = [[v] for v in unit["videos"]] if unit["mode"] == "independent" else [unit["videos"]]
         for video_ids in sets:
@@ -144,17 +188,16 @@ def validate_manifest(directory, value, *, fixed_root=False):
                         }
                     )
     return {
-        "directory": root,
+        "directory": str(root),
         "manifest": manifest,
+        **({"full_manifest": full} if selection else {}),
         "assets": assets,
         "expanded": expanded,
         "expanded_directories": expanded_directories,
     }
 
 
-def _expand_file_set_unit(
-    root: str, fixed_root: bool, manifest, assets, unit, expanded, expanded_directories
-):
+def _expand_file_set_unit(root: Path, assets, unit, expanded, expanded_directories):
     # 拒绝同一 file_set 单元内重复引用同一本机源文件（例如既选父目录又选子文件）
     seen_sources = set()
     for entry in unit["files"]:
@@ -170,7 +213,7 @@ def _expand_file_set_unit(
 
     # 校验每个声明的本地目录真实存在、可读、不是普通文件，且路径链不含重解析点
     for directory in unit["directories"]:
-        directory_info(root, directory["relative_path"], fixed_root=fixed_root)
+        directory_info_at(root, directory["relative_path"])
 
     dir_by_path = {
         directory["relative_path"].casefold(): directory["id"] for directory in unit["directories"]

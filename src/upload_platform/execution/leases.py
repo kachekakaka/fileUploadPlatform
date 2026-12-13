@@ -286,6 +286,10 @@ class ExecutionStore:
                 .where(db.attempts.c.id == original["id"])
                 .values(execution=execution, phase="process_recorded")
             )
+        if execution.get("adapter") == "baidu":
+            from upload_platform.execution.job_observer import retain_job
+
+            retain_job(self.database, original["id"])
 
     def permit(self, original):
         with self.database.transaction() as conn:
@@ -588,6 +592,7 @@ class ExecutionStore:
     def recovery_note(self, original, reason):
         with self.database.transaction() as conn:
             task, attempt = self.owned(conn, original, True)
+            self._delay_stalled_recovery(conn, db.attempts, attempt, reason)
             if attempt["error"] != reason:
                 conn.execute(
                     update(db.attempts)
@@ -603,6 +608,19 @@ class ExecutionStore:
                     attempt_id=attempt["id"],
                     at=self.clock(),
                 )
+
+    def _delay_stalled_recovery(self, conn, table, attempt, reason):
+        if (
+            attempt["execution"].get("adapter") == "baidu"
+            and reason == attempt["error"]
+            and not attempt["exit_confirmed"]
+        ):
+            delay = self.config.lease_seconds * 2 ** min(attempt["recovery_generation"] - 1, 3)
+            conn.execute(
+                update(table)
+                .where(table.c.id == attempt["id"])
+                .values(recovery_expires=self.clock() + delay)
+            )
 
     def confirm_exit(self, original, proof, *, recovery=False):
         """Persist an observed exit before losing the live Job handle; retain both slots."""
@@ -1080,6 +1098,10 @@ class ExecutionStore:
                 .where(db.directory_attempts.c.id == original["id"])
                 .values(execution=execution, phase="process_recorded")
             )
+        if execution.get("adapter") == "baidu":
+            from upload_platform.execution.job_observer import retain_job
+
+            retain_job(self.database, original["id"])
 
     def baidu_accepted_directory(self, original, message):
         from upload_platform.adapters.baidu.protocol import verify_identity
@@ -1261,6 +1283,7 @@ class ExecutionStore:
     def recovery_note_directory(self, original, reason):
         with self.database.transaction() as conn:
             op, attempt = self.owned_directory(conn, original, True)
+            self._delay_stalled_recovery(conn, db.directory_attempts, attempt, reason)
             if attempt["error"] != reason:
                 conn.execute(
                     update(db.directory_attempts)

@@ -60,4 +60,8 @@ def upload_control(action, bundle, data, deployment=None):
 
 遇到短暂状态文件占用时命令会自动重试；若返回退出码 1 且 `code: "portable_state_file"`，直接展示 `message` 中的操作、路径、Windows 错误与重试次数（原状态文件不会被破坏），排查占用后沿用同一绑定重试。
 
-完整嵌入页面入口为 `http://127.0.0.1:8765/embed/app/overview?deployment=<工作区保存的部署编号>`，使用 `upload-platform-embed` 第 1 版消息协议。
+## 嵌入面板
+
+MuMu 保留「上传平台」入口即可。默认打开 `http://127.0.0.1:8765/embed/app/overview?deployment=<工作区保存的部署编号>`。在面板主导航的「账号」与「作品」之间点击「网盘上传」，即可在同一 iframe 打开百度草稿页。
+
+如需宿主快捷入口，直接将 iframe 指向 `/embed/app/upload?deployment=<同一部署编号>`，使用上传后台的地址和端口。沿用 `upload-platform-embed` 第 1 版消息协议，无需额外跳转消息。旧版 `/embed/accounts` 等单页入口仍隐藏面板导航。

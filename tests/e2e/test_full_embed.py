@@ -109,7 +109,7 @@ def test_full_embed(tmp_path, work_factory, mumu_parent):
         def check(path, title):
             frame.wait_for_url(base + path + binding, wait_until="commit")
             expect(frame.get_by_role("heading", name=title, exact=True)).to_be_visible()
-            expect(nav.get_by_role("link")).to_have_count(6)
+            expect(nav.get_by_role("link")).to_have_count(7)
             assert page.url == parent and page.frames[1] == frame
 
         def click_detail(kind, identifier):
@@ -121,6 +121,14 @@ def test_full_embed(tmp_path, work_factory, mumu_parent):
         check("tasks/" + task, "任务快照")
         frame.get_by_role("link", name="文件上传平台").click()
         check("overview", "概览")
+
+        upload = nav.get_by_role("link", name="网盘上传", exact=True)
+        expect(upload).to_have_attribute("href", "/embed/app/upload" + binding)
+        upload.click()
+        check("upload", "百度网盘手动上传")
+        frame.goto(frame.url)
+        check("upload", "百度网盘手动上传")
+        expect(frame.get_by_role("button", name="新建草稿")).to_be_visible()
 
         for path, title in (
             ("accounts", "账号"),
@@ -162,9 +170,12 @@ def test_full_embed(tmp_path, work_factory, mumu_parent):
 
         page.evaluate("task => send('open-task', {task_id: task})", task)
         check("tasks/" + task, "任务快照")
+        before_reload = page.evaluate("messages.filter(m => m.type === 'ready').length")
         frame.evaluate("location.reload()")
         check("tasks/" + task, "任务快照")
-        page.wait_for_function("messages.filter(m => m.type === 'ready').length >= 3")
+        page.wait_for_function(
+            "n => messages.filter(m => m.type === 'ready').length > n", arg=before_reload
+        )
 
         frame.get_by_role("button", name="取消任务").click()
         frame.get_by_role("button", name="确认", exact=True).click()

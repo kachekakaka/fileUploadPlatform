@@ -7053,23 +7053,120 @@
       "post": {
         "summary": "Preview",
         "operationId": "preview_api_v1_submissions_preview_post",
+        "parameters": [
+          {
+            "name": "progress",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "传 1 可在本次预览中接收实时进度",
+              "default": false,
+              "title": "Progress"
+            },
+            "description": "传 1 可在本次预览中接收实时进度"
+          },
+          {
+            "name": "X-Upload-Platform-Deployment",
+            "in": "header",
+            "required": false,
+            "description": "预期部署 UUID。与当前数据库不符时返回 409，业务操作不会执行。",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SubmissionPaths"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "默认返回 JSON。progress=1 时按行返回 NDJSON，每行符合下列结构。零到多条 progress 后以一条 result 或 error 结束，缺少结束行表示预览未完成。",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SubmissionPreview"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "phase"
+                      ],
+                      "properties": {
+                        "type": {
+                          "const": "progress"
+                        },
+                        "phase": {
+                          "enum": [
+                            "scan",
+                            "manifest",
+                            "files",
+                            "directories",
+                            "finalize"
+                          ]
+                        },
+                        "found": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "done": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "data"
+                      ],
+                      "properties": {
+                        "type": {
+                          "const": "result"
+                        },
+                        "data": {
+                          "$ref": "#/components/schemas/SubmissionPreview"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status",
+                        "error"
+                      ],
+                      "properties": {
+                        "type": {
+                          "const": "error"
+                        },
+                        "status": {
+                          "type": "integer"
+                        },
+                        "error": {
+                          "$ref": "#/components/schemas/ErrorResponse"
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -7144,19 +7241,7 @@
               }
             }
           }
-        },
-        "parameters": [
-          {
-            "name": "X-Upload-Platform-Deployment",
-            "in": "header",
-            "required": false,
-            "description": "预期部署 UUID。与当前数据库不符时返回 409，业务操作不会执行。",
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ]
+        }
       }
     },
     "/api/v1/submissions": {

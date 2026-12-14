@@ -5,9 +5,13 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+from threading import Event
 
+import httpx
 import pytest
 
+from conftest import live_api
+from upload_platform.application import drafts, manifest
 from helpers.browser_e2e import (
     CHROME_SKIP,
     dashboard_server,
@@ -22,6 +26,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 from test_baidu_real_engine_p2 import MockBaiduFixture  # noqa: E402
+from test_baidu_manual_drafts_and_dashboard_p4 import _baidu_env  # noqa: E402
 
 pytestmark = CHROME_SKIP
 
@@ -220,12 +225,21 @@ def test_dashboard_baidu_qr_login_manual_upload_and_batch_detail_in_chrome(tmp_p
                 writer.goto(original_url)
                 for tab in (page, writer):
                     expect(tab.get_by_role("button", name="定向重提")).to_be_enabled()
+                editor = context.new_page()
+                editor.goto(env.url + "/upload")
+                editor.get_by_label("本机绝对路径").fill(str(user_folder))
+                editor.get_by_role("button", name="加入清单").click()
+                build = editor.get_by_role("button", name="生成私有草稿并预览文件树")
+                expect(build).to_be_enabled()
                 stopped = len(reads)
             with dashboard_server(env, data_dir=tmp_path / "other"):
                 wait_until(
                     lambda: env.http.get("/system/health").json()["deployment_id"] != deployment
                 )
                 assert len(reads) == stopped
+                build.click()
+                expect(editor.get_by_role("alert")).to_contain_text("部署已切换")
+                assert not list((tmp_path / "other" / "drafts").glob("*/upload.yaml"))
                 refresh.click()
                 writer.get_by_role("button", name="定向重提").click()
                 for tab in (page, writer):
@@ -236,3 +250,138 @@ def test_dashboard_baidu_qr_login_manual_upload_and_batch_detail_in_chrome(tmp_p
     finally:
         env.close()
         fixture.close()
+
+
+def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, monkeypatch):
+    playwright = require_browser_prerequisites()
+    expect = playwright.expect
+    cfg, _, service, _ = _baidu_env(tmp_path, clock)
+    folder = tmp_path / "千文件"
+    folder.mkdir()
+    for index in range(1000):
+        (folder / f"f{index:04}").write_bytes(b"x")
+
+    # Hold the actual file operations, not the HTTP response. A buffered implementation
+    # cannot reach the assertions that release these gates.
+    scanned, first, second, works = (Event() for _ in range(4))
+    check_entry = drafts.is_reparse_point
+    read_asset = manifest.asset_info_at
+    reads = 0
+
+    def check(path):
+        if path.name == "f0100":
+            assert scanned.wait(30)
+        return check_entry(path)
+
+    def read(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        gate = {201: first, 601: second, 1501: works}.get(reads)
+        if gate:
+            assert gate.wait(30)
+        return read_asset(*args, **kwargs)
+
+    monkeypatch.setattr(drafts, "is_reparse_point", check)
+    monkeypatch.setattr(manifest, "asset_info_at", read)
+    with live_api(service) as origin, launch_chrome(playwright) as browser:
+        page = browser.new_page()
+        page.clock.install()
+        page.goto(origin + "/upload")
+        page.get_by_label("本机绝对路径").fill(str(folder))
+        page.get_by_role("button", name="加入清单").click()
+        confirm = page.get_by_role("button", name="确认冻结清单并提交上传")
+        stop = page.get_by_role("button", name="停止等待")
+        try:
+            page.get_by_role("button", name="生成私有草稿并预览文件树").click()
+            expect(page.get_by_text("已发现 1000 项，已初检 100 项")).to_be_visible(timeout=15000)
+            scanned.set()
+            expect(page.get_by_text("已完成 200 / 1000")).to_be_visible(timeout=15000)
+            expect(confirm).to_have_count(0)
+            assert httpx.get(origin + "/api/v1/system/health", trust_env=False).is_success
+            page.clock.fast_forward(12_000)
+            first.set()
+            expect(page.get_by_text("已完成 600 / 1000")).to_be_visible(timeout=15000)
+            page.clock.fast_forward(12_000)
+            expect(stop).to_have_count(0)
+            page.clock.fast_forward(9_000)
+            expect(stop).to_be_visible()
+            second.set()
+            expect(page.get_by_text("/备份/千文件/f0999", exact=True)).to_be_visible(timeout=30000)
+            expect(stop).to_have_count(0)
+            expect(confirm).to_be_enabled()
+            expect(page.locator("details tbody tr")).to_have_count(1001)
+            assert reads == 1000
+            (path,) = (cfg.data_dir / "drafts").glob("*/upload.yaml")
+            page.goto(origin + "/works")
+            page.get_by_role("button", name="登记本机作品").click()
+            page.get_by_label("素材根目录").fill(str(tmp_path))
+            page.get_by_label("配置路径", exact=False).fill(str(path))
+            page.get_by_role("button", name="预览配置").click()
+            submit = page.get_by_role("button", name="提交上传任务")
+            expect(page.get_by_text("已完成 500 / 1000")).to_be_visible(timeout=20000)
+            expect(submit).to_have_count(0)
+            works.set()
+            expect(submit).to_be_enabled(timeout=25000)
+            expect(page.get_by_text("1000 个文件 · 1 个显式目录")).to_be_visible()
+            assert reads == 2000
+            assert not httpx.get(origin + "/api/v1/tasks", trust_env=False).json()["items"]
+        finally:
+            for gate in (scanned, first, second, works):
+                gate.set()
+
+
+def test_new_draft_preserves_unaccepted_submission_and_binding(tmp_path, clock):
+    playwright = require_browser_prerequisites()
+    expect = playwright.expect
+    cfg, _, service, _ = _baidu_env(tmp_path, clock)
+    source = tmp_path / "原件.txt"
+    source.write_bytes(b"x")
+    with live_api(service) as origin, launch_chrome(playwright) as browser:
+        page = browser.new_page()
+        page.goto(origin + "/upload")
+        page.get_by_label("本机绝对路径").fill(str(source))
+        page.get_by_role("button", name="加入清单").click()
+        build = page.get_by_role("button", name="生成私有草稿并预览文件树")
+        confirm = page.get_by_role("button", name="确认冻结清单并提交上传")
+        deployment = httpx.get(origin + "/api/v1/system/health", trust_env=False).json()[
+            "deployment_id"
+        ]
+        header = "x-upload-platform-deployment"
+        pattern = "**/dashboard/baidu-drafts/preview?progress=1"
+        attempts = []
+        page.on(
+            "request", lambda r: attempts.append(r) if "baidu-drafts/preview" in r.url else None
+        )
+        page.route(
+            pattern, lambda r: r.fulfill(status=403, json={"code": "forbidden_source"}), times=1
+        )
+        build.click()
+        expect(confirm).to_be_enabled()
+        assert [r.headers[header] for r in attempts] == [deployment, deployment]
+        (original,) = (cfg.data_dir / "drafts").glob("*/upload.yaml")
+        content = original.read_bytes()
+        submit = "**/api/v1/submissions"
+        page.route(submit, lambda r: r.abort("connectionreset"), times=1)
+        with page.expect_request(submit) as sent:
+            confirm.click()
+        replay = page.get_by_role("button", name="按原请求重放")
+        expect(replay).to_be_enabled()
+        expect(confirm).to_have_count(0)
+        page.get_by_label("网盘目标父目录").fill("/新目录")
+        build.click()
+        expect(page.get_by_text("/新目录/原件.txt", exact=True)).to_be_visible()
+        assert attempts[-1].post_data_json["draft_id"] is None
+        assert original.read_bytes() == content
+        assert len(list((cfg.data_dir / "drafts").glob("*/upload.yaml"))) == 2
+        with page.expect_response(submit) as accepted:
+            replay.click()
+        assert accepted.value.status == 201
+        request = accepted.value.request
+        assert request.headers["idempotency-key"] == sent.value.headers["idempotency-key"]
+        assert request.post_data == sent.value.post_data
+        expect(replay).to_have_count(0)
+        expect(confirm).to_be_enabled()
+        expect(page.get_by_text("/新目录/原件.txt", exact=True)).to_be_visible()
+        batch = accepted.value.json()["batch_id"]
+        data = httpx.get(origin + "/api/v1/batches/" + batch, trust_env=False).json()
+        assert data["tasks"][0]["snapshot"]["remote_path"] == "/备份/原件.txt"

@@ -163,18 +163,22 @@ class UnifiedSubmissions:
         self.lock = Lock()
         self.previews = OrderedDict()
 
-    def _prepare_work(self, paths, root, manifest, *, for_registration=False):
+    def _prepare_work(self, paths, root, manifest, *, for_registration=False, progress=None):
         prepared = self.service.prepare_work(
-            root, manifest, fixed_root=True, raw_asset_root=paths.asset_root
+            root, manifest, fixed_root=True, raw_asset_root=paths.asset_root, progress=progress
         )
         has_targets = bool(prepared["expanded"] or prepared.get("expanded_directories"))
         if not for_registration and not has_targets:
             raise Problem("no_targets", "没有启用的上传目标")
         return prepared
 
-    def prepare(self, paths, expected=None, *, for_registration=False):
+    def prepare(self, paths, expected=None, *, for_registration=False, progress=None):
+        if progress:
+            progress("manifest")
         manifest, root, revision = read_submission_manifest(paths, expected)
-        prepared = self._prepare_work(paths, root, manifest, for_registration=for_registration)
+        prepared = self._prepare_work(
+            paths, root, manifest, for_registration=for_registration, progress=progress
+        )
         return {
             **prepared,
             "manifest_path": paths.manifest_path,
@@ -195,20 +199,20 @@ class UnifiedSubmissions:
             "expires_at": utc(expires),
         }
 
-    def preview_draft(self, paths, manifest, written_bytes):
+    def preview_draft(self, paths, manifest, written_bytes, *, progress=None):
         """仅供生成私有草稿的本次调用使用，提交和外部清单始终重新解析。"""
         content, root, revision = _read_submission_bytes(paths)
         if content != written_bytes:
             raise Problem("version_conflict", "草稿已变化，请重新预览", 409)
-        prepared = self._prepare_work(paths, root, manifest)
+        prepared = self._prepare_work(paths, root, manifest, progress=progress)
         return (
             self._issue_preview(paths, revision),
             prepared["expanded"],
             prepared["expanded_directories"],
         )
 
-    def preview(self, paths, *, for_registration=False):
-        prepared = self.prepare(paths, for_registration=for_registration)
+    def preview(self, paths, *, for_registration=False, progress=None):
+        prepared = self.prepare(paths, for_registration=for_registration, progress=progress)
         response = {
             **self._issue_preview(paths, prepared["config_version"]),
             "work_id": prepared["manifest"]["work"]["id"],

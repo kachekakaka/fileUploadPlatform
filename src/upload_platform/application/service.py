@@ -221,7 +221,14 @@ class Service:
         return status, response
 
     def prepare_work(
-        self, directory, manifest, *, fixed_root=False, selection=None, raw_asset_root=None
+        self,
+        directory,
+        manifest,
+        *,
+        fixed_root=False,
+        selection=None,
+        raw_asset_root=None,
+        progress=None,
     ):
         prepared = validate_manifest(
             directory,
@@ -229,7 +236,10 @@ class Service:
             fixed_root=fixed_root,
             selection=selection,
             raw_asset_root=raw_asset_root,
+            progress=progress,
         )
+        if progress:
+            progress("finalize")
         with self.database.read() as conn:
             accounts = db.many(conn, select(db.accounts))
         for unit in prepared["manifest"]["upload_units"]:

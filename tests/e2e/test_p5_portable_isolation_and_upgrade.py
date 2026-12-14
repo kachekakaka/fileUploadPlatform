@@ -174,6 +174,7 @@ def _run_control(
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     assert not completed.stderr, completed.stderr
+    assert len(completed.stdout.splitlines()) == 1
     payload = json.loads(completed.stdout)
     assert completed.returncode == expected_code, (completed.returncode, payload)
     assert payload["ok"] == (expected_code == 0) and payload["version"] == 1
@@ -895,7 +896,10 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
     url_a = f"http://127.0.0.1:{port_a}"
     wrong_url = f"http://127.0.0.1:{wrong_port}"
 
-    # 非法 profile 和非法端口均返回退出码 2，且绝不向 MuMu/control.log 写日志！
+    home_b = local_appdata / "fileUploadPlatform" / "MuMu"
+    home_a = local_appdata / "fileUploadPlatform" / "dev-a"
+    log_b, log_a = home_b / "control.log", home_a / "control.log"
+    # 配置名无效时不选日志。有效配置下的端口和部署编号错误留在本配置。
     for bad_profile in ("../escape", "CON", "dev."):
         bad = _run_control(
             bundle_a,
@@ -908,6 +912,7 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
         )
         assert bad["code"] == "invalid_arguments"
         assert bad["control_log"] is None
+    assert not home_b.parent.exists()
     bad_port = _run_control(
         bundle_a,
         "start",
@@ -918,7 +923,20 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
         expected_code=2,
     )
     assert bad_port["code"] == "invalid_arguments"
-    assert not (local_appdata / "fileUploadPlatform" / "MuMu" / "control.log").exists()
+    assert bad_port["control_log"] == str(log_a) and not home_b.exists()
+    for profile, bundle, data, log, other in (
+        (None, bundle_b, data_b, log_b, log_a),
+        ("dev-a", bundle_a, data_a, log_a, log_b),
+    ):
+        original = other.read_bytes()
+        offset = log.stat().st_size if log.exists() else 0
+        missing = _run_control(
+            bundle, "stop", data, local_appdata=local_appdata, profile=profile, expected_code=2
+        )
+        assert missing["code"] == "invalid_arguments" and missing["control_log"] == str(log)
+        entry = json.loads(log.read_bytes()[offset:])
+        assert {key: entry[key] for key in missing} == missing
+        assert other.read_bytes() == original
 
     try:
         # 省略 --profile 默认使用 MuMu home，验证默认路径与 dev-a 并存隔离
@@ -951,9 +969,7 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
         dep_a = started_a["deployment_id"]
         assert dep_a != dep_b
 
-        home_b = local_appdata / "fileUploadPlatform" / "MuMu"
-        home_a = local_appdata / "fileUploadPlatform" / "dev-a"
-        assert (home_b / "control.log").is_file() and (home_a / "control.log").is_file()
+        assert started_b["control_log"] == str(log_b) and started_a["control_log"] == str(log_a)
         assert (data_b / "baidu-private").is_dir() and (data_a / "baidu-private").is_dir()
 
         mgr_b = Portable(bundle_b, home_b, api_url=url_b)
@@ -1074,6 +1090,13 @@ def test_ab_simultaneous_profile_isolation_and_bundle_swap_with_real_baidu_engin
             )["status"]
             == "stopped"
         )
+        for log, dep in ((log_b, dep_b), (log_a, dep_a)):
+            entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            assert all(item["control_log"] == str(log) for item in entries)
+            assert [(item["status"], item["deployment_id"]) for item in entries if item["ok"]] == [
+                ("started", dep),
+                ("stopped", dep),
+            ] * (2 if log == log_a else 1)
     finally:
         _cleanup_isolated_profiles(local_appdata)
 

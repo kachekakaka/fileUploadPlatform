@@ -60,8 +60,8 @@ export async function batchProgress(id: string, signal: AbortSignal, deployment?
   return { data, deployment: bound }
 }
 
-export function get<T>(path: string) {
-  return request<T>(path)
+export function get<T>(path: string, signal?: AbortSignal) {
+  return request<T>(path, { signal })
 }
 
 function session() {
@@ -71,15 +71,19 @@ function session() {
   return csrf
 }
 
-export async function manage<T>(
+export async function managedResponse(
   path: string, body: object, method = 'POST', key: string = crypto.randomUUID(), deployment?: string,
+  signal?: AbortSignal,
 ) {
+  const payload = JSON.stringify(body)
   for (let attempt = 0; ; attempt++) {
     const token = await session()
+    signal?.throwIfAborted()
     try {
-      return await request<T>(path, {
+      return await send(path, {
         method,
-        body: JSON.stringify(body),
+        signal,
+        body: payload,
         headers: {
           'Content-Type': 'application/json',
           'Idempotency-Key': key,
@@ -88,10 +92,16 @@ export async function manage<T>(
         },
       })
     } catch (error) {
-      if (attempt || !(error instanceof ApiError) || error.status !== 403) throw error
+      if (signal?.aborted || attempt || !(error instanceof ApiError) || error.status !== 403) throw error
       csrf = undefined
     }
   }
+}
+
+export async function manage<T>(
+  path: string, body: object, method = 'POST', key?: string, deployment?: string,
+): Promise<T> {
+  return (await managedResponse(path, body, method, key, deployment)).json()
 }
 
 export function replaySubmission<T>(body: string, key: string, deployment: string) {

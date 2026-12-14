@@ -73,7 +73,9 @@ def _selected_unit(manifest, selection):
     return {**unit, "files": files, "directories": dirs, "targets": targets}
 
 
-def validate_manifest(directory, value, *, fixed_root=False, selection=None, raw_asset_root=None):
+def validate_manifest(
+    directory, value, *, fixed_root=False, selection=None, raw_asset_root=None, progress=None
+):
     try:
         model = value if isinstance(value, Manifest) else Manifest.model_validate(value)
     except ValidationError as exc:
@@ -104,6 +106,12 @@ def validate_manifest(directory, value, *, fixed_root=False, selection=None, raw
         for entry in unit["files"]
     }
     assets = {}
+    if progress:
+        total = (
+            sum(map(len, manifest["assets"].values())) if not selection else len(file_set_asset_ids)
+        )
+        if total:
+            progress("files", done=0, total=total)
     for role, group in manifest["assets"].items():
         for item in group:
             if selection and item["id"] not in file_set_asset_ids:
@@ -113,13 +121,18 @@ def validate_manifest(directory, value, *, fixed_root=False, selection=None, raw
             else:
                 info = asset_info(root, item["path"], fixed_root=fixed_root)
             assets[item["id"]] = {**item, "role": role, **info}
+            if progress:
+                progress("files", done=len(assets), total=total)
 
     expanded = []
     expanded_directories = []
     fields = ("title", "description", "tags", "cover")
+    checked_dirs = 0
     for unit in manifest["upload_units"]:
         if unit["mode"] == "file_set":
-            _expand_file_set_unit(root, assets, unit, expanded, expanded_directories)
+            checked_dirs = _expand_file_set_unit(
+                root, assets, unit, expanded, expanded_directories, checked_dirs, progress
+            )
             continue
         sets = [[v] for v in unit["videos"]] if unit["mode"] == "independent" else [unit["videos"]]
         for video_ids in sets:
@@ -197,7 +210,9 @@ def validate_manifest(directory, value, *, fixed_root=False, selection=None, raw
     }
 
 
-def _expand_file_set_unit(root: Path, assets, unit, expanded, expanded_directories):
+def _expand_file_set_unit(
+    root: Path, assets, unit, expanded, expanded_directories, checked_dirs, progress
+):
     # 拒绝同一 file_set 单元内重复引用同一本机源文件（例如既选父目录又选子文件）
     seen_sources = set()
     for entry in unit["files"]:
@@ -212,8 +227,13 @@ def _expand_file_set_unit(root: Path, assets, unit, expanded, expanded_directori
         seen_sources.add(source_key)
 
     # 校验每个声明的本地目录真实存在、可读、不是普通文件，且路径链不含重解析点
+    if progress and unit["directories"] and not checked_dirs:
+        progress("directories", done=0)
     for directory in unit["directories"]:
         directory_info_at(root, directory["relative_path"])
+        if progress:
+            checked_dirs += 1
+            progress("directories", done=checked_dirs)
 
     dir_by_path = {
         directory["relative_path"].casefold(): directory["id"] for directory in unit["directories"]
@@ -297,3 +317,4 @@ def _expand_file_set_unit(root: Path, assets, unit, expanded, expanded_directori
                     "scope": "file",
                 }
             )
+    return checked_dirs

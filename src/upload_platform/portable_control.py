@@ -41,13 +41,7 @@ def main():
         "control_log": None,
     }
     diagnostic = None
-    explicit_profile = any(
-        arg == "--profile" or arg.startswith("--profile=") for arg in sys.argv[1:]
-    )
     try:
-        if not explicit_profile:
-            default_home = Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform/MuMu"
-            result["control_log"] = str(default_home / "control.log")
         parser = Arguments(add_help=False, allow_abbrev=False)
         parser.add_argument("action", choices=("start", "stop", "upgrade", "rollback"))
         parser.add_argument("--bundle", required=True, type=Path)

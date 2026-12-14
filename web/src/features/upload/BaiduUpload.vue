@@ -2,6 +2,8 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError, get, manage, receipt as fetchReceipt, replaySubmission } from '../../api/client'
+import { previewRequest } from '../../api/preview'
+import { usePreview } from '../../shared/usePreview'
 import type {
   Account,
   BatchSummary,
@@ -50,7 +52,7 @@ const browserError = ref('')
 // 草稿、预览与持久化原请求状态（私有目录保存，不向原文件夹写入 upload.yaml）
 const draftId = ref<string | null>(null)
 const preview = ref<DraftPreviewResponse | null>(null)
-const previewBusy = ref(false)
+const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview(true)
 const pickerBusy = ref(false)
 const submitBusy = ref(false)
 const pending = ref<PendingSubmission>()
@@ -70,7 +72,7 @@ watch(accountId, nextId => {
   browserOpen.value = false
   browserItems.value = []
   browserError.value = ''
-  preview.value = null
+  invalidatePreview()
 })
 
 watch(
@@ -81,7 +83,11 @@ watch(
 )
 
 function invalidatePreview() {
-  if (submitBusy.value) return
+  if (previewBusy.value) {
+    // 已中止的请求可能还在保存旧清单。
+    cancelPreview()
+    draftId.value = null
+  }
   preview.value = null
 }
 
@@ -120,11 +126,11 @@ function removePath(index: number) {
 
 function resetDraft() {
   if (submitBusy.value) return
+  invalidatePreview()
   draftId.value = null
   selectedPaths.value = []
   title.value = ''
   keepTopDirectory.value = true
-  preview.value = null
   submittedReceipt.value = null
   error.value = ''
 }
@@ -188,7 +194,9 @@ function chooseRemoteDir(dir: string) {
   invalidatePreview()
 }
 
-async function buildPreview() {
+function buildPreview() {
+  if (previewBusy.value || submitBusy.value || !deploymentId.value) return
+  invalidatePreview()
   error.value = ''
   if (!accountId.value) {
     error.value = '请先选择可用的百度网盘账号。'
@@ -198,23 +206,43 @@ async function buildPreview() {
     error.value = '请先选择或输入至少一个本机文件或文件夹路径。'
     return
   }
-  previewBusy.value = true
   submittedReceipt.value = null
+  const body = {
+    draft_id: draftId.value,
+    title: title.value.trim() || null,
+    account_id: accountId.value,
+    remote_directory: remoteDirectory.value.trim() || '/',
+    paths: [...selectedPaths.value],
+    keep_top_directory: canToggleTopDir.value ? keepTopDirectory.value : true,
+  }
+  void runPreview(
+    options => previewRequest<DraftPreviewResponse>('/dashboard/baidu-drafts/preview', body, deploymentId.value, options),
+    res => {
+      draftId.value = res.draft_id
+      preview.value = res
+    },
+    failure => {
+      if (!(failure instanceof ApiError) || !failure.status) draftId.value = null
+      error.value = message(failure)
+    },
+  )
+}
+
+function forgetPending(intent: PendingSubmission) {
+  forgetSubmission(intent, BAIDU_PENDING_PREFIX)
+  pending.value = restoreSubmission(intent.deployment, BAIDU_PENDING_PREFIX)
+}
+
+function savePending(data: DraftPreviewResponse) {
   try {
-    const res = await manage<DraftPreviewResponse>('/dashboard/baidu-drafts/preview', {
-      draft_id: draftId.value,
-      title: title.value.trim() || null,
-      account_id: accountId.value,
-      remote_directory: remoteDirectory.value.trim() || '/',
-      paths: selectedPaths.value,
-      keep_top_directory: canToggleTopDir.value ? keepTopDirectory.value : true,
-    })
-    draftId.value = res.draft_id
-    preview.value = res
-  } catch (failure) {
-    error.value = message(failure)
-  } finally {
-    previewBusy.value = false
+    const intent = saveSubmission(
+      data, deploymentId.value, { application: 'dashboard_manual', kind: 'baidu_file_set' },
+      BAIDU_PENDING_PREFIX,
+    )
+    pending.value = intent
+    return intent
+  } catch {
+    error.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
   }
 }
 
@@ -225,9 +253,13 @@ async function finishAccepted(
   snapRemoteDir?: string,
   snapRecents?: string[],
 ) {
-  forgetSubmission(intent, BAIDU_PENDING_PREFIX)
-  pending.value = undefined
+  forgetPending(intent)
   submittedReceipt.value = accepted
+  if (!snapAccountId && (previewBusy.value || draftId.value)) {
+    // 查回或重放的是旧请求，保留用户后来生成的草稿。
+    await loadRecentBatches()
+    return
+  }
   // 提交成功后清空 draftId，避免后续编辑误复用已提交草稿
   draftId.value = null
   preview.value = null
@@ -250,20 +282,15 @@ async function finishAccepted(
 }
 
 async function confirmSubmit() {
-  if (!preview.value || submitBusy.value || !deploymentId.value) return
-  submitBusy.value = true
+  if (!preview.value || previewBusy.value || submitBusy.value || !deploymentId.value) return
   error.value = ''
   const snapPreview = preview.value
   const snapAccountId = accountId.value
   const snapRemoteDir = snapPreview.remote_directory
   const snapRecents = [...recentDirs.value]
-  const intent = saveSubmission(
-    snapPreview,
-    deploymentId.value,
-    { application: 'dashboard_manual', kind: 'baidu_file_set' },
-    BAIDU_PENDING_PREFIX,
-  )
-  pending.value = intent
+  const intent = savePending(snapPreview)
+  if (!intent) return
+  submitBusy.value = true
   try {
     const accepted = await replaySubmission<Receipt>(intent.body, intent.key, intent.deployment)
     if (!matchesReceipt(accepted, intent)) {
@@ -272,12 +299,16 @@ async function confirmSubmit() {
     }
     await finishAccepted(accepted, intent, snapAccountId, snapRemoteDir, snapRecents)
   } catch (failure) {
-    if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
-      forgetSubmission(intent, BAIDU_PENDING_PREFIX)
-      pending.value = undefined
+    if (failure instanceof ApiError && failure.code !== 'binding' && failure.status >= 400 && failure.status < 500) {
+      forgetPending(intent)
     }
     error.value = message(failure)
   } finally {
+    if (pending.value?.key === intent.key) {
+      // 尚未确定是否受理。保留原请求及它依赖的草稿，编辑区另起一份。
+      draftId.value = null
+      preview.value = null
+    }
     submitBusy.value = false
   }
 }
@@ -318,8 +349,7 @@ async function replayPending() {
     await finishAccepted(accepted, intent)
   } catch (failure) {
     if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500 && failure.status !== 409) {
-      forgetSubmission(intent, BAIDU_PENDING_PREFIX)
-      pending.value = undefined
+      forgetPending(intent)
     }
     error.value = message(failure)
   } finally {
@@ -328,8 +358,7 @@ async function replayPending() {
 }
 
 function discardPending() {
-  if (pending.value) forgetSubmission(pending.value, BAIDU_PENDING_PREFIX)
-  pending.value = undefined
+  if (pending.value) forgetPending(pending.value)
 }
 
 async function loadRecentBatches() {
@@ -388,6 +417,12 @@ onMounted(load)
   </section>
 
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+  <p v-if="submittedReceipt?.batch_id" class="notice" role="status">
+    原请求已受理。
+    <RouterLink :to="detailPath('batches', submittedReceipt.batch_id)">
+      查看批次 {{ shortId(submittedReceipt.batch_id) }}
+    </RouterLink>
+  </p>
   <p v-if="baiduPlatform && !baiduPlatform.enabled" class="notice">
     百度网盘引擎尚未就绪（{{ baiduPlatform.reason || '未配置' }}），请先在设置页核对引擎配置。
   </p>
@@ -513,11 +548,13 @@ onMounted(load)
       <ElButton
         type="primary"
         :loading="previewBusy"
-        :disabled="!accountId || !selectedPaths.length || submitBusy"
+        :disabled="!deploymentId || !accountId || !selectedPaths.length || submitBusy"
         @click="buildPreview"
       >
         生成私有草稿并预览文件树
       </ElButton>
+      <span v-if="progressText" role="status" class="muted">{{ progressText }}</span>
+      <ElButton v-if="stalled" @click="invalidatePreview">停止等待</ElButton>
     </div>
   </section>
 
@@ -571,12 +608,6 @@ onMounted(load)
       </ElButton>
       <span class="muted">提交后将冻结为不可变受理批次，单账号并发 1 串行执行</span>
     </div>
-    <p v-if="submittedReceipt?.batch_id" class="notice">
-      已受理批次：
-      <RouterLink :to="detailPath('batches', submittedReceipt.batch_id)">
-        查看批次 {{ shortId(submittedReceipt.batch_id) }}
-      </RouterLink>
-    </p>
   </section>
 
   <section class="panel">

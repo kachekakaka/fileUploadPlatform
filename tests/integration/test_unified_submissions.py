@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Event
 
 import httpx
 from fastapi.testclient import TestClient
@@ -19,6 +20,7 @@ from upload_platform.application.service import Service
 from upload_platform.application.submissions import PREVIEW_TTL, version
 from upload_platform.domain.core import Problem, uid
 from upload_platform.execution.leases import ExecutionStore
+from upload_platform.execution.runtime import Supervisor
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.directory_picker import DirectoryPicker
 
@@ -78,6 +80,84 @@ def dashboard_headers(client):
     browser = {**headers(ORIGIN), "Sec-Fetch-Site": "same-origin"}
     session = client.get("/api/v1/dashboard/session", headers=browser)
     return {**browser, "X-Upload-Platform-CSRF": session.json()["csrf_token"]}
+
+
+def test_optional_progress_keeps_preview_and_registration_contracts(setup, monkeypatch):
+    client, database, _, service, path, media, manifest = setup
+    body = paths(path, media)
+    public = headers(OTHER_SITE)
+    private = dashboard_headers(client)
+
+    def stream(route, auth):
+        response = client.post(route + "?progress=1", json=body, headers=auth)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/x-ndjson"
+        assert response.headers["cache-control"] == "no-store"
+        if route == PREVIEW:
+            assert response.headers["access-control-allow-origin"] == "*"
+        lines = [json.loads(line) for line in response.iter_lines()]
+        assert all(line["type"] == "progress" for line in lines[:-1])
+        last = lines[-1]
+        if last["type"] == "error":
+            assert last["error"]["request_id"] == response.headers["x-request-id"]
+        return last
+
+    for route, auth in [(PREVIEW, public), (DASHBOARD_PREVIEW, private)]:
+        old = client.post(route, json=body, headers=auth).json()
+        end = stream(route, auth)
+        assert end["type"] == "result"
+        assert end["data"].pop("preview_id") != old.pop("preview_id")
+        assert end["data"] == old
+        assert "account_id" not in json.dumps(old["manifest"])
+    assert (
+        client.post(DASHBOARD_PREVIEW + "?progress=1", json=body, headers=public).status_code == 403
+    )
+    assert client.post(PREVIEW + "?progress=1", json={}).status_code == 422
+    manifest["upload_units"][0]["targets"][0]["enabled"] = False
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    rejected = stream(PREVIEW, public)
+    assert (rejected["status"], rejected["error"]["code"]) == (422, "no_targets")
+    assert not stream(DASHBOARD_PREVIEW, private)["data"]["has_enabled_targets"]
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(service, "prepare_work", unavailable)
+    failed = stream(PREVIEW, public)
+    assert failed["status"] == 503 and failed["error"]["code"] == "internal_error"
+    assert "private detail" not in str(failed)
+    assert counts(database) == [0, 0, 0]
+
+
+def test_live_preview_does_not_block_an_accepted_task(
+    service, submit_work, work_factory, monkeypatch
+):
+    _, _, tasks = submit_work()
+    directory, _ = work_factory()
+    release = Event()
+    prepare = service.prepare_work
+
+    def pause(*args, **kwargs):
+        if kwargs.get("progress"):
+            assert release.wait(20)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(service, "prepare_work", pause)
+    with live_api(service) as origin, httpx.Client(base_url=origin, trust_env=False) as client:
+        body = paths(directory / "upload.yaml", directory)
+        with client.stream("POST", PREVIEW + "?progress=1", json=body) as response:
+            try:
+                lines = response.iter_lines()
+                assert json.loads(next(lines)) == {"type": "progress", "phase": "manifest"}
+                store = ExecutionStore(service.database, clock=service.clock)
+                store.register()
+                Supervisor(store).execute(store.claim())
+                task = client.get("/api/v1/tasks/" + tasks[0]["task_id"]).json()
+                assert task["status"] == "SUCCEEDED"
+            finally:
+                release.set()
+            assert json.loads(list(lines)[-1])["type"] == "result"
+        assert counts(service.database)[:2] == [1, 1]
 
 
 def test_public_submission_with_manually_disabled_fake_account(service, database, work_factory):

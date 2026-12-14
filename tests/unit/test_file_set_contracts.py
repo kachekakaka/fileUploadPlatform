@@ -147,11 +147,14 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
     resolve = Path.resolve
     fstat = os.fstat
     roots = []
+    resolved_files = []
     inspected = []
 
     def counted_resolve(path, *args, **kwargs):
         if path == root:
             roots.append(path)
+        elif path.suffix in (".txt", ".mp4"):
+            resolved_files.append(path)
         return resolve(path, *args, **kwargs)
 
     def counted_fstat(fd):
@@ -184,6 +187,8 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
 
     prepared = validate_manifest(str(root), manifest)
     assert roots == [root]  # 3 个文件和 3 个目录共用一次根解析
+    if sys.platform == "win32":
+        assert not resolved_files  # 直接从可读句柄核对最终路径
     assert inspected == [len(b"hello baidu"), len(b"fake-video-bytes"), 0]
     assert prepared["directory"] == str(root)
     assert prepared["manifest"]["version"] == 2
@@ -212,6 +217,34 @@ def test_v2_file_set_manifest_expands_files_zero_byte_empty_dirs_without_reading
         ("dir_empty", "/备份/项目A/空目录", "dir_root"),
         ("dir_videos", "/备份/项目A/视频", "dir_root"),
     ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows handle path verification")
+def test_file_set_checks_leaf_and_actual_opened_file(tmp_path, monkeypatch):
+    from upload_platform.infrastructure import files
+
+    root = tmp_path / "media"
+    root.mkdir()
+    (root / "folder").mkdir()
+    (root / "clip.mp4").write_bytes(b"inside")
+    outside = tmp_path / "clip.mp4"
+    outside.write_bytes(b"outside")
+    opened = []
+
+    def redirected(path, mode):
+        # 模拟路径检查后打开了根外文件，实际句柄仍须拒绝并关闭。
+        handle = outside.open(mode)
+        opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(files, "open", redirected, raising=False)
+    with pytest.raises(Problem) as directory:
+        files.asset_info_at(root, "folder")
+    assert directory.value.code == "invalid_path" and not opened
+    with pytest.raises(Problem) as escaped:
+        files.asset_info_at(root, "clip.mp4")
+    assert escaped.value.code == "invalid_path"
+    assert len(opened) == 1 and opened[0].closed
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")

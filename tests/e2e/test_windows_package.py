@@ -459,6 +459,8 @@ def _record_sample_via_scheduler(ledger, target_id, root, room_id, colors, paint
         def start(self):
             recorded_job["id"] = self.spec.job_id
             self._alive = True
+            self._emit("worker_started", now, pid=self.proc.pid, vmindex=self.spec.vmindex)
+            self._emit("instance_lock", now, vmindex=self.spec.vmindex, result="acquired")
             capture_dir = self.spec.output_dir / self._run_id / f"capture_{1:032x}"
             capture_dir.mkdir(parents=True)
             write_json(

@@ -6,10 +6,11 @@ from secrets import compare_digest, token_urlsafe
 from time import monotonic
 from uuid import UUID
 
-from fastapi import Header
+from fastapi import Header, Query
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from upload_platform.api.preview import preview_responses, stream_preview
 from upload_platform.application.contracts import Empty
 from upload_platform.application.drafts import (
     BaiduUploadDrafts,
@@ -203,9 +204,13 @@ def attach_web(app, config, dashboard, submissions):
         response_model=DraftPreviewResponse,
         include_in_schema=False,
     )
-    def preview_baidu_draft(body: DraftBuildRequest, request: Request):
+    def preview_baidu_draft(body: DraftBuildRequest, request: Request, progress: bool = False):
         if not request.state.dashboard:
             raise Problem("forbidden_source", "草稿预览入口只接收面板请求", 403)
+        if progress:
+            return stream_preview(
+                request, drafts.build_and_preview, body, DraftPreviewResponse, exclude_unset=False
+            )
         return drafts.build_and_preview(body)
 
     @app.post(
@@ -214,9 +219,13 @@ def attach_web(app, config, dashboard, submissions):
         response_model_exclude_unset=True,
         include_in_schema=False,
     )
-    def preview_work(body: SubmissionPaths, request: Request):
+    def preview_work(body: SubmissionPaths, request: Request, progress: bool = False):
         if not request.state.dashboard:
             raise Problem("forbidden_source", "此作品预览入口只接收面板请求", 403)
+        if progress:
+            return stream_preview(
+                request, submissions.preview, body, WorkPreview, for_registration=True
+            )
         return submissions.preview(body, for_registration=True)
 
     @app.post(
@@ -235,8 +244,19 @@ def attach_web(app, config, dashboard, submissions):
         _, value = submissions.register(key(request, idempotency_key), body)
         return value
 
-    @app.post(PREVIEW, response_model=SubmissionPreview, response_model_exclude_unset=True)
-    def preview(body: SubmissionPaths):
+    @app.post(
+        PREVIEW,
+        response_model=SubmissionPreview,
+        response_model_exclude_unset=True,
+        responses=preview_responses(),
+    )
+    def preview(
+        body: SubmissionPaths,
+        request: Request,
+        progress: bool = Query(False, description="传 1 可在本次预览中接收实时进度"),
+    ):
+        if progress:
+            return stream_preview(request, submissions.preview, body, SubmissionPreview)
         return submissions.preview(body)
 
     @app.post(

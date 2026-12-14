@@ -46,6 +46,7 @@ from upload_platform.application.dashboard import (
 )
 from upload_platform.application.submissions import UnifiedSubmissions
 from upload_platform.api import web
+from upload_platform.api.errors import error_body, public_problem
 from upload_platform.application.remote_queries import RemoteQueries
 from upload_platform.application.login_sessions import (
     LoginSessions,
@@ -111,12 +112,7 @@ def create_app(config=None, database=None, service=None):
 
     def error(request, problem):
         return JSONResponse(
-            {
-                "code": problem.code,
-                "message": problem.message,
-                "request_id": getattr(request.state, "request_id", uid()),
-                "details": problem.details,
-            },
+            error_body(problem, getattr(request.state, "request_id", None) or uid()),
             status_code=problem.status,
             headers={"Cache-Control": "no-store"}
             if request.url.path.startswith("/api/v1/account-login-sessions")
@@ -205,8 +201,11 @@ def create_app(config=None, database=None, service=None):
         return response
 
     @app.exception_handler(Problem)
+    @app.exception_handler(SQLAlchemyError)
+    @app.exception_handler(ValidationError)
+    @app.exception_handler(Exception)
     async def problem_handler(request, exc):
-        return error(request, exc)
+        return error(request, public_problem(exc))
 
     @app.exception_handler(HTTPException)
     async def http_handler(request, exc):
@@ -227,28 +226,6 @@ def create_app(config=None, database=None, service=None):
         return error(
             request, Problem("invalid_request", "请求不符合契约", status, {"errors": details})
         )
-
-    @app.exception_handler(SQLAlchemyError)
-    async def database_handler(request, exc):
-        return error(
-            request, Problem("service_unavailable", "数据库暂不可用，请使用原请求重试", 503)
-        )
-
-    @app.exception_handler(ValidationError)
-    async def model_handler(request, exc):
-        return error(
-            request,
-            Problem(
-                "invalid_request",
-                "配置或描述不符合契约",
-                422,
-                {"errors": exc.errors(include_input=False, include_context=False)},
-            ),
-        )
-
-    @app.exception_handler(Exception)
-    async def unexpected_handler(request, exc):
-        return error(request, Problem("internal_error", "服务处理失败，请保留请求标识后重试", 503))
 
     def key(request):
         return request.headers.get("idempotency-key")

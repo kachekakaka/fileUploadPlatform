@@ -402,6 +402,71 @@ def test_submit_cannot_follow_replaced_draft_root(tmp_path, clock):
         database.close()
 
 
+def test_directory_only_stream_reuses_draft_and_matches_json(tmp_path, clock):
+    cfg, database, service, account = _baidu_env(tmp_path, clock)
+    folder = tmp_path / "纯目录"
+    (folder / "空子目录").mkdir(parents=True)
+    route = "/api/v1/dashboard/baidu-drafts/preview"
+    body = {"account_id": account, "remote_directory": "/备份", "paths": [str(folder)]}
+    with TestClient(create_app(cfg, database, service), base_url=cfg.api_url) as client:
+        _, headers = _dash_headers(client, cfg.api_url)
+        old = client.post(route, json=body, headers=headers).json()
+        body["draft_id"] = old["draft_id"]
+        streamed = client.post(route + "?progress=1", json=body, headers=headers)
+        lines = [json.loads(line) for line in streamed.iter_lines()]
+        assert all(item["phase"] != "files" for item in lines[:-1])
+        assert lines[-1]["type"] == "result"
+        current = lines[-1]["data"]
+        assert current.pop("preview_id") != old.pop("preview_id")
+        assert current == old and current["summary"]["empty_directory_count"] == 1
+
+
+def test_draft_scan_progress_and_early_limit(tmp_path, clock, monkeypatch):
+    cfg, database, service, account = _baidu_env(tmp_path, clock)
+    try:
+        folder = tmp_path / "选区"
+        (folder / "空子目录").mkdir(parents=True)
+        (folder / "素材.txt").write_bytes(b"content")
+        request = drafts.DraftBuildRequest(
+            account_id=account, remote_directory="/", paths=[str(folder)]
+        )
+        manual = drafts.BaiduUploadDrafts(service, submissions.UnifiedSubmissions(service))
+        monkeypatch.setattr(drafts, "MAX_DRAFT_ENTRIES", 3)
+        updates = []
+        result = manual.build_and_preview(
+            request, progress=lambda phase, **counts: updates.append((phase, counts))
+        )
+        assert result.summary.directory_count == 2 and result.summary.file_count == 1
+        assert [counts for phase, counts in updates if phase == "scan"] == [
+            {"found": 1, "done": 0},
+            {"found": 2, "done": 0},
+            {"found": 2, "done": 1},
+            {"found": 2, "done": 2},
+        ]
+        assert ("files", {"done": 1, "total": 1}) in updates
+        assert ("directories", {"done": 2}) in updates
+        (folder / "多一项.txt").touch()
+        updates.clear()
+        with pytest.raises(Problem) as error:
+            manual.build_and_preview(
+                request, progress=lambda phase, **counts: updates.append((phase, counts))
+            )
+        assert error.value.code == "draft_too_large"
+        assert all(phase == "scan" and not counts["done"] for phase, counts in updates)
+        assert len(list((cfg.data_dir / "drafts").iterdir())) == 1
+        request.paths = [str(folder / "素材.txt"), str(folder / "多一项.txt")]
+        updates.clear()
+        manual.build_and_preview(
+            request, progress=lambda phase, **counts: updates.append((phase, counts))
+        )
+        assert updates[:2] == [
+            ("scan", {"found": 2, "done": 1}),
+            ("scan", {"found": 2, "done": 2}),
+        ]
+    finally:
+        database.close()
+
+
 def test_replaced_and_oversized_draft_cannot_issue_preview(tmp_path, clock, monkeypatch):
     _, database, service, account = _baidu_env(tmp_path, clock)
     try:

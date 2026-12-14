@@ -1,12 +1,15 @@
 """Dashboard 作品草稿登记、丢回执恢复与跨工作区部署隔离端到端测试。"""
 
 from contextlib import ExitStack, contextmanager
+import json
 import os
+from threading import Event
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
 
-from conftest import save_manifest
+from conftest import live_api, save_manifest
 from helpers.browser_e2e import (
     CHROME_SKIP,
     dashboard_server,
@@ -17,6 +20,75 @@ from helpers.browser_e2e import (
 from test_cli_server_worker import Environment
 
 pytestmark = CHROME_SKIP
+
+
+def test_cancel_or_replace_preview_and_handle_incomplete_or_legacy_response(
+    service, work_factory, monkeypatch
+):
+    playwright = require_browser_prerequisites()
+    expect = playwright.expect
+    slow, _ = work_factory()
+    other, data = work_factory()
+    data["work"]["title"] = "改选后的作品"
+    save_manifest(other, data)
+    prepare = service.prepare_work
+    ended, release = Event(), Event()
+
+    def hold_preview(directory, *args, **kwargs):
+        if os.path.samefile(directory, slow):
+            try:
+                while not release.wait(0.05):
+                    kwargs["progress"]("files", done=1, total=4)
+            finally:
+                ended.set()
+        return prepare(directory, *args, **kwargs)
+
+    monkeypatch.setattr(service, "prepare_work", hold_preview)
+    with live_api(service) as origin, launch_chrome(playwright) as browser:
+        page = browser.new_page()
+        page.clock.install()
+        page.goto(origin + "/works")
+        page.get_by_role("button", name="登记本机作品").click()
+        directory = page.get_by_label("素材根目录")
+        directory.fill(str(slow))
+        preview = page.get_by_role("button", name="预览配置")
+        submit = page.get_by_role("button", name="提交上传任务")
+        try:
+            preview.click()
+            expect(page.get_by_text("已完成 1 / 4")).to_be_visible()
+            page.clock.fast_forward(21_000)
+            page.get_by_role("button", name="停止等待").click()
+            expect(directory).to_have_value(str(slow))
+            assert ended.wait(5), "stopped preview still running"
+            ended.clear()
+            preview.click()
+            expect(page.get_by_text("已完成 1 / 4")).to_be_visible()
+            directory.fill(str(other))
+            expect(preview).to_be_enabled()
+            assert ended.wait(5), "replaced preview still running"
+        finally:
+            release.set()
+        path = "/api/v1/dashboard/works/preview"
+        pattern = "**" + path + "?progress=1"
+        deployment = page.request.get(origin + "/api/v1/system/health").json()["deployment_id"]
+        page.route(
+            pattern,
+            lambda route: route.fulfill(
+                content_type="application/x-ndjson",
+                headers={"X-Upload-Platform-Deployment": deployment},
+                body='{"type":"progress","phase":"files","done":4,"total":4}\n',
+            ),
+            times=1,
+        )
+        preview.click()
+        expect(page.get_by_role("alert")).to_contain_text("预览连接中断")
+        expect(submit).to_have_count(0)
+        # A previous server ignores the query and returns its usual JSON on this same POST.
+        page.route(pattern, lambda route: route.continue_(url=origin + path), times=1)
+        preview.click()
+        expect(page.get_by_role("heading", name="改选后的作品")).to_be_visible()
+        expect(submit).to_be_enabled()
+        expect(page.get_by_role("alert")).to_have_count(0)
 
 
 def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, work_factory):
@@ -45,11 +117,14 @@ def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, 
             page.get_by_role("button", name="登记本机作品").click()
             page.get_by_label("素材根目录").fill(str(directory))
 
+        def is_preview(reply):
+            return urlsplit(reply.url).path == "/api/v1/dashboard/works/preview"
+
         open_form()
-        with page.expect_response(lambda reply: reply.url.endswith("/preview")) as preview_reply:
+        with page.expect_response(is_preview) as preview_reply:
             preview.click()
         assert preview_reply.value.status == 200, preview_reply.value.text()
-        assert preview_reply.value.url.endswith("/api/v1/dashboard/works/preview")
+        assert parse_qs(urlsplit(preview_reply.value.url).query) == {"progress": ["1"]}
         assert preview_reply.value.request.headers["x-upload-platform-deployment"] == deployment
         expect(page.get_by_text("可先登记作品。", exact=False)).to_be_visible()
         expect(register).to_be_enabled()
@@ -85,10 +160,17 @@ def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, 
 
         set_account_enabled(False)
         open_form()
-        with page.expect_response(lambda reply: reply.url.endswith("/preview")) as disabled:
+        with page.expect_response(is_preview) as disabled:
             preview.click()
-        assert disabled.value.status == 409
+        assert disabled.value.status == 200
+        error = json.loads(disabled.value.text().splitlines()[-1])
+        assert (error["type"], error["status"], error["error"]["code"]) == (
+            "error",
+            409,
+            "invalid_account",
+        )
         expect(page.get_by_role("alert")).to_contain_text("目标账号已手动停用")
+        expect(submit).to_have_count(0)
         assert env.http.get("/tasks").json()["items"] == []
 
         set_account_enabled(True)

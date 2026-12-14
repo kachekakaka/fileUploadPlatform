@@ -112,26 +112,36 @@ def directory_info_at(root: Path, relative):
     return {"relative_path": rel}
 
 
-def is_reparse_point(path: Path) -> bool:
-    """检查路径本身是否为符号链接、目录联接或其他重解析点（不跟随目标）。"""
+def _entry_info(path: Path) -> os.stat_result | None:
     try:
-        info = path.lstat()
+        return path.lstat()
     except FileNotFoundError:
-        return False
+        return None
     except OSError as exc:
         raise Problem(
             "invalid_path", "无法检查路径属性或缺少访问权限", details={"path": str(path)}
         ) from exc
+
+
+def _is_reparse(info: os.stat_result | None) -> bool:
+    if info is None:
+        return False
     if stat.S_ISLNK(info.st_mode):
         return True
     attrs = getattr(info, "st_file_attributes", 0)
     return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def reject_reparse_chain(root: Path, rel: str):
-    """逐段检查从 root 到 rel 的所有已存在路径段，拒绝符号链接、目录联接和重解析点。"""
+def is_reparse_point(path: Path) -> bool:
+    """检查路径本身是否为符号链接、目录联接或其他重解析点（不跟随目标）。"""
+    return _is_reparse(_entry_info(path))
+
+
+def reject_reparse_chain(root: Path, rel: str) -> os.stat_result | None:
+    """逐段拒绝链接和重解析点，返回末段已读取的属性。"""
     current = root
-    if is_reparse_point(current):
+    info = _entry_info(current)
+    if _is_reparse(info):
         raise Problem(
             "unsupported_reparse_point",
             "源根目录不能是符号链接或目录联接",
@@ -139,25 +149,31 @@ def reject_reparse_chain(root: Path, rel: str):
         )
     for segment in rel.split("/"):
         current = current / segment
-        if is_reparse_point(current):
+        info = _entry_info(current)
+        if _is_reparse(info):
             raise Problem(
                 "unsupported_reparse_point",
                 "文件集默认不跟随符号链接、目录联接或重解析点",
                 details={"relative_path": rel, "segment": segment},
             )
+    return info
 
 
 @contextmanager
 def _open_asset_at(root: Path, relative, *, text=False, reject_reparse=False):
     rel = relative_path(relative)
-    if reject_reparse:
-        reject_reparse_chain(root, rel)
+    entry = reject_reparse_chain(root, rel) if reject_reparse else None
     candidate = root / rel
     handle = None
     try:
-        resolved = candidate.resolve(strict=True)
-        if not resolved.is_relative_to(root) or not resolved.is_file():
-            raise OSError()
+        if os.name == "nt" and reject_reparse:
+            # 逐段 lstat 已排除联接。实际位置由下方同一可读句柄核对，避免 resolve 再打开一次。
+            if entry is None or not stat.S_ISREG(entry.st_mode):
+                raise OSError()
+        else:
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                raise OSError()
         handle = open(candidate, "r" if text else "rb", **({"encoding": "utf-8"} if text else {}))
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):

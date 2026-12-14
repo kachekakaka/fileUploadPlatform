@@ -69,7 +69,9 @@ $env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $testRun 'contract-export'
 
 ## Dashboard 与统一投稿
 
-浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入五组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`，覆盖扫码、预览、提交和批次详情展示。按实际缺失条件记录跳过的用例。
+浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入五组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度扫码到批次详情的用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`。按实际缺失条件记录跳过的用例。
+
+[预览进度](e2e/test_dashboard_baidu.py)用本仓合成账号、千文件选区和回环 HTTP，在放行文件检查前核对两个页面的中途计数，覆盖停顿恢复和待查原单保护。[作品页](e2e/test_dashboard_works.py)覆盖停止等待、改选、错误结束行、断流和旧版 JSON。[统一提交](integration/test_unified_submissions.py)核对两种响应的一致性、权限、脱敏和预览期间执行已受理的模拟任务。
 
 ```powershell
 npm --prefix web ci

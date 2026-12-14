@@ -43,7 +43,9 @@ def upload_control(action, bundle, data, deployment=None):
 
 ## 返回约定
 
-标准输出为单行 JSON，包含 `version: 1`、`ok`、`status`、中文 `message`、`data_dir`、`log_dir` 与命令日志 `control_log`（参数校验通过后另包含 `profile`、`api_url`，`start` 成功时另含 `worker_enabled`；目录不可解析、显式传入非法 `--profile` 或日志不可写时 `control_log` 可为 `null`）。后台日志位于数据目录下的 `logs/server.log` 与 `logs/worker.log`。
+标准输出为单行 JSON，包含 `version: 1`、`ok`、`status`、中文 `message`、`data_dir`、`log_dir` 与命令日志路径 `control_log`。参数校验通过后另含 `profile`、`api_url`，`start` 成功时另含 `worker_enabled`。后台日志位于数据目录下的 `logs/server.log` 与 `logs/worker.log`。
+
+参数解析失败（含 `--help`、缺必填参数或未知参数）或配置名非法时，命令返回退出码 2、`invalid_arguments` 和 `control_log: null`，不创建配置目录，也不写任何配置的日志。解析成功且配置名有效后，命令写入 `%LOCALAPPDATA%\fileUploadPlatform\<配置名>\control.log`，省略 `--profile` 时使用 `MuMu`。此后的业务校验错误（如 `stop` 缺部署编号）也写入对应日志。日志不可写时 `control_log` 为 `null`。
 
 | 退出码 | 处理 |
 | --- | --- |

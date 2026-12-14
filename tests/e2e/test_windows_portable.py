@@ -26,6 +26,48 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_unparsed_arguments_leave_all_profiles_untouched(tmp_path):
+    bundle = extract_bundle(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "包")
+    command = [str(bundle / "runtime/python.exe"), "-B", "-m", "upload_platform.portable_control"]
+    local = tmp_path / "用户设置"
+    local.mkdir()
+    profiles = local / "fileUploadPlatform"
+    data = tmp_path / "数据"
+    stop = ["stop", "--bundle", str(bundle), "--data-dir", str(data)]
+    invalid = [
+        ["--help"],
+        ["stop", "--bundle", str(bundle)],
+        [*stop, "--unknown"],
+        [*stop, "--profile", "dev-a", "--unknown"],
+        [*stop, "--profile=../escape"],
+    ]
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in local.rglob("*")}
+
+    for existing in (False, True):
+        if existing:
+            for name in ("MuMu", "dev-a"):
+                home = profiles / name
+                home.mkdir(parents=True)
+                (home / "control.log").write_bytes(b'{"previous":true}\r\n')
+        before = snapshot()
+        for args in invalid:
+            result = subprocess.run(
+                command + args,
+                env={**os.environ, "LOCALAPPDATA": str(local)},
+                capture_output=True,
+                timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            assert result.returncode == 2 and not result.stderr, result
+            assert len(result.stdout.splitlines()) == 1
+            payload = json.loads(result.stdout)
+            assert payload["ok"] is False and payload["code"] == "invalid_arguments"
+            assert payload["control_log"] is None
+            assert snapshot() == before and not data.exists()
+
+
 @pytest.fixture
 def portable_case(tmp_path, monkeypatch):
     with socket.socket() as probe:

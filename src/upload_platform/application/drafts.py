@@ -112,7 +112,7 @@ class BaiduUploadDrafts:
             return uid(), uid()
         return normalized_id, work_id
 
-    def build_and_preview(self, body: DraftBuildRequest) -> DraftPreviewResponse:
+    def build_and_preview(self, body: DraftBuildRequest, *, progress=None) -> DraftPreviewResponse:
         # 1. 校验目标百度账号可用性与网盘父目录（拦截全部活跃阻塞，包括 credential_unverified）
         with self.database.read() as conn:
             account = db.get(conn, db.accounts, body.account_id)
@@ -144,6 +144,9 @@ class BaiduUploadDrafts:
         # 2. 校验每个显式本地输入：拒绝重复/父子重叠、网络盘、磁盘根目录及任何符号链接/目录联接/重解析点
         normalized_inputs: list[tuple[Path, bool, str]] = []  # (resolved_path, is_dir, norm_lower)
         seen_inputs: set[str] = set()
+        # 多选文件时可能完全不走 scandir，初检所选路径时也能报告进展。
+        found = len(body.paths) if len(body.paths) > 1 else 0
+        checked = 0
         for raw in body.paths:
             norm_str = lexical_root(raw)
             if norm_str in seen_inputs:
@@ -192,6 +195,9 @@ class BaiduUploadDrafts:
                     f"仅支持普通文件或本地文件夹: {raw}",
                     details={"path": raw},
                 )
+            if progress and found:
+                checked += 1
+                progress("scan", found=found, done=checked)
 
         # 显式拒绝父子目录重叠（例如同时选中 项目A 与 项目A\说明.txt 或 项目A\子目录）
         dir_prefixes = [
@@ -236,14 +242,17 @@ class BaiduUploadDrafts:
         dirs_with_children: set[str] = set()
         total_entries = 0
 
-        def check_entry_limit() -> None:
-            nonlocal total_entries
-            total_entries += 1
-            if total_entries > MAX_DRAFT_ENTRIES:
+        def enforce_limit(count: int) -> None:
+            if count > MAX_DRAFT_ENTRIES:
                 raise Problem(
                     "draft_too_large",
                     f"单次手动上传草稿最多包含 {MAX_DRAFT_ENTRIES} 个文件与目录，请分批上传",
                 )
+
+        def check_entry_limit() -> None:
+            nonlocal total_entries
+            total_entries += 1
+            enforce_limit(total_entries)
 
         def ensure_ancestors(rel: str) -> None:
             """确保跨子目录多选时的每一级中间祖先目录均被显式纳入 dirs_set，满足 FileSetUnit 树校验。"""
@@ -263,6 +272,7 @@ class BaiduUploadDrafts:
                 file_paths.add(rel)
 
         def walk_dir(current_dir: Path) -> None:
+            nonlocal found, checked
             try:
                 rel_dir_raw = os.path.relpath(str(current_dir), str(asset_root))
             except ValueError as exc:
@@ -275,7 +285,15 @@ class BaiduUploadDrafts:
                     dirs_set.add(rel_dir)
             try:
                 with os.scandir(current_dir) as entries:
-                    sorted_entries = sorted(entries, key=lambda e: e.name.casefold())
+                    sorted_entries = []
+                    for entry in entries:
+                        sorted_entries.append(entry)
+                        # 同层的每个直接子项至少占一个位置，不把尚未处理的父层重复计入。
+                        enforce_limit(total_entries + len(sorted_entries))
+                        if progress:
+                            found += 1
+                            progress("scan", found=found, done=checked)
+                sorted_entries.sort(key=lambda e: e.name.casefold())
             except OSError as exc:
                 raise Problem(
                     "invalid_path",
@@ -299,16 +317,19 @@ class BaiduUploadDrafts:
                         f"无法读取文件系统条目属性: {entry_path}",
                         details={"path": str(entry_path)},
                     ) from exc
-                if is_sub_dir:
-                    walk_dir(entry_path)
-                elif is_sub_file:
-                    add_file(entry_path)
-                else:
+                if not (is_sub_dir or is_sub_file):
                     raise Problem(
                         "invalid_path",
                         f"不支持特殊文件系统对象: {entry_path}",
                         details={"path": str(entry_path)},
                     )
+                if progress:
+                    checked += 1
+                    progress("scan", found=found, done=checked)
+                if is_sub_dir:
+                    walk_dir(entry_path)
+                else:
+                    add_file(entry_path)
 
         for item_path, is_dir, _ in normalized_inputs:
             if is_dir:
@@ -320,6 +341,8 @@ class BaiduUploadDrafts:
             raise Problem("invalid_manifest", "所选范围内没有可上传的文件或空目录")
 
         # 4. 生成确定性逻辑 ID 与完整 v2 manifest，仅写入平台私有 drafts/{draft_id}/upload.yaml
+        if progress:
+            progress("manifest")
         draft_id, work_id = self._resolve_draft_identity(body.draft_id)
         manifest_files = []
         unit_files = []
@@ -371,6 +394,8 @@ class BaiduUploadDrafts:
         draft_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = draft_dir / "upload.yaml"
         text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
+        if progress:
+            progress("manifest")
         atomic_write(manifest_path, text)
         write_json(
             draft_dir / "draft.json",
@@ -391,6 +416,7 @@ class BaiduUploadDrafts:
             SubmissionPaths(manifest_path=str(manifest_path), asset_root=str(asset_root)),
             manifest,
             text.encode("utf-8"),
+            progress=progress,
         )
         by_asset = {item["item_key"]: item for item in expanded}
         preview_files = []

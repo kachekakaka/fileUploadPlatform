@@ -2,6 +2,8 @@
 import { collectionCounts } from '../../shared/display'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { get, manage, receipt, replaySubmission } from '../../api/client'
+import { previewRequest } from '../../api/preview'
+import { usePreview } from '../../shared/usePreview'
 import { embeddedDeployment, embedPrefix } from '../../embed/context'
 import type { Page, Receipt, Work, WorkPreview } from '../../api/types'
 import { detailPath } from '../../app/paths'
@@ -23,6 +25,7 @@ const editing = ref(false)
 const directory = ref('')
 const manifestPath = ref('')
 const preview = ref<WorkPreview>()
+const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview()
 let previewDeployment: string | undefined
 const result = ref<Receipt>()
 const registered = ref<string>()
@@ -50,6 +53,7 @@ function more() {
   void load(page.value + 1)
 }
 function invalidate() {
+  cancelPreview()
   preview.value = undefined
   previewDeployment = undefined
   registered.value = undefined
@@ -69,9 +73,9 @@ async function choose() {
   } catch (failure) { formError.value = message(failure) }
   finally { busy.value = false }
 }
-async function currentDeployment() {
+async function currentDeployment(signal?: AbortSignal) {
   const deployment = embedPrefix ? embeddedDeployment :
-    (await get<{ deployment_id: string }>('/system/health')).deployment_id
+    (await get<{ deployment_id: string }>('/system/health', signal)).deployment_id
   if (!deployment) throw new Error('上传平台没有返回可核对的部署编号')
   return deployment
 }
@@ -84,21 +88,25 @@ function restorePending(deployment: string) {
     formError.value = '浏览器无法读取本地待查请求'
   }
 }
-async function prepare() {
-  if (busy.value || pending.value) return
+function prepare() {
+  if (busy.value || previewBusy.value || pending.value) return
   invalidate()
-  busy.value = true
-  try {
-    const deployment = await currentDeployment()
+  const body = {
+    asset_root: directory.value.trim(),
+    manifest_path: manifestPath.value.trim() || directory.value.trim().replace(/[\\/]+$/, '') + '\\upload.yaml',
+  }
+  void runPreview(async options => {
+    const deployment = await currentDeployment(options.signal)
+    if (options.signal.aborted) return
     restorePending(deployment)
     if (pending.value) return
-    preview.value = await manage<WorkPreview>('/dashboard/works/preview', {
-      asset_root: directory.value.trim(),
-      manifest_path: manifestPath.value.trim() || directory.value.trim().replace(/[\\/]+$/, '') + '\\upload.yaml',
-    }, 'POST', undefined, deployment)
-    previewDeployment = deployment
-  } catch (failure) { formError.value = message(failure) }
-  finally { busy.value = false }
+    const data = await previewRequest<WorkPreview>('/dashboard/works/preview', body, deployment, options)
+    return { data, deployment }
+  }, value => {
+    if (!value) return
+    preview.value = value.data
+    previewDeployment = value.deployment
+  }, failure => { formError.value = message(failure) })
 }
 async function register() {
   if (!preview.value || !previewDeployment) return
@@ -168,7 +176,7 @@ onUnmounted(() => { active = false })
 </script>
 <template>
   <header class="page-head"><div><h1>作品</h1><p>查看已登记作品，或从本机配置登记</p></div>
-    <ElButton type="primary" @click="editing = !editing">{{ editing ? '收起登记' : '登记本机作品' }}</ElButton>
+    <ElButton type="primary" @click="cancelPreview(); editing = !editing">{{ editing ? '收起登记' : '登记本机作品' }}</ElButton>
   </header>
   <section v-if="editing" class="panel">
     <h2>本机投稿配置</h2>
@@ -176,12 +184,14 @@ onUnmounted(() => { active = false })
       <div class="row">
         <label class="field field-wide">素材根目录<input v-model="directory" :disabled="busy || !!pending" required
           placeholder="D:\Media\作品" @input="invalidate" /></label>
-        <ElButton :disabled="busy || !!pending" @click="choose">选择素材根目录</ElButton>
+        <ElButton :disabled="busy || previewBusy || !!pending" @click="choose">选择素材根目录</ElButton>
       </div>
       <label class="field">配置路径（配置与素材分开时填写）<input v-model="manifestPath"
         :disabled="busy || !!pending" placeholder="留空时读取素材根目录中的 upload.yaml" @input="invalidate" /></label>
       <div class="row" style="margin-top: 12px">
-        <ElButton native-type="submit" :loading="busy" :disabled="!!pending">预览配置</ElButton>
+        <ElButton native-type="submit" :loading="previewBusy" :disabled="busy || !!pending">预览配置</ElButton>
+        <span v-if="progressText" role="status" class="muted">{{ progressText }}</span>
+        <ElButton v-if="stalled" @click="cancelPreview">停止等待</ElButton>
       </div>
     </form>
     <p v-if="formError" class="notice error" role="alert">{{ formError }}</p>

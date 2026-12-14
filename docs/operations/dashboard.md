@@ -41,6 +41,8 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 - **定时规则**：创建、修改和启停每日/每周扫描规则并查看每轮运行摘要。
 - **设置**：查看数据目录、Worker 心跳与引擎诊断信息。
 
+**等待预览**。网盘上传和作品页的短请求直接显示结果。超过约半秒，按钮旁显示当前进度。连续 20 秒没有新进展时，页面提示仍在等待，有新进展后自动恢复。可点「停止等待」保留输入，或直接改选后重新预览。中断预览不会提交上传，也不影响已受理任务。
+
 作品预览展示作品标题、合集名、各单元视频、分 P 标题与目标账号，展开「查看完整投稿配置」可查看单元覆盖值和 B 站发布设置。逐稿汇总展示最终字段与发布选择仍待在面板补齐，需要核对逐稿最终结果时可对已登记作品运行 `upload-platform work preview <work-id>`（[Core 预览说明](core-mvp.md#准备登记与提交作品)）。
 
 ### MuMu 的 iframe 入口
@@ -72,7 +74,12 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 字段结构以 [OpenAPI](../../schemas/openapi.json) 为准。清单文件名为 `upload.yaml`（UTF-8，上限 1 MiB），每次预览或自动投稿传入本机绝对 `manifest_path` 与 `asset_root`（可分开保存，素材路径相对 `asset_root` 且不得越界；调用方须保留原件至任务结束）。
 
 - **自动投稿**：按原始 YAML 字节计算 `hashlib.blake2b(path.read_bytes(), digest_size=32).hexdigest()` 作为 `expected_version`，连同路径提交。
-- **手动投稿**：先调用 `POST /api/v1/submissions/preview`（零启用目标立即返回 `422 no_targets`），凭返回的 `preview_id` 提交（有效期 10 分钟，API 重启后重新预览）。
+- **手动投稿**。先调用 `POST /api/v1/submissions/preview`，默认返回 JSON（零启用目标返回 `422 no_targets`）。凭成功结果的 `preview_id` 提交，有效期 10 分钟，API 重启后重新预览。
+
+**按需接收进度**。在预览地址加 `?progress=1`，请求体不变。根据响应类型读取。收到 `application/json` 时沿用原处理，收到 `application/x-ndjson` 时按 UTF-8 逐行解码，同一条消息可能跨多次读取。
+
+- `type=progress` 表示当前阶段。文件检查可用 `done` 和 `total` 显示已完成数和总数。中间进度可能合并或跳过，快速预览可能只有结束行。调用方自行设置的总时限不会因平台发送进度而自动延长。
+- 仅 `type=result` 的 `data` 是完整预览。流开始后即使 HTTP 为 200，也可能收到 `type=error`，用其中的 `status` 和 `error` 读取原业务错误。中途断流、缺少结束行或格式错误时不可确认提交。
 
 标准交单与查回流程：
 

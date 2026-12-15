@@ -41,6 +41,8 @@ $LASTEXITCODE
 
 时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql` 为有意冻结的历史库结构负向夹具，用于验证 `Database.initialize()` 在只读探查阶段拒开旧库且不修改原库或生成 WAL。
 
+[任务](integration/test_leases_and_schedules.py)与[目录](integration/test_file_set_batches_and_directories.py)的跨页领取用例共用[排队样本和查询计数](helpers/claim_queue.py)。在隔离库中构造带取消标记或超过迟到窗口的排队项，验证受阻账号的收尾、其他账号的领取和名额恢复。只统计候选分页时排除读取租约及依赖子项的查询。写锁等待期间的时间边界见[锁与时钟用例](integration/test_lock_time_boundaries.py)。
+
 ## Bilibili 独立引擎与跨仓库检查
 
 仓库内置的 `tests/helpers/bilibili_fixture.py` 是独立子进程协议夹具，不访问真实 B 站，供默认集成、恢复与 CLI E2E 使用；`tests/helpers/bilibili_cases.py` 提供通用 B 站测试夹具与模拟引擎配置构造器；`tests/helpers/login_sessions.py` 提供网页面板同源 + CSRF 扫码客户端与跨仓 Rust 模拟引擎夹具；`tests/helpers/windows_package.py` 与 `tests/helpers/browser_e2e.py` 分别承载 Windows 成品包解包/版本核验/Job 托管与 Chrome/Playwright 浏览器公共辅助；`tests/helpers/worker_once.py` 与 `tests/helpers/gui_server.py` 仅用于故障注入。

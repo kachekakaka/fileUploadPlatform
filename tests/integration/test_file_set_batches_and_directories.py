@@ -9,6 +9,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from conftest import save_manifest
+from helpers.claim_queue import count_claim_reads, queue_settlements
 from upload_platform.adapters.baidu.config import BaiduEngineConfig
 from upload_platform.api.app import create_app
 from upload_platform.application.contracts import Empty, Registration, ScheduleRequest, Submission
@@ -136,6 +137,116 @@ def test_mixed_batch_pauses_only_the_account_in_maintenance(mixed_submission, cl
     assert store.claim_directory()["operation_id"] == receipt["directory_operation_ids"][0]
     assert store.claim_directory() is None
     assert unified.result(key) == receipt
+
+
+def test_directory_claim_skips_blocked_pages_and_settles_parents(tmp_path, clock):
+    _, database, service, account = _baidu_env(tmp_path, clock)
+    other = uid()
+    try:
+        with database.transaction() as conn:
+            conn.execute(
+                insert(db.accounts).values(
+                    id=other,
+                    platform="baidu",
+                    reference="baidu:8999",
+                    display_name="乙",
+                    remote_user_id="8999",
+                    credential_reference="8999-v1.json",
+                    concurrency_limit=1,
+                )
+            )
+            conn.execute(
+                insert(db.account_blocks).values(
+                    id=uid(),
+                    account_id=account,
+                    reason="maintenance",
+                    owner=uid(),
+                    created_at=clock(),
+                )
+            )
+
+        root = tmp_path / "dirs"
+        parents = {"cancel": "CANCELLED", "expire": "EXPIRED", "both": "CANCELLED"}
+        ordinary = [f"d{i}" for i in range(129)]
+        files = [{"id": name, "path": f"{name}/a.txt"} for name in parents]
+
+        def unit(target, paths, assets):
+            for path in paths:
+                (root / path).mkdir(parents=True)
+            for asset in assets:
+                (root / asset["path"]).write_bytes(b"x")
+            return {
+                "id": target,
+                "mode": "file_set",
+                "directories": [
+                    {"id": path.replace("/", "-"), "relative_path": path} for path in paths
+                ],
+                "files": [{"asset": f["id"], "relative_path": f["path"]} for f in assets],
+                "targets": [
+                    {
+                        "platform": "baidu",
+                        "account": target,
+                        "options": {"remote_directory": "/", "conflict_policy": "fail"},
+                    }
+                ],
+            }
+
+        manifest = {
+            "version": 2,
+            "work": {"id": uid(), "ready": True, "title": "目录跨页"},
+            "assets": {"files": files},
+            "upload_units": [
+                unit(account, [*ordinary, *parents, *(f"{p}/child" for p in parents)], files),
+                unit(other, ["available"], []),
+            ],
+        }
+        service.registration(uid(), Registration(directory=str(root), manifest=manifest))
+        _, batch = service.submit(
+            manifest["work"]["id"], uid(), Submission(directory=str(root), manifest=manifest)
+        )
+        ids = {
+            op["remote_path"]: op["directory_operation_id"] for op in batch["directory_operations"]
+        }
+        store = ExecutionStore(database, clock=clock)
+        store.register()
+        attempt = store.claim_directory()
+        assert attempt["operation_id"] == ids["/available"]
+        store.finish_directory(attempt, "retryable", proof="no_execution_intent")
+        dirs = db.directory_operations
+        with database.transaction() as conn:
+            queue_settlements(conn, dirs, clock(), ids["/cancel"], ids["/expire"], ids["/both"])
+            # 乙已经执行过一次，重试到期时不能再按首次执行的迟到窗口过期。
+            conn.execute(
+                update(dirs)
+                .where(dirs.c.id == ids["/available"])
+                .values(execution_type="scheduled", max_lateness_seconds=0)
+            )
+        clock.value = service.directory_operation(ids["/available"])["next_attempt_at"]
+        with count_claim_reads(database, dirs) as counts:
+            retried = store.claim_directory()
+        assert retried["operation_id"] == ids["/available"] and retried["attempt_number"] == 2
+        for name, status in parents.items():
+            parent = ids["/" + name]
+            assert service.directory_operation(parent)["status"] == status
+            events = service.directory_event_page(parent)["items"]
+            assert events[-1]["type"] == "directory_operation." + status.lower()
+            child = service.directory_operation(ids[f"/{name}/child"])
+            reason = "parent_directory_" + status.lower()
+            assert (child["status"], child["blocked_reason"]) == ("BLOCKED", reason)
+            file = next(t for t in batch["tasks"] if t["snapshot"]["item_key"] == name)
+            task = service.task(file["task_id"])
+            assert (task["status"], task["snapshot"]["blocked_reason"]) == ("BLOCKED", reason)
+        assert counts["candidate_pages"] == 2
+        with database.transaction() as conn:
+            pending = conn.scalars(select(dirs.c.id).where(dirs.c.status == "QUEUED")).all()
+            assert set(pending) == {ids["/" + name] for name in ordinary}
+            conn.execute(
+                db.account_blocks.delete().where(db.account_blocks.c.account_id == account)
+            )
+        assert store.claim_directory()["operation_id"] == min(pending)
+        assert store.claim_directory() is None
+    finally:
+        database.close()
 
 
 def test_first_file_set_submission_races_with_different_keys(mixed_submission, monkeypatch):

@@ -1,12 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
-from collections import Counter
 from copy import deepcopy
 
 import pytest
-from sqlalchemy import select, insert, func, update, event
+from sqlalchemy import select, insert, func, update
 from sqlalchemy.exc import OperationalError, IntegrityError
 
 from conftest import save_manifest
+from helpers.claim_queue import count_claim_reads, queue_settlements
 from upload_platform.application.contracts import (
     Registration,
     Submission,
@@ -206,18 +206,9 @@ def test_occupied_account_claim_cost(database, clock, submit_work):
     assert held is not None
     for _ in range(50):
         submit_work()
-    counts = Counter()
-
-    def count_reads(conn, cursor, statement, params, context, many):
-        words = statement.lower().split()
-        if words[0] == "select":
-            counts[words[words.index("from") + 1]] += 1
-
-    event.listen(database.engine, "before_cursor_execute", count_reads)
-    try:
+    with count_claim_reads(database, db.tasks) as counts:
         assert store.claim() is None
-    finally:
-        event.remove(database.engine, "before_cursor_execute", count_reads)
+    assert counts["candidate_pages"] == 1
     for table in (db.accounts, db.collection_jobs, db.account_blocks, db.leases):
         assert counts[table.name] == 1
     store.finish(held, "permanent", proof="no_execution_intent")
@@ -232,17 +223,14 @@ def test_claim_reaches_later_account_and_settles_blocked_queue(
     held = store.claim()
     directory, manifest = work_factory()
     unit = manifest["upload_units"][0]
-    manifest["upload_units"] = [{**unit, "id": f"unit-{i}"} for i in range(90)]
+    manifest["upload_units"] = [{**unit, "id": f"unit-{i}"} for i in range(129 + 3)]
     save_manifest(directory, manifest)
     service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
     queued = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"]
-    expire = queued[-1]["task_id"]
+    ordinary = [item["task_id"] for item in queued[:-3]]
+    cancel, expire, both = (item["task_id"] for item in queued[-3:])
     with database.transaction() as conn:
-        conn.execute(
-            update(db.tasks)
-            .where(db.tasks.c.id == expire)
-            .values(execution_type="scheduled", scheduled_at=clock() - 3, max_lateness_seconds=1)
-        )
+        queue_settlements(conn, db.tasks, clock(), cancel, expire, both)
         conn.execute(
             insert(db.accounts).values(
                 id=uid(),
@@ -257,13 +245,26 @@ def test_claim_reaches_later_account_and_settles_blocked_queue(
     manifest["upload_units"][0]["targets"][0]["account"] = "available"
     save_manifest(directory, manifest)
     service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
-    available = service.submit(manifest["work"]["id"], uid(), Submission())[1]["tasks"][0][
-        "task_id"
-    ]
-    assert store.claim()["task_id"] == available
-    assert service.task(expire)["status"] == "EXPIRED"
+    boundary = Submission(
+        execution_type="scheduled", scheduled_at=utc(clock()), max_lateness_seconds=0
+    )
+    available = service.submit(manifest["work"]["id"], uid(), boundary)[1]["tasks"][0]["task_id"]
+    with count_claim_reads(database, db.tasks) as counts:
+        assert store.claim()["task_id"] == available
+    for identifier, expected in [(cancel, "CANCELLED"), (expire, "EXPIRED"), (both, "CANCELLED")]:
+        assert service.task(identifier)["status"] == expected
+        assert service.event_page(identifier)["items"][-1]["type"] == "task." + expected.lower()
+    with database.read() as conn:
+        t = db.tasks.c
+        assert conn.scalar(
+            select(func.count())
+            .select_from(db.tasks)
+            .where(t.id.in_(ordinary), t.status == "QUEUED")
+        ) == len(ordinary)
+    assert counts["candidate_pages"] == 2
     store.finish(held, "permanent", proof="no_execution_intent")
-    assert store.claim()["task_id"] in {item["task_id"] for item in queued}
+    assert store.claim()["task_id"] == min(ordinary)
+    assert store.claim() is None
 
 
 def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_factory, tmp_path):

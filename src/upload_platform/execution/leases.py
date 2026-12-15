@@ -1,11 +1,54 @@
 import os
 
-from sqlalchemy import insert, select, tuple_, update
+from sqlalchemy import Float, bindparam, case, insert, select, tuple_, update
 
 from upload_platform.application.service import directory_state, task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import boot_id
+
+
+_CLAIM_PAGE_SIZE = 64
+
+
+def _candidate_query(table):
+    """只复用查询结构。每次领取重新传入时刻，在当前事务中判断账号名额。"""
+    c = table.c
+    at = bindparam("claim_at", type_=Float)
+    expired = (
+        (c.status == "QUEUED")
+        & (c.attempt_count == 0)
+        & (c.execution_type == "scheduled")
+        & (at - c.scheduled_at > c.max_lateness_seconds)
+    )
+    settle_as = case(
+        (c.cancel_requested_at.is_not(None), "CANCELLED"),
+        (expired, "EXPIRED"),
+    )
+    order = (c.next_attempt_at, c.created_at, c.id)
+    return (
+        select(
+            *order,
+            c.status,
+            c.version,
+            c.current_attempt_id,
+            c.account_id,
+            c.attempt_count,
+            settle_as.label("settle_as"),
+            c.retry_policy["max_attempts"].as_integer().label("max_attempts"),
+        )
+        .where(
+            c.status.in_(["QUEUED", "RETRY_WAIT"]),
+            c.next_attempt_at <= at,
+            c.scheduled_at <= at,
+        )
+        .order_by(*order)
+        .limit(_CLAIM_PAGE_SIZE)
+    )
+
+
+_TASK_CANDIDATES = _candidate_query(db.tasks)
+_DIRECTORY_CANDIDATES = _candidate_query(db.directory_operations)
 
 
 class ExecutionStore:
@@ -53,42 +96,36 @@ class ExecutionStore:
             )
         return generation
 
-    def claim_candidates(self, conn, at):
-        t = db.tasks.c
-        order = (t.next_attempt_at, t.created_at, t.id)
-        batch_size = 64
-        query = (
-            select(
-                *order,
-                t.status,
-                t.version,
-                t.current_attempt_id,
-                t.account_id,
-                t.cancel_requested_at,
-                t.attempt_count,
-                t.execution_type,
-                t.scheduled_at,
-                t.max_lateness_seconds,
-                t.retry_policy["max_attempts"].as_integer().label("max_attempts"),
-            )
-            .where(
-                t.status.in_(["QUEUED", "RETRY_WAIT"]),
-                t.next_attempt_at <= at,
-                t.scheduled_at <= at,
-            )
-            .order_by(*order)
-            .limit(batch_size)
-        )
+    def _claim_candidates(self, conn, query, at):
+        """按队列顺序返回需要收尾的项或有可用名额的项。"""
+        slots = {}
         page = query
         while True:
-            rows = db.many(conn, page)
-            yield from rows
-            if len(rows) < batch_size:
+            rows = conn.execute(page, {"claim_at": at}).mappings().all()
+            for item in rows:
+                if item["settle_as"] is not None:
+                    yield item, None
+                    continue
+                if item["attempt_count"] >= item["max_attempts"]:
+                    continue
+                account_id = item["account_id"]
+                if account_id not in slots:
+                    slots[account_id] = self.available_account_slot(conn, account_id)
+                slot = slots[account_id]
+                if slot is not None:
+                    yield item, slot
+            if len(rows) < _CLAIM_PAGE_SIZE:
                 return
             last = rows[-1]
+            c = query.selected_columns
             page = query.where(
-                tuple_(*order) > (last["next_attempt_at"], last["created_at"], last["id"])
+                tuple_(c.next_attempt_at, c.created_at, c.id)
+                > (last["next_attempt_at"], last["created_at"], last["id"])
             )
+            # 无名额只影响新领取，续页仍须按顺序处理取消和过期。
+            unavailable = [key for key, slot in slots.items() if slot is None]
+            if unavailable:
+                page = page.where(c.account_id.not_in(unavailable) | c.settle_as.is_not(None))
 
     @staticmethod
     def available_account_slot(conn, account_id):
@@ -122,27 +159,11 @@ class ExecutionStore:
     def claim(self):
         with self.database.transaction() as conn:
             at = self.clock()
-            slots = {}
-            for task in self.claim_candidates(conn, at):
-                if task["cancel_requested_at"] is not None:
-                    task_state(conn, task, "CANCELLED", at)
-                    continue
-                if (
-                    task["status"] == "QUEUED"
-                    and task["attempt_count"] == 0
-                    and task["execution_type"] == "scheduled"
-                    and at - task["scheduled_at"] > task["max_lateness_seconds"]
-                ):
-                    task_state(conn, task, "EXPIRED", at)
-                    continue
-                if task["attempt_count"] >= task["max_attempts"]:
+            for task, slot in self._claim_candidates(conn, _TASK_CANDIDATES, at):
+                if task["settle_as"] is not None:
+                    task_state(conn, task, task["settle_as"], at)
                     continue
                 account_id = task["account_id"]
-                if account_id not in slots:
-                    slots[account_id] = self.available_account_slot(conn, account_id)
-                slot = slots[account_id]
-                if slot is None:
-                    continue
                 account_scope, task_scope = "account:" + account_id, "task:" + task["id"]
                 if db.one(
                     conn,
@@ -864,43 +885,6 @@ class ExecutionStore:
 
     # ===== DirectoryOperation 共同执行所有者（与 Task 共用账号名额与代次规则） =====
 
-    def claim_directory_candidates(self, conn, at):
-        d = db.directory_operations.c
-        order = (d.next_attempt_at, d.created_at, d.id)
-        batch_size = 64
-        query = (
-            select(
-                *order,
-                d.status,
-                d.version,
-                d.current_attempt_id,
-                d.account_id,
-                d.cancel_requested_at,
-                d.attempt_count,
-                d.execution_type,
-                d.scheduled_at,
-                d.max_lateness_seconds,
-                d.retry_policy["max_attempts"].as_integer().label("max_attempts"),
-            )
-            .where(
-                d.status.in_(["QUEUED", "RETRY_WAIT"]),
-                d.next_attempt_at <= at,
-                d.scheduled_at <= at,
-            )
-            .order_by(*order)
-            .limit(batch_size)
-        )
-        page = query
-        while True:
-            rows = db.many(conn, page)
-            yield from rows
-            if len(rows) < batch_size:
-                return
-            last = rows[-1]
-            page = query.where(
-                tuple_(*order) > (last["next_attempt_at"], last["created_at"], last["id"])
-            )
-
     def _cascade_block_dependents(self, conn, parent_operation_id: str, reason: str, at: float):
         from upload_platform.application.service import cascade_block_dependents
 
@@ -929,29 +913,15 @@ class ExecutionStore:
     def claim_directory(self):
         with self.database.transaction() as conn:
             at = self.clock()
-            slots = {}
-            for op in self.claim_directory_candidates(conn, at):
-                if op["cancel_requested_at"] is not None:
-                    directory_state(conn, op, "CANCELLED", at)
-                    self._cascade_block_dependents(conn, op["id"], "parent_directory_cancelled", at)
-                    continue
-                if (
-                    op["status"] == "QUEUED"
-                    and op["attempt_count"] == 0
-                    and op["execution_type"] == "scheduled"
-                    and at - op["scheduled_at"] > op["max_lateness_seconds"]
-                ):
-                    directory_state(conn, op, "EXPIRED", at)
-                    self._cascade_block_dependents(conn, op["id"], "parent_directory_expired", at)
-                    continue
-                if op["attempt_count"] >= op["max_attempts"]:
+            for op, slot in self._claim_candidates(conn, _DIRECTORY_CANDIDATES, at):
+                state = op["settle_as"]
+                if state is not None:
+                    directory_state(conn, op, state, at)
+                    self._cascade_block_dependents(
+                        conn, op["id"], "parent_directory_" + state.lower(), at
+                    )
                     continue
                 account_id = op["account_id"]
-                if account_id not in slots:
-                    slots[account_id] = self.available_account_slot(conn, account_id)
-                slot = slots[account_id]
-                if slot is None:
-                    continue
                 account_scope = "account:" + account_id
                 dir_scope = "directory_operation:" + op["id"]
                 if db.one(

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing, contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from uuid import UUID, uuid4
 from upload_platform.config import Config
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.database import SCHEMA_VERSION, Database
+from upload_platform.infrastructure.engine_isolation import EngineBusy, EngineIsolation
 from upload_platform.infrastructure.files import lexical_root
 from upload_platform.infrastructure.migration import (
     V5_SCHEMA_VERSION,
@@ -212,39 +214,65 @@ def validate_profile(profile):
 
 
 def _verify_pe_x64_executable(executable: Path):
+    import pywintypes
+    import win32file
+
     st = executable.lstat()
     if (st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) or not executable.is_file():
         raise ValueError("Expected a regular Windows executable")
-    with executable.open("rb") as stream:
-        if stream.read(2) != b"MZ":
-            raise ValueError("Expected a Windows executable")
-        stream.seek(0x3C)
-        stream.seek(int.from_bytes(stream.read(4), "little"))
-        if stream.read(6) != b"PE\0\0\x64\x86":
-            raise ValueError("Expected an x64 engine")
+    # The CRT's open() loses the distinction between access denied and a sharing violation.
+    try:
+        handle = win32file.CreateFile(
+            str(executable),
+            win32file.GENERIC_READ,
+            win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE,
+            None,
+            win32file.OPEN_EXISTING,
+            0,
+            None,
+        )
+        with closing(handle):
+            header = win32file.ReadFile(handle, 64)[1]
+            if len(header) != 64 or header[:2] != b"MZ":
+                raise ValueError("Expected a Windows executable")
+            win32file.SetFilePointer(handle, int.from_bytes(header[60:], "little"), 0)
+            if win32file.ReadFile(handle, 6)[1] != b"PE\0\0\x64\x86":
+                raise ValueError("Expected an x64 engine")
+    except pywintypes.error as exc:
+        if exc.winerror in (32, 33):
+            raise EngineBusy(executable, "读取 EXE", exc.winerror) from exc
+        raise OSError(str(exc)) from exc
+
+
+def _check_image(executable, expected):
+    _verify_pe_x64_executable(executable)
+    try:
+        output = subprocess.check_output(
+            [str(executable), "capabilities"],
+            cwd=executable.parent,
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            encoding="utf-8",
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise EngineBusy(executable, "capabilities 超时", 258) from exc
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (32, 33) and exc.filename in (None, str(executable)):
+            raise EngineBusy(executable, "启动 capabilities", exc.winerror) from exc
+        raise
+    if json.dumps(json.loads(output), sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("Unexpected engine capabilities")
+    return expected
 
 
 def engine_capabilities(directory, build_id):
     if not BUILD_ID.fullmatch(build_id) or build_id.lower().endswith("-fixture"):
         fail("便携版需要正式 B 站引擎构建号")
     try:
-        expected = load_json(directory / "capabilities.json")
-        executable = directory / ENGINE
-        _verify_pe_x64_executable(executable)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        actual = json.loads(
-            subprocess.check_output(
-                [str(executable), "capabilities"],
-                cwd=directory,
-                timeout=10,
-                stderr=subprocess.DEVNULL,
-                creationflags=flags,
-                encoding="utf-8",
-            )
-        )
+        actual = load_json(directory / "capabilities.json")
         if (
             not isinstance(actual, dict)
-            or actual != expected
             or actual.get("engine_build_id") != build_id
             or type(actual.get("protocol_version")) is not int
             or actual["protocol_version"] != 1
@@ -262,7 +290,7 @@ def engine_capabilities(directory, build_id):
             or actual["metadata_limits"]["part_count"] < 3
         ):
             raise ValueError("Incompatible capability output")
-        return actual
+        return _check_image(directory / ENGINE, actual)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         raise Problem("portable_engine", f"B 站引擎缺失、无法运行或能力不符\n{directory}") from exc
 
@@ -271,24 +299,10 @@ def baidu_engine_capabilities(directory, build_id):
     if not BUILD_ID.fullmatch(build_id) or build_id.lower().endswith("-fixture"):
         fail("便携版需要正式百度网盘引擎构建号")
     try:
-        expected = load_json(directory / "capabilities.json")
-        executable = directory / BAIDU_ENGINE
-        _verify_pe_x64_executable(executable)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        actual = json.loads(
-            subprocess.check_output(
-                [str(executable), "capabilities"],
-                cwd=directory,
-                timeout=10,
-                stderr=subprocess.DEVNULL,
-                creationflags=flags,
-                encoding="utf-8",
-            )
-        )
+        actual = load_json(directory / "capabilities.json")
         login_interaction = actual.get("login_interaction") if isinstance(actual, dict) else None
         if (
             not isinstance(actual, dict)
-            or actual != expected
             or actual.get("engine_build_id") != build_id
             or type(actual.get("protocol_version")) is not int
             or actual["protocol_version"] != 1
@@ -309,7 +323,7 @@ def baidu_engine_capabilities(directory, build_id):
             or login_interaction.get("image_type") != "image/png"
         ):
             raise ValueError("Incompatible baidu capability output")
-        return actual
+        return _check_image(directory / BAIDU_ENGINE, actual)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         raise Problem(
             "portable_engine", f"百度网盘引擎缺失、无法运行或能力不符\n{directory}"
@@ -434,7 +448,7 @@ class Portable:
         stable_directory(data / "logs", exists=False)
         return data
 
-    def bundle_engines(self):
+    def bundle_declarations(self):
         try:
             manifest = load_json(self.bundle / "release.json")
             release = manifest["release"]
@@ -467,14 +481,25 @@ class Portable:
         bilibili = None
         if bili_build_id is not None:
             engine = self.bundle / "engines" / bili_build_id
-            engine_capabilities(engine, bili_build_id)
             bilibili = (bili_build_id, engine)
         baidu = None
         if baidu_build_id is not None:
             engine = self.bundle / "engines" / baidu_build_id
-            baidu_engine_capabilities(engine, baidu_build_id)
             baidu = (baidu_build_id, engine)
         return {"release": release, "bilibili": bilibili, "baidu": baidu}
+
+    @staticmethod
+    def check_engine(info, platform):
+        build, directory = info[platform]
+        check = engine_capabilities if platform == "bilibili" else baidu_engine_capabilities
+        check(directory, build)
+
+    def bundle_engines(self):
+        info = self.bundle_declarations()
+        for platform in ("bilibili", "baidu"):
+            if info[platform]:
+                self.check_engine(info, platform)
+        return info
 
     def bundle_engine(self):
         info = self.bundle_engines()
@@ -658,6 +683,49 @@ class Portable:
         owned.append((process, token))
         return StartedRole(process, startup_error_path(data, role, token))
 
+    @staticmethod
+    def _builds(info):
+        return {p: info[p][0] for p in ("bilibili", "baidu") if info[p]}
+
+    def _isolation(self, info, instance, worker_present=None):
+        return EngineIsolation(
+            instance,
+            self._builds(info),
+            lambda p: self.check_engine(info, p),
+            worker_present=worker_present,
+        )
+
+    @staticmethod
+    def _check_platforms(info, platforms, isolation):
+        for name, label, required in (
+            ("bilibili", "B 站", ("multipart", "self_only")),
+            ("baidu", "百度网盘", ("file_set", "empty_dir", "zero_byte", "conflict_fail")),
+        ):
+            if not info[name]:
+                continue
+            entry = platforms.get(name) or {}
+            capabilities = entry.get("capabilities", {})
+            waiting = isolation is not None and isolation.reason(name) == "engine_unavailable"
+            enabled = not waiting
+            remote = ("login", "remote_query")
+            if name == "baidu":
+                remote += ("remote_directory_browse",)
+            if (
+                not entry.get("configured")
+                or entry.get("engine_build") != info[name][0]
+                or not all(capabilities.get(key) for key in required)
+                or entry.get("enabled") is not enabled
+                or (
+                    waiting
+                    and (
+                        entry.get("reason") != "engine_unavailable"
+                        or capabilities.get("login_reason") != "engine_unavailable"
+                    )
+                )
+                or any(capabilities.get(key) is not enabled for key in remote)
+            ):
+                fail(f"API 报告的{label}引擎构建或能力不符")
+
     def start(self, *, data_dir, expected_deployment=None, worker=True):
         with self.operation():
             data = self.data_directory(data_dir)
@@ -686,11 +754,14 @@ class Portable:
                     "此配置已有运行中的 Worker，副本演练模式（--no-worker）禁止在有 Worker 运行时启动",
                     worker_record,
                 )
-            bundle_info = self.bundle_engines()
+            bundle_info = self.bundle_declarations()
             release = bundle_info["release"]
+            builds = self._builds(bundle_info)
             for record in (server, worker_record):
                 if record and (
-                    Path(record["bundle"]) != self.bundle or record.get("release") != release
+                    Path(record["bundle"]) != self.bundle
+                    or record.get("release") != release
+                    or record.get("engine_builds", None if len(builds) == 2 else builds) != builds
                 ):
                     owner_conflict(
                         "后台来自其他解压目录或旧版本，请先用原工作区绑定正常退出", record
@@ -699,6 +770,23 @@ class Portable:
                     fail("上传平台正在退出，请稍后再启动")
             if server is None:
                 check_port(self.api_port)
+            isolation = None
+            if len(builds) == 2:
+                survivor = server or worker_record
+                instance = survivor.get("engine_instance") if survivor else uuid4().hex
+                if not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
+                    fail("存活后台缺少有效的引擎实例记录")
+                isolation = self._isolation(bundle_info, instance)
+                for record in (server, worker_record):
+                    if record and record.get("engine_instance") != instance:
+                        owner_conflict("后台使用的引擎构建或实例不符", record)
+            for platform in builds:
+                if isolation:
+                    isolation.probe(platform, startup=True)
+                else:
+                    self.check_engine(bundle_info, platform)
+            if isolation and len(isolation.paused()) >= (2 if worker else 1):
+                raise Problem("portable_engine", isolation.warning())
             if deployment is None:
                 staged = data / INITIAL_CORE
                 database = Database(Config(staged, api_url=self.api_url))
@@ -718,6 +806,8 @@ class Portable:
                 has_bilibili=bundle_info["bilibili"] is not None,
                 has_baidu=bundle_info["baidu"] is not None,
             )
+            if isolation:
+                env["UPLOAD_PLATFORM_ENGINE_INSTANCE"] = isolation.instance
             before = activity_count(db_file)
             owned = []
             try:
@@ -732,41 +822,16 @@ class Portable:
                     return self.health(deployment)
 
                 self.wait(server_ready, server_process, "API 或数据库")
-                platforms = {entry["id"]: entry for entry in self.diagnostics("platforms")["items"]}
-                if bundle_info["bilibili"] is not None:
-                    bili_id = bundle_info["bilibili"][0]
-                    platform = platforms.get("bilibili")
-                    if (
-                        not platform
-                        or not platform["enabled"]
-                        or platform["engine_build"] != bili_id
-                        or not all(
-                            platform["capabilities"].get(key)
-                            for key in ("login", "multipart", "self_only", "remote_query")
-                        )
-                    ):
-                        fail("API 报告的 B 站引擎构建或能力不符")
-                if bundle_info["baidu"] is not None:
-                    baidu_id = bundle_info["baidu"][0]
-                    baidu_platform = platforms.get("baidu")
-                    if (
-                        not baidu_platform
-                        or not baidu_platform["enabled"]
-                        or baidu_platform["engine_build"] != baidu_id
-                        or not all(
-                            baidu_platform["capabilities"].get(key)
-                            for key in (
-                                "login",
-                                "file_set",
-                                "empty_dir",
-                                "zero_byte",
-                                "conflict_fail",
-                                "remote_query",
-                                "remote_directory_browse",
-                            )
-                        )
-                    ):
-                        fail("API 报告的百度网盘引擎构建或能力不符")
+
+                def platform_report():
+                    return {entry["id"]: entry for entry in self.diagnostics("platforms")["items"]}
+
+                paused = isolation and isolation.paused()
+                platforms = platform_report()
+                if isolation and paused != isolation.paused():
+                    # A background probe or a live request changed state during the API read.
+                    platforms = platform_report()
+                self._check_platforms(bundle_info, platforms, isolation if worker else None)
                 if worker:
                     worker_process = None
                     if worker_record is None:
@@ -787,6 +852,8 @@ class Portable:
                         )
 
                     self.wait(worker_ready, worker_process, "Worker 心跳")
+                    if isolation and len(isolation.paused()) == 2:
+                        raise Problem("portable_engine", isolation.warning())
             except Exception:
                 if owned and activity_count(db_file) == before:
                     for process, token in reversed(owned):
@@ -809,6 +876,9 @@ class Portable:
                     "deployment_id": deployment,
                     "started_roles": started,
                     "worker_enabled": True,
+                    **(
+                        {"warning": isolation.warning()} if isolation and isolation.paused() else {}
+                    ),
                 }
             started = ["server"] if server is None else []
             status = "started" if started else "reused"
@@ -1002,17 +1072,39 @@ def serve(portable, role, deployment, token):
         fail(f"原数据库的部署编号不符\n{config.database}")
     flag = Event()
     with exclusive(portable.home / f"{role}.lock"):
+        info = portable.bundle_declarations()
         record = {
             "role": role,
             "pid": os.getpid(),
             "bundle": str(portable.bundle),
-            "release": load_json(portable.bundle / "release.json")["release"],
+            "release": info["release"],
+            "engine_builds": portable._builds(info),
             "data": str(config.database.parent.parent),
             "api_url": portable.api_url,
             "creation_time": process_creation(win32api.GetCurrentProcess()),
             "deployment_id": deployment,
             "token": token,
         }
+        instance = os.environ.get("UPLOAD_PLATFORM_ENGINE_INSTANCE")
+        if instance:
+            for platform, image in (("bilibili", ENGINE), ("baidu", BAIDU_ENGINE)):
+                engine = getattr(config, platform)
+                build, directory = info[platform]
+                if (
+                    engine.build_id != build
+                    or engine.executable != directory / image
+                    or engine.capabilities_file != directory / "capabilities.json"
+                ):
+                    fail("后台引擎配置与发行包不符")
+
+            def worker_present():
+                return portable.record("worker", deployment, config.data_dir.parent) is not None
+
+            isolation = portable._isolation(
+                info, instance, worker_present if role == "server" else None
+            )
+            config = replace(config, isolation=isolation)
+            record["engine_instance"] = instance
         database = Database(config)
         try:
             if role == "worker":
@@ -1043,6 +1135,8 @@ def serve(portable, role, deployment, token):
                 while not flag.wait(0.25):
                     if marker.exists():
                         flag.set()
+                    elif worker is not None and config.isolation:
+                        config.isolation.poll()
 
             Thread(target=stop_requested, daemon=True).start()
             if not portable.marker(token).exists():

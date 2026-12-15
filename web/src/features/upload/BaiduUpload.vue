@@ -34,6 +34,7 @@ const platformError = ref('')
 const recentError = ref('')
 let active = true
 let recentRequest: AbortController | undefined
+let platformRequest: AbortController | undefined
 let browseRequest: AbortController | undefined
 let directoryEdited = false
 
@@ -58,12 +59,15 @@ const preview = ref<DraftPreviewResponse | null>(null)
 const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview(true)
 const pickerBusy = ref(false)
 const submitBusy = ref(false)
+const engineWaiting = ref(false)
 const {
   accounts: baiduAccounts, selected: activeAccount, error: accountError,
   loaded: accountsLoaded, loading: accountsLoading, refresh: refreshAccounts,
-} = useBaiduAccounts(deploymentId, accountId, selectInitial, bindingChanged)
+} = useBaiduAccounts(deploymentId, accountId, selectInitial, bindingChanged, engineWaiting, loadPlatform)
 const canQueue = computed(() => !!deploymentId.value && activeAccount.value?.enabled && !!activeAccount.value.remote_user_id)
-const canBrowse = computed(() => canQueue.value && activeAccount.value?.availability === 'ready')
+const canBrowse = computed(() => canQueue.value && activeAccount.value?.availability === 'ready'
+  && !engineWaiting.value && baiduPlatform.value?.enabled !== false
+  && baiduPlatform.value?.capabilities.remote_directory_browse !== false)
 const recentDirs = computed(() => activeAccount.value?.preferences?.recent_remote_directories ?? [])
 const canToggleTopDir = computed(() => selectedPaths.value.length <= 1)
 
@@ -201,6 +205,10 @@ async function browseRemote(dir: string) {
   } catch (failure) {
     if (browseRequest !== controller || bindingChanged(failure)) return
     browserError.value = message(failure)
+    if (failure instanceof ApiError && failure.code === 'engine_unavailable') {
+      engineWaiting.value = true
+      void loadPlatform()
+    }
     if (failure instanceof ApiError && ['credential_invalid', 'account_blocked', 'account_disabled'].includes(failure.code)) {
       void refreshAccounts()
     }
@@ -333,14 +341,25 @@ async function loadRecentBatches() {
   }
 }
 
-async function loadPlatform() {
-  platformError.value = ''
+async function loadPlatform(automatic = false) {
+  const deployment = deploymentId.value
+  if (!deployment || !active || (automatic && platformRequest)) return
+  platformRequest?.abort()
+  const current = new AbortController()
+  platformRequest = current
+  const timeout = window.setTimeout(() => current.abort(), 15000)
   try {
-    const page = await get<Page<Platform>>('/platforms', AbortSignal.timeout(15000), deploymentId.value)
+    const page = await get<Page<Platform>>('/platforms', current.signal, deployment)
+    if (current !== platformRequest || !active || deploymentId.value !== deployment) return
     baiduPlatform.value = page.items.find(item => item.id === 'baidu')
-    if (!baiduPlatform.value) platformError.value = '尚未配置百度网盘平台'
+    engineWaiting.value = baiduPlatform.value?.reason === 'engine_unavailable'
+    platformError.value = baiduPlatform.value ? '' : '尚未配置百度网盘平台'
   } catch (failure) {
+    if (current !== platformRequest || !active || deploymentId.value !== deployment) return
     if (!bindingChanged(failure)) platformError.value = message(failure)
+  } finally {
+    window.clearTimeout(timeout)
+    if (platformRequest === current) platformRequest = undefined
   }
 }
 
@@ -383,6 +402,7 @@ async function load() {
 onMounted(load)
 onBeforeUnmount(() => {
   active = false
+  platformRequest?.abort()
   closeBrowser()
   recentRequest?.abort()
   if (!deploymentId.value || submitBusy.value) return
@@ -412,9 +432,12 @@ onBeforeUnmount(() => {
     <ElButton v-if="!deploymentId" :loading="loading" @click="load">重试连接</ElButton>
   </p>
   <p v-if="platformError" class="notice error" role="alert">
-    平台读取失败。{{ platformError }} <ElButton @click="loadPlatform">重试读取平台</ElButton>
+    平台读取失败。{{ platformError }} <ElButton @click="loadPlatform()">重试读取平台</ElButton>
   </p>
-  <p v-if="baiduPlatform && !baiduPlatform.enabled" class="notice">
+  <p v-if="engineWaiting" class="notice">
+    百度网盘引擎暂不可用，目录浏览已暂停。仍可手动填写目标目录并在本地排队，恢复后符合条件的任务会自动继续。
+  </p>
+  <p v-else-if="baiduPlatform && !baiduPlatform.enabled" class="notice">
     百度网盘引擎尚未就绪（{{ baiduPlatform.reason || '未配置' }}），请先在设置页核对引擎配置。
   </p>
 

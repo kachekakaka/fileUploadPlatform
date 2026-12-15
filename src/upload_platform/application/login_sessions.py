@@ -3,6 +3,7 @@
 import base64
 from datetime import datetime, timezone
 import json
+import os
 import queue
 import struct
 import threading
@@ -18,7 +19,12 @@ from upload_platform.application.accounts import MaintenanceRequest, ProcessIden
 from upload_platform.application.contracts import Empty, StrictModel
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
-from upload_platform.infrastructure.windows import JobHost, stop_verified
+from upload_platform.infrastructure.windows import (
+    EngineImageBusy,
+    JobHost,
+    ProcessNotStarted,
+    stop_verified,
+)
 
 
 class LoginRequest(StrictModel):
@@ -378,9 +384,9 @@ class LoginSessions:
             if "platform" in body.model_fields_set and body.platform != acct["platform"]:
                 raise Problem("invalid_account", "请求平台与目标账号所属平台不符", 409)
             platform = acct["platform"]
-        caps = self.capabilities()["gui_login"]
-        platform_status = (caps.get("by_platform") or {}).get(platform)
-        if not platform_status or not platform_status["available"]:
+        platform_status = self._platform_login_status(platform)
+        # The idempotent maintenance path replays previous receipts before its engine check.
+        if not platform_status["available"] and not self.database.config.engine_reason(platform):
             raise Problem(
                 "engine_interaction_incompatible",
                 f"当前 {platform} 引擎不支持界面扫码，请配置或升级对应版本",
@@ -496,10 +502,30 @@ class LoginSessions:
                 .values(execution={**operation["execution"], "exit_confirmed": True})
             )
 
-    def _unstarted(self, identifier, generation):
+    def _unstarted(self, identifier, generation, *, rejected=None, original=None):
         with self.database.transaction() as conn:
             operation = db.get(conn, db.account_maintenance, identifier)
-            if operation["status"] != "WAITING" or operation["generation"] != generation:
+            execution = operation["execution"]
+            if operation["generation"] != generation:
+                raise Problem("maintenance_fenced", "扫码会话代次已改变", 409)
+            if rejected is not None:
+                meta = execution["login_session"]
+                if (
+                    operation["status"] != "STARTING"
+                    or execution.get("pid")
+                    or execution.get("coordinator_pid") != os.getpid()
+                    or meta.get("owner") != self.owner
+                    or not meta.get("owner_active")
+                    or operation["account_id"] != original["account_id"]
+                    or operation["old_credential_reference"] != original["old_credential_reference"]
+                ):
+                    raise Problem("maintenance_fenced", "扫码会话归属已改变", 409)
+                execution = {
+                    **execution,
+                    "exit_proof": "create_process_rejected",
+                    "login_session": {**meta, "error": rejected},
+                }
+            elif operation["status"] != "WAITING":
                 raise Problem("maintenance_fenced", "扫码会话已经启动", 409)
             directory = self.database.config.data_dir / "maintenance" / identifier
             directory.mkdir(parents=True, exist_ok=True)
@@ -509,7 +535,7 @@ class LoginSessions:
                 .values(
                     status="VERIFYING",
                     execution={
-                        **operation["execution"],
+                        **execution,
                         "exit_confirmed": True,
                         "never_started": True,
                         "result_path": str(directory / "result.json"),
@@ -758,6 +784,11 @@ class LoginSessions:
                         _, started = self.accounts.start(identifier, uid())
                         break
                     except Problem as exc:
+                        if exc.code in ("engine_unavailable", "engine_incompatible"):
+                            self._set(identifier, generation, error=exc.code)
+                            self._unstarted(identifier, generation)
+                            self._finish(identifier, generation)
+                            return
                         if exc.code != "maintenance_waiting":
                             raise
                 self._set(identifier, generation, phase="waiting_for_executions")
@@ -773,13 +804,25 @@ class LoginSessions:
                     ProcessIdentity(**{k: value[k] for k in ("pid", "creation_time", "assigned")}),
                 )
 
-            host = JobHost(
-                started["execution"],
-                persist,
-                command=started["command"],
-                output_limit=192 * 1024,
-                output_queue_size=8,
-            )
+            try:
+                host = JobHost(
+                    started["execution"],
+                    persist,
+                    command=started["command"],
+                    output_limit=192 * 1024,
+                    output_queue_size=8,
+                    classify_start=True,
+                    isolation=self.database.config.isolation,
+                )
+            except ProcessNotStarted as exc:
+                error = (
+                    "engine_unavailable"
+                    if isinstance(exc, EngineImageBusy)
+                    else "login_launch_failed"
+                )
+                self._unstarted(identifier, generation, rejected=error, original=operation)
+                self._finish(identifier, generation)
+                return
             host.send({**started["engine_request"], "interaction_mode": "machine"})
             last_seq = 0
             startup_deadline = time.monotonic() + 75

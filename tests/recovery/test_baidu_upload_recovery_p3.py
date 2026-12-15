@@ -1,6 +1,7 @@
 """P3 跨仓故障恢复与远端回查矩阵：使用真实编译的 baidu-upload-engine (protocol-fixture) 验证全套上传边界与恢复决策。"""
 
 import hashlib
+from contextlib import ExitStack
 from dataclasses import replace
 import multiprocessing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +36,7 @@ from upload_platform.domain.core import uid
 from upload_platform.execution.leases import ExecutionStore
 from upload_platform.execution.runtime import Supervisor, Worker
 from upload_platform.infrastructure import database as db
-from test_engine_launch import lock_engine_image
+from helpers.engine_isolation import isolate, lock_engine_image
 
 
 def _find_fixture_exe() -> Path | None:
@@ -496,6 +497,147 @@ def test_locked_engine_releases_baidu_slot_for_next_file(tmp_path, clock, cancel
         fixture.close()
 
 
+@pytest.mark.parametrize(
+    "window", ["launch", "normal", "takeover", "uncertain", "dir", "dir_takeover"]
+)
+def test_isolated_baidu_waits_on_original_work(tmp_path, clock, monkeypatch, window):
+    from upload_platform.adapters.baidu import runtime
+
+    exe = _find_fixture_exe()
+    if not exe:
+        pytest.skip("requires baidu protocol fixture")
+    fixture = ConfigurableMockBaidu()
+    cfg = _make_config(tmp_path, exe, fixture.base_url)
+    database = db.Database(cfg)
+    service = Service(database, clock)
+    directory = window.startswith("dir")
+    try:
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            account = _login_baidu(api)
+        database.initialize()
+        isolation, image = isolate(database, tmp_path, "baidu")
+        source = tmp_path / "source"
+        (source / "folder").mkdir(parents=True)
+        (source / "file").write_bytes(b"fixture")
+        work = uid()
+        unit = dict(
+            id="u",
+            mode="file_set",
+            directories=[dict(id="d", relative_path="folder")],
+            files=[dict(asset="file", relative_path="file")],
+            targets=[
+                dict(
+                    platform="baidu",
+                    account=account,
+                    options=dict(remote_directory="/", conflict_policy="fail"),
+                )
+            ],
+        )
+        manifest = dict(
+            version=2,
+            work=dict(id=work, title="isolation"),
+            assets=dict(files=[dict(id="file", path="file")]),
+            upload_units=[unit],
+        )
+        service.registration(uid(), Registration(directory=str(source), manifest=manifest))
+        _, batch = service.submit(work, uid(), Submission(directory=str(source), manifest=manifest))
+        store = ExecutionStore(database, clock=clock)
+        store.register()
+        original = store.claim_directory() if directory else store.claim()
+        read = service.directory_operation if directory else service.task
+        item = original["operation_id" if directory else "task_id"]
+        other = (
+            batch["tasks"][0]["task_id"]
+            if directory
+            else batch["directory_operations"][0]["directory_operation_id"]
+        )
+        if window == "launch":
+            with lock_engine_image(image):
+                Supervisor(store).execute(original)
+                assert read(item)["status"] == "FAILED"
+                assert isolation.paused() == ("baidu",)
+                assert store.claim_directory() is None
+                assert service.directory_operation(other)["attempt"] is None
+            isolation.probe("baidu", startup=True)
+            successor = store.claim_directory()
+            assert successor["operation_id"] == other
+            Supervisor(store).execute_directory(successor)
+            assert service.directory_operation(other)["status"] == "SUCCEEDED"
+            assert read(item)["status"] == "FAILED" and fixture.mkdir_calls == ["/folder"]
+            return
+
+        if window == "uncertain":
+            fixture.drop_on_create_paths.add("/file")
+        original_result = runtime.read_baidu_result
+        calls = []
+        inspect = runtime.inspect_operation
+
+        def counted(config, operation):
+            calls.append(operation)
+            return inspect(config, operation)
+
+        # Lose only the final reply. The real engine's receipts and checkpoints remain intact.
+        monkeypatch.setattr(runtime, "read_baidu_result", lambda *_: None)
+        monkeypatch.setattr(runtime, "inspect_operation", counted)
+        takeover = ExecutionStore(database, clock=clock)
+        takeover.register()
+        claim = takeover.recovery_claim_directory if directory else takeover.recovery_claim
+        supervisor = Supervisor(takeover)
+        recover = supervisor.recover_directory if directory else supervisor.recover
+        with ExitStack() as locks:
+
+            def interrupt(stage):
+                if stage == "after_result_before_commit":
+                    locks.enter_context(lock_engine_image(image))
+                    if window.endswith("takeover"):
+                        raise RuntimeError("lost worker after exit proof")
+
+            first = Supervisor(store, fault=interrupt)
+            (first.execute_directory if directory else first.execute)(original)
+            if window.endswith("takeover"):
+                clock.value += cfg.lease_seconds + 1
+                recover(claim())
+            waiting = read(item)
+            attempt = waiting["attempt"]
+            assert waiting["status"] == "RECOVERY_PENDING", waiting
+            assert attempt["exit_confirmed"] and attempt["permission_at"] is not None
+            assert attempt["error"] == "baidu_inspect_pending"
+            operation = attempt["execution"]["operation_id"]
+            assert calls == [operation] and isolation.paused() == ("baidu",)
+            with database.read() as conn:
+                events = list(conn.scalars(select(db.events.c.id)))
+            for _ in range(3):
+                clock.value += cfg.lease_seconds + 1
+                assert claim() is None and store.claim() is None and store.claim_directory() is None
+            assert read(item)["attempt"] == attempt and calls == [operation]
+            with database.read() as conn:
+                assert list(conn.scalars(select(db.events.c.id))) == events
+                assert (
+                    len(db.many(conn, select(db.leases).where(db.leases.c.released_at.is_(None))))
+                    == 2
+                )
+        isolation.probe("baidu", startup=True)
+        recover(claim())
+        assert calls == [operation, operation]
+        expected = "UNCERTAIN" if window == "uncertain" else "SUCCEEDED"
+        assert read(item)["status"] == expected and read(item)["attempt"]["id"] == original["id"]
+        monkeypatch.setattr(runtime, "read_baidu_result", original_result)
+        _drain_sync(takeover, supervisor)
+        assert fixture.mkdir_calls == ["/folder"] and len(fixture.create_calls) <= 1
+        assert (service.task if directory else service.directory_operation)(other)[
+            "status"
+        ] == "SUCCEEDED"
+        with database.read() as conn:
+            assert not db.many(conn, select(db.leases).where(db.leases.c.released_at.is_(None)))
+    finally:
+        database.close()
+        fixture.close()
+
+
 def test_p3_file_modes_zero_byte_rapid_upload_conflict_fail_and_dir_reuse_vs_file_conflict(
     tmp_path, clock
 ):
@@ -722,6 +864,7 @@ def test_p3_real_process_kill_mid_chunk_cross_process_resume_and_same_size_tampe
             _, sub1 = service.submit(w1, uid(), Submission(directory=str(work_dir), manifest=m1))
             task_id = sub1["tasks"][0]["task_id"]
 
+            isolation, image = isolate(database, tmp_path, "baidu")
             store = ExecutionStore(database, clock=clock)
             store.register()
             orig_event = store.baidu_event
@@ -749,12 +892,25 @@ def test_p3_real_process_kill_mid_chunk_cross_process_resume_and_same_size_tampe
             store.baidu_event = hard_kill_after_chunk_0
             att1 = store.claim()
             assert att1 is not None
-            Supervisor(store).execute(att1)
+            with ExitStack() as locks:
+
+                def lock_inspection(point):
+                    if point == "after_result_before_commit":
+                        locks.enter_context(lock_engine_image(image))
+
+                Supervisor(store, fault=lock_inspection).execute(att1)
             store.baidu_event = orig_event
             fixture.pause_chunk_gate = None
             gate1.set()
 
             assert killed["done"] is True
+            pending = service.task(task_id)
+            assert pending["status"] == "RECOVERY_PENDING"
+            assert pending["attempt"]["error"] == "baidu_inspect_pending"
+            clock.value += cfg.lease_seconds + 1
+            assert store.recovery_claim() is None
+            isolation.probe("baidu", startup=True)
+            Supervisor(store).recover(store.recovery_claim())
             mid_state = service.task(task_id)
             assert mid_state["status"] == "RETRY_WAIT"
             assert mid_state["attempt"]["error"] == "interrupted_during_chunks"

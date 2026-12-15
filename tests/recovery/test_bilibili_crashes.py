@@ -22,7 +22,7 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import stop_verified
 from upload_platform.infrastructure.files import read_manifest
 from test_bilibili_runtime import setup_bilibili as setup_bilibili
-from test_engine_launch import lock_engine_image
+from helpers.engine_isolation import lock_engine_image
 from test_process_crashes import env_for, wait_until
 
 

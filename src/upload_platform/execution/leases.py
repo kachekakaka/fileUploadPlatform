@@ -99,6 +99,11 @@ class ExecutionStore:
     def _claim_candidates(self, conn, query, at):
         """按队列顺序返回需要收尾的项或有可用名额的项。"""
         slots = {}
+        paused = self.config.isolation and self.config.isolation.paused()
+        if paused:
+            c = query.selected_columns
+            blocked = select(db.accounts.c.id).where(db.accounts.c.platform.in_(paused))
+            query = query.where(c.account_id.not_in(blocked) | c.settle_as.is_not(None))
         page = query
         while True:
             rows = conn.execute(page, {"claim_at": at}).mappings().all()
@@ -563,6 +568,31 @@ class ExecutionStore:
                 at=at,
             )
 
+    def await_baidu_inspection(self, original, *, directory, recovery=False):
+        owned = self.owned_directory if directory else self.owned
+        change_state = directory_state if directory else task_state
+        table = db.directory_attempts if directory else db.attempts
+        with self.database.transaction() as conn:
+            owner, attempt = owned(conn, original, recovery)
+            if not attempt["exit_confirmed"] or attempt["execution"].get("adapter") != "baidu":
+                raise Problem("exit_unconfirmed", "尚无百度执行树退出证明", 409)
+            if owner["status"] != "RECOVERY_PENDING":
+                change_state(conn, owner, "RECOVERY_PENDING", self.clock())
+            if attempt["error"] != "baidu_inspect_pending":
+                conn.execute(
+                    update(table)
+                    .where(table.c.id == attempt["id"])
+                    .values(error="baidu_inspect_pending")
+                )
+
+    def _inspection_paused(self, attempt):
+        return (
+            attempt["error"] == "baidu_inspect_pending"
+            and attempt["exit_confirmed"]
+            and attempt["execution"].get("adapter") == "baidu"
+            and self.config.engine_reason("baidu") == "engine_unavailable"
+        )
+
     def recovery_claim(self):
         with self.database.transaction() as conn:
             at = self.clock()
@@ -573,6 +603,8 @@ class ExecutionStore:
                 .order_by(db.attempts.c.started_at),
             )
             for attempt in candidates:
+                if self._inspection_paused(attempt):
+                    continue
                 if attempt["recovery_owner"]:
                     if attempt["recovery_expires"] > at:
                         continue
@@ -1211,6 +1243,8 @@ class ExecutionStore:
                 .order_by(db.directory_attempts.c.started_at),
             )
             for attempt in candidates:
+                if self._inspection_paused(attempt):
+                    continue
                 if attempt["recovery_owner"]:
                     if attempt["recovery_expires"] > at:
                         continue

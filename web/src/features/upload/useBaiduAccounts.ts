@@ -6,6 +6,7 @@ import { message } from '../../shared/display'
 export function useBaiduAccounts(
   deployment: Ref<string>, accountId: Ref<string>, selectInitial: (account: Account) => void,
   bindingChanged: (failure: unknown) => boolean,
+  engineWaiting: Ref<boolean>, refreshPlatform: (automatic?: boolean) => Promise<void>,
 ) {
   const accounts = ref<Account[]>([])
   const selected = computed(() => accounts.value.find(a => a.id === accountId.value))
@@ -27,11 +28,16 @@ export function useBaiduAccounts(
     if (document.hidden || !deployment.value || loading.value) return
     const waiting = selected.value && recovering(selected.value) ? [selected.value]
       : accounts.value.some(a => a.availability === 'ready') ? [] : accounts.value.filter(recovering)
-    if (!waiting.length) return
-    const state = JSON.stringify(waiting.map(a => [a.id, a.block_reasons]))
+    if (!waiting.length && !engineWaiting.value) { lastState = ''; return }
+    const state = JSON.stringify([engineWaiting.value, waiting.map(a => [a.id, a.block_reasons])])
     delay = state === lastState ? Math.min(delay * 2, 30000) : 2000
     lastState = state
-    timer = window.setTimeout(() => void refresh(true), delay)
+    timer = window.setTimeout(() => {
+      if (document.hidden || !deployment.value) return
+      if (engineWaiting.value) void refreshPlatform(true)
+      if (waiting.length) void refresh(true)
+      else schedule()
+    }, delay)
   }
 
   async function refresh(auto = false) {
@@ -77,9 +83,13 @@ export function useBaiduAccounts(
   }
   function visibility() {
     if (document.hidden) stop()
-    else if (deployment.value) void refresh()
+    else if (deployment.value) {
+      if (engineWaiting.value) void refreshPlatform()
+      void refresh()
+    }
   }
   watch(accountId, () => { lastState = ''; schedule() })
+  watch(engineWaiting, schedule)
   watch(deployment, id => { if (!id) stop() })
   onMounted(() => document.addEventListener('visibilitychange', visibility))
   onBeforeUnmount(() => {

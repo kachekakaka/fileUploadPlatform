@@ -262,7 +262,16 @@ def get_platform(platform_id: str) -> PlatformSpec:
 def list_platform_descriptors(
     config: object, login_capabilities: dict, available_accounts: dict[str, int]
 ) -> list[dict]:
-    return [
+    items = [
         spec.describe(config, login_capabilities, available_accounts.get(spec.id, 0))
         for spec in REGISTRY.values()
     ]
+    for entry in items:
+        reason = config.engine_reason(entry["id"])
+        if entry["enabled"] and reason:
+            entry.update(enabled=False, reason=reason)
+            capabilities = entry["capabilities"]
+            capabilities.update(login=False, login_reason=reason, remote_query=False)
+            if "remote_directory_browse" in capabilities:
+                capabilities["remote_directory_browse"] = False
+    return items

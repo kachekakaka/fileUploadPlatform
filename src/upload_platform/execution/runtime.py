@@ -103,6 +103,7 @@ class Supervisor:
                 self.fault,
                 command=command,
                 classify_start=True,
+                isolation=self.store.config.isolation,
             )
         except BadExecutableFormat as exc:
             error = f"engine_invalid_executable_format:{exc.winerror}"

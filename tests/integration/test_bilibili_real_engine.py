@@ -141,6 +141,118 @@ def bilibili_work(work_factory):
     return create
 
 
+@pytest.mark.skipif(not os.getenv("BAIDU_FIXTURE_ENGINE_EXE"), reason="requires both engines")
+def test_paused_baidu_backlog_allows_one_mixed_receipt_and_bilibili_execution(
+    real_bilibili, bilibili_work, tmp_path, clock
+):
+    from sqlalchemy import select
+    from helpers.claim_queue import count_claim_reads, queue_settlements
+    from helpers.engine_isolation import isolate, lock_engine_image
+    from test_baidu_real_engine_p2 import _make_baidu_config
+    from upload_platform.infrastructure import database as db
+
+    service, (_, remote, _) = real_bilibili
+    service.clock = clock
+    database = service.database
+    baidu = _make_baidu_config(
+        tmp_path, Path(os.environ["BAIDU_FIXTURE_ENGINE_EXE"]), "http://127.0.0.1:1"
+    ).baidu
+    database.config = replace(database.config, baidu=baidu)
+    isolation, image = isolate(database, tmp_path, "baidu")
+    account = uid()
+    with database.transaction() as conn:
+        conn.execute(
+            db.accounts.insert().values(
+                id=account,
+                reference="baidu:123",
+                remote_user_id="123",
+                credential_reference="123-v1.json",
+                platform="baidu",
+                display_name="test",
+                concurrency_limit=1,
+            )
+        )
+    root, manifest = bilibili_work()
+    manifest["version"] = 2
+    names = [f"f{i}" for i in range(132)]
+    for name in names:
+        (root / name).write_bytes(b"x")
+        (root / ("d" + name)).mkdir()
+    manifest["assets"]["files"] = [dict(id=name, path=name) for name in names]
+    manifest["upload_units"].insert(
+        0,
+        dict(
+            id="backup",
+            mode="file_set",
+            files=[dict(asset=name, relative_path=name) for name in names],
+            directories=[dict(id="d" + name, relative_path="d" + name) for name in names],
+            targets=[
+                dict(
+                    platform="baidu",
+                    account=account,
+                    options=dict(remote_directory="/", conflict_policy="fail"),
+                )
+            ],
+        ),
+    )
+    work = manifest["work"]["id"]
+    key = uid()
+    body = Submission(directory=str(root), manifest=manifest)
+    store = ExecutionStore(database, clock=clock)
+    store.register()
+    with lock_engine_image(image):
+        isolation.busy(baidu.build_id, 32)
+        service.registration(uid(), Registration(directory=str(root), manifest=manifest))
+        receipt = service.submit(work, key, body)[1]
+        assert len(receipt["tasks"]) == 133 and len(receipt["directory_operations"]) == 132
+        assert service.submit(work, key, body)[1] == receipt
+        waiting = {}
+        with database.transaction() as conn:
+            for table in (db.tasks, db.directory_operations):
+                ids = list(conn.scalars(select(table.c.id).where(table.c.account_id == account)))
+                waiting[table] = ids
+                queue_settlements(conn, table, clock(), *ids[-3:])
+                conn.execute(
+                    table.update()
+                    .where(table.c.account_id != account)
+                    .values(next_attempt_at=clock() + 1)
+                )
+        clock.value += 1
+        assert store.claim_directory() is None
+        with count_claim_reads(database, db.tasks) as counts:
+            attempt = store.claim()
+        assert counts["candidate_pages"] == 1 and attempt["task_id"] not in waiting[db.tasks]
+        Supervisor(store).execute(attempt)
+        assert service.task(attempt["task_id"])["status"] == "SUCCEEDED"
+        assert len(remote["submissions"]) == 1
+        with database.read() as conn:
+            assert not conn.scalar(
+                select(db.leases.c.id).where(db.leases.c.scope == "account:" + account)
+            )
+            for table, ids in waiting.items():
+                rows = {
+                    r["id"]: r
+                    for r in db.many(conn, select(table).where(table.c.account_id == account))
+                }
+                assert [rows[i]["status"] for i in ids[-3:]] == [
+                    "CANCELLED",
+                    "EXPIRED",
+                    "CANCELLED",
+                ]
+                assert all(
+                    rows[i]["status"] == "QUEUED"
+                    and not rows[i]["attempt_count"]
+                    and rows[i]["next_attempt_at"] == clock() - 1
+                    for i in ids[:-3]
+                )
+    isolation.probe("baidu", startup=True)
+    first = store.claim()
+    assert first["task_id"] == min(waiting[db.tasks][:-3])
+    assert store.claim_directory() is None
+    store.finish(first, "permanent", proof="no_execution_intent")
+    assert store.claim_directory()["operation_id"] == min(waiting[db.directory_operations][:-3])
+
+
 @pytest.fixture
 def ordinary_api(real_bilibili):
     service, _ = real_bilibili

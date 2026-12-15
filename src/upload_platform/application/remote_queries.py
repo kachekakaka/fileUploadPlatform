@@ -13,6 +13,7 @@ from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import (
+    EngineImageBusy,
     ProcessNotStarted,
     JobHost,
     boot_id,
@@ -73,6 +74,7 @@ class RemoteQueries:
         with self.database.read() as conn:
             task = db.get(conn, db.tasks, task_id)
             platform = task["snapshot"]["target"]["platform"]
+            self.database.config.require_engine(platform)
             if platform == "baidu":
                 if task["status"] not in ("SUCCEEDED", "UNCERTAIN"):
                     raise Problem(
@@ -159,6 +161,7 @@ class RemoteQueries:
         with self.database.read() as conn:
             op = db.get(conn, db.directory_operations, operation_id)
             platform = op["snapshot"]["target"]["platform"]
+            self.database.config.require_engine(platform)
             if platform != "baidu" or op["status"] not in ("SUCCEEDED", "UNCERTAIN"):
                 raise Problem(
                     "query_not_applicable", "仅查询百度网盘已成功或结果不明的目录操作", 409
@@ -356,7 +359,11 @@ class RemoteQueries:
             except OSError as exc:
                 raise ProcessNotStarted(exc.errno, str(exc)) from exc
             return JobHost(
-                execution, persist, command=[*engine.command, subcommand], classify_start=True
+                execution,
+                persist,
+                command=[*engine.command, subcommand],
+                classify_start=True,
+                isolation=self.database.config.isolation,
             )
         except (ProcessNotStarted, Problem) as exc:
             if isinstance(exc, Problem) and exc.code not in (
@@ -392,6 +399,8 @@ class RemoteQueries:
                     )
             if incompatible:
                 raise
+            if isinstance(exc, EngineImageBusy):
+                raise Problem("engine_unavailable", "引擎暂不可用，正在等待自动恢复", 409) from exc
             raise Problem("query_launch_failed", "无法启动远端查询进程", 503) from exc
 
     def _query(self, task_id, key, candidate=None):

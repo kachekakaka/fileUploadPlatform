@@ -21,6 +21,7 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import asset_info
 from upload_platform.infrastructure.windows import (
     BadExecutableFormat,
+    EngineImageBusy,
     JobHost,
     boot_id,
 )
@@ -114,7 +115,9 @@ def inspect_operation(config, operation_id: str) -> dict | None:
             "--result-path",
             str(result_path),
         ]
-        host = JobHost(execution, lambda _: None, command=cmd, kill_on_close=True)
+        host = JobHost(
+            execution, lambda _: None, command=cmd, kill_on_close=True, isolation=config.isolation
+        )
         deadline = time.monotonic() + 15
         while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
             time.sleep(0.03)
@@ -131,6 +134,8 @@ def inspect_operation(config, operation_id: str) -> dict | None:
         ):
             return None
         return data
+    except EngineImageBusy:
+        raise
     except (OSError, ValueError, BadExecutableFormat, Problem):
         return None
     finally:
@@ -148,6 +153,7 @@ def _run_short_supervised_query(
     database=None,
 ) -> dict:
     deployment = config.baidu
+    config.require_engine("baidu")
     if deployment is None:
         raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
     deployment.capabilities()
@@ -191,6 +197,7 @@ def _run_short_supervised_query(
             lambda _: None,
             command=[*deployment.command, subcommand],
             kill_on_close=True,
+            isolation=config.isolation,
         )
         host.send(
             {
@@ -214,6 +221,8 @@ def _run_short_supervised_query(
         data = _read_bounded_json(result_path, error_code="remote_query_failed")
     except Problem:
         raise
+    except EngineImageBusy as exc:
+        raise Problem("engine_unavailable", "网盘引擎暂不可用，正在等待自动恢复", 409) from exc
     except (OSError, ValueError, BadExecutableFormat) as exc:
         raise Problem("remote_query_failed", "百度网盘远端查询进程执行失败", 503) from exc
     finally:
@@ -320,7 +329,22 @@ def _synthesize_recovered_outcome(
     operation_id = attempt["execution"].get("operation_id")
     expected_uid = attempt["execution"].get("expected_uid")
     expected_remote_path = attempt["execution"].get("remote_path")
-    inspected = inspect_operation(config, operation_id) if operation_id else None
+    if operation_id:
+        reason = config.engine_reason("baidu")
+        if (
+            reason == "engine_incompatible"
+            or config.baidu is None
+            or config.baidu.build_id != attempt["execution"].get("engine_build_id")
+        ):
+            return "uncertain", None, "engine_incompatible"
+        if reason == "engine_unavailable":
+            return "inspect_pending", None, None
+        try:
+            inspected = inspect_operation(config, operation_id)
+        except EngineImageBusy:
+            return "inspect_pending", None, None
+    else:
+        inspected = None
     if inspected and inspected.get("found"):
         op = inspected.get("operation") or {}
         cp = inspected.get("upload_checkpoint") or {}
@@ -724,54 +748,20 @@ def _supervise_baidu_loop(
             result, error = None, "invalid_result"
     fault("after_result_before_commit")
 
-    outcome, payload_obj, derived_err = _synthesize_recovered_outcome(
-        config,
+    _finish_exited(
+        store,
+        original,
         owner_kind,
         owner_row,
         attempt,
         result,
-        protocol_error=error,
+        error,
+        proof="job_empty_and_host_exited",
+        recovery=False,
     )
-    final_error = error or derived_err
-    if outcome == "recovered_succeeded":
-        if is_dir:
-            store.finish_directory(
-                original,
-                "succeeded",
-                proof="job_empty_and_host_exited",
-                recovered_receipt=payload_obj,
-                error=None,
-            )
-        else:
-            store.finish(
-                original,
-                "succeeded",
-                proof="job_empty_and_host_exited",
-                recovered_receipt=payload_obj,
-                error=None,
-            )
-        return
-
-    if is_dir:
-        store.finish_directory(
-            original,
-            outcome,
-            proof="job_empty_and_host_exited",
-            result=payload_obj,
-            error=final_error,
-        )
-    else:
-        store.finish(
-            original,
-            outcome,
-            proof="job_empty_and_host_exited",
-            result=payload_obj,
-            error=final_error,
-        )
 
 
 def recover_owner(supervisor, original: dict, owner_kind: str, proof: str) -> None:
-    store, config = supervisor.store, supervisor.config
     is_dir = owner_kind == "directory_operation"
     attempt, owner_row = (
         supervisor.current_directory(original) if is_dir else supervisor.current(original)
@@ -781,49 +771,42 @@ def recover_owner(supervisor, original: dict, owner_kind: str, proof: str) -> No
         result = read_baidu_result(attempt, owner_kind)
     except Problem:
         error = "invalid_result"
+    _finish_exited(
+        supervisor.store,
+        original,
+        owner_kind,
+        owner_row,
+        attempt,
+        result,
+        error,
+        proof=proof,
+        recovery=True,
+    )
+
+
+def _finish_exited(
+    store, original, owner_kind, owner_row, attempt, result, error, *, proof, recovery
+):
+    is_dir = owner_kind == "directory_operation"
     outcome, payload_obj, derived_err = _synthesize_recovered_outcome(
-        config,
+        store.config,
         owner_kind,
         owner_row,
         attempt,
         result,
         protocol_error=error,
     )
-    final_error = error or derived_err
-    if outcome == "recovered_succeeded":
-        if is_dir:
-            store.finish_directory(
-                original,
-                "succeeded",
-                proof=proof,
-                recovered_receipt=payload_obj,
-                recovery=True,
-            )
-        else:
-            store.finish(
-                original,
-                "succeeded",
-                proof=proof,
-                recovered_receipt=payload_obj,
-                recovery=True,
-            )
-        return
-
-    if is_dir:
-        store.finish_directory(
-            original,
-            outcome,
-            proof=proof,
-            result=payload_obj,
-            error=final_error,
-            recovery=True,
-        )
+    finish = store.finish_directory if is_dir else store.finish
+    if outcome == "inspect_pending":
+        store.await_baidu_inspection(original, directory=is_dir, recovery=recovery)
+    elif outcome == "recovered_succeeded":
+        finish(original, "succeeded", proof=proof, recovered_receipt=payload_obj, recovery=recovery)
     else:
-        store.finish(
+        finish(
             original,
             outcome,
             proof=proof,
             result=payload_obj,
-            error=final_error,
-            recovery=True,
+            error=error or derived_err,
+            recovery=recovery,
         )

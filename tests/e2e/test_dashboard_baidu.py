@@ -1,6 +1,7 @@
 """百度网盘真实 Chrome 浏览器端到端测试：扫码登录 -> 网盘上传选材与目录浏览 -> 私有草稿预览 -> 统一提交 -> 不可变批次详情。"""
 
 import json
+from dataclasses import replace
 import os
 from pathlib import Path
 import sqlite3
@@ -308,6 +309,95 @@ def test_dashboard_baidu_qr_login_manual_upload_and_batch_detail_in_chrome(tmp_p
     finally:
         env.close()
         fixture.close()
+
+
+def test_engine_pause_keeps_local_queue_and_refreshes_only_while_visible(tmp_path, clock):
+    from upload_platform.infrastructure.engine_isolation import EngineIsolation
+
+    playwright = require_browser_prerequisites()
+    expect = playwright.expect
+    cfg, database, service, _ = _baidu_env(tmp_path, clock)
+    build = cfg.baidu.build_id
+    isolation = EngineIsolation(
+        uuid4().hex, {"baidu": build}, lambda _: None, worker_present=lambda: True
+    )
+    database.config = replace(cfg, isolation=isolation)
+    source = tmp_path / "本地.txt"
+    source.write_bytes(b"local")
+    with live_api(service) as origin, launch_chrome(playwright) as browser:
+        page = browser.new_page()
+        page.clock.install()
+        pattern = "**/api/v1/platforms"
+        reads, held, sends = [], [], []
+        page.on(
+            "request", lambda req: reads.append(req) if req.url.endswith("/platforms") else None
+        )
+        page.goto(origin + "/upload")
+        browse = page.get_by_role("button", name="浏览网盘目录")
+        expect(browse).to_be_enabled()
+        page.get_by_label("本机绝对路径").fill(str(source))
+        page.get_by_role("button", name="加入清单").click()
+        remote = page.get_by_label("网盘目标父目录")
+        remote.fill("/待办")
+        page.get_by_role("button", name="生成私有草稿并预览文件树").click()
+        submit = page.get_by_role("button", name="确认冻结清单并提交上传")
+        expect(submit).to_be_enabled()
+        isolation.busy(build, 32)
+        with page.expect_response(pattern):
+            browse.click()
+        notice = page.get_by_text("百度网盘引擎暂不可用", exact=False)
+        expect(notice).to_be_visible()
+        expect(browse).to_be_disabled()
+        expect(submit).to_be_enabled()
+        page.route(pattern, lambda route: held.append(route), times=1)
+        with page.expect_request(pattern):
+            page.clock.fast_forward(2500)
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(20)
+        (route,) = held
+        stale = route.fetch()
+
+        def visibility(hidden):
+            page.evaluate(
+                """hidden => {
+                Object.defineProperty(document, 'hidden', {value: hidden, configurable: true})
+                document.dispatchEvent(new Event('visibilitychange'))
+            }""",
+                hidden,
+            )
+
+        visibility(True)
+        prior = len(reads)
+        isolation.probe("baidu", startup=True)
+        page.clock.fast_forward(60000)
+        assert len(reads) == prior
+        with page.expect_response(pattern):
+            visibility(False)
+        expect(browse).to_be_enabled()
+        route.fulfill(response=stale)
+        page.clock.fast_forward(60000)
+        assert len(reads) == prior + 1
+        expect(notice).to_have_count(0)
+        expect(remote).to_have_value("/待办")
+        expect(page.get_by_text("/待办/本地.txt", exact=True)).to_be_visible()
+
+        def drop_receipt(route):
+            sends.append(route.fetch().status)
+            route.abort("connectionreset")
+
+        isolation.busy(build, 32)
+        browse.click()
+        expect(notice).to_be_visible()
+        page.route("**/api/v1/submissions", drop_receipt)
+        submit.click()
+        page.get_by_role("button", name="按原键查回结果").click()
+        expect(page.get_by_text("已受理 1 个文件任务", exact=False)).to_be_visible()
+        assert sends == [201]
+        with database.read() as conn:
+            (task,) = db.many(conn, db.tasks.select())
+            assert not task["attempt_count"]
 
 
 def test_account_waiting_refresh_and_batch_resume(tmp_path, clock):

@@ -87,8 +87,11 @@ def main():
                 "rollback": manager.rollback,
             }
             outcome = dispatch[args.action](data_dir=args.data_dir, expected_deployment=expected)
+        warning = outcome.pop("warning", None)
         result.update(outcome)
         result.update(ok=True, message=MESSAGES[result["status"]])
+        if warning:
+            result["message"] += "。" + warning
         exit_code = 0
     except Problem as exc:
         result.update(code=exc.code, message=exc.message)

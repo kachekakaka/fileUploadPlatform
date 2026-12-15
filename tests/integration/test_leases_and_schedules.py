@@ -199,6 +199,13 @@ def make_schedule(service, parent, **kw):
 
 
 def test_occupied_account_claim_cost(database, clock, submit_work):
+    from dataclasses import replace
+    from upload_platform.infrastructure.engine_isolation import EngineIsolation
+
+    checks = []
+    database.config = replace(
+        database.config, isolation=EngineIsolation(uid(), {"baidu": "bdu"}, checks.append)
+    )
     (store,) = workers(database, clock, 1)
     assert store.claim() is None
     submit_work()
@@ -209,6 +216,8 @@ def test_occupied_account_claim_cost(database, clock, submit_work):
     with count_claim_reads(database, db.tasks) as counts:
         assert store.claim() is None
     assert counts["candidate_pages"] == 1
+    database.config.isolation.poll()
+    assert not checks
     for table in (db.accounts, db.collection_jobs, db.account_blocks, db.leases):
         assert counts[table.name] == 1
     store.finish(held, "permanent", proof="no_execution_intent")

@@ -20,6 +20,10 @@ class ProcessNotStarted(OSError):
     """The launcher knows that no child was created."""
 
 
+class EngineImageBusy(ProcessNotStarted):
+    """An isolated engine's image was locked at CreateProcessW."""
+
+
 class BadExecutableFormat(ProcessNotStarted):
     """CreateProcessW rejected the image before creating a process."""
 
@@ -146,6 +150,7 @@ class JobHost:
         output_queue_size=256,
         kill_on_close=False,
         classify_start=False,
+        isolation=None,
     ):
         import msvcrt
         import pywintypes
@@ -254,6 +259,14 @@ class JobHost:
             ):
                 code = ctypes.get_last_error()
                 failure = ctypes.WinError(code)
+                if isolation and code in (
+                    winerror.ERROR_SHARING_VIOLATION,
+                    winerror.ERROR_LOCK_VIOLATION,
+                ):
+                    isolation.busy(execution["engine_build_id"], code)
+                    raise EngineImageBusy(
+                        failure.errno, failure.strerror, argv[0], code
+                    ) from failure
                 if code in (
                     winerror.ERROR_BAD_EXE_FORMAT,
                     winerror.ERROR_EXE_MACHINE_TYPE_MISMATCH,

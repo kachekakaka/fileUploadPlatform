@@ -18,6 +18,7 @@ from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import (
     JobHost,
+    EngineImageBusy,
     ProcessNotStarted,
     boot_id,
     stop_verified,
@@ -197,6 +198,7 @@ class Accounts:
                 pass  # Keep the persisted pause; an unreadable identity is never exit proof.
 
     def deployment(self, platform: str = "bilibili"):
+        self.database.config.require_engine(platform)
         if platform == "bilibili":
             engine = self.database.config.bilibili
             if engine is None:
@@ -267,9 +269,13 @@ class Accounts:
                             handle.Close()
                 started = None
             else:
+                if self.database.config.engine_reason(operation["platform"]):
+                    continue
                 try:
                     started = self.start(identifier, uid())[1]
                 except Problem as exc:
+                    if exc.code == "engine_unavailable":
+                        continue
                     if exc.code in ("engine_incompatible", "engine_not_configured"):
                         self._unstarted(operation, "WAITING", exc.code)
                     elif exc.code not in ("maintenance_waiting", "maintenance_already_started"):
@@ -285,6 +291,10 @@ class Accounts:
             if len(self.pending) >= 2:
                 break
 
+    def _retry_validation(self, execution):
+        delay = min(30 * 2 ** min(execution.get("retry_count", 0), 5), 900)
+        return {**execution, "retry_at": self.service.clock() + delay}
+
     def _unstarted(self, operation, stage, reason):
         with self.database.transaction() as conn:
             current = db.get(conn, db.account_maintenance, operation["id"])
@@ -295,12 +305,18 @@ class Accounts:
                 or not ex.get("automatic")
                 or ex.get("pid")
                 or (stage == "STARTING" and ex.get("coordinator_pid") != os.getpid())
+                or db.get(conn, db.accounts, current["account_id"])["credential_reference"]
+                != current["old_credential_reference"]
             ):
                 return
+            if reason == "engine_unavailable":
+                ex = self._retry_validation(ex)
             conn.execute(
                 update(db.account_maintenance)
                 .where(db.account_maintenance.c.id == current["id"])
-                .values(status="FAILED", error=reason, updated_at=self.service.clock())
+                .values(
+                    status="FAILED", error=reason, execution=ex, updated_at=self.service.clock()
+                )
             )
             self._finish_block(
                 conn,
@@ -331,8 +347,15 @@ class Accounts:
 
         try:
             host = JobHost(
-                started["execution"], persist, command=started["command"], classify_start=True
+                started["execution"],
+                persist,
+                command=started["command"],
+                classify_start=True,
+                isolation=self.database.config.isolation,
             )
+        except EngineImageBusy:
+            self._unstarted(operation, "STARTING", "engine_unavailable")
+            return
         except ProcessNotStarted as exc:
             self._unstarted(
                 operation, "STARTING", f"maintenance_launch:{exc.winerror or exc.errno}"
@@ -363,6 +386,7 @@ class Accounts:
                 ("baidu", self.database.config.baidu),
             )
             if engine is not None
+            and not (retries_only and self.database.config.engine_reason(platform))
         }
         if not configured:
             return
@@ -926,7 +950,12 @@ class Accounts:
             if not proof:
                 raise Problem("maintenance_exit_unconfirmed", "前次凭据验证进程树尚未确认退出", 409)
         platform = operation.get("platform", "bilibili")
-        engine = self.deployment(platform)
+        try:
+            engine = self.deployment(platform)
+        except Problem as exc:
+            if exc.code in ("engine_unavailable", "engine_incompatible"):
+                return exc.code
+            raise
         if engine.build_id != operation["execution"]["engine_build_id"]:
             raise Problem("engine_incompatible", "原维护引擎版本不可用", 409)
         identifier = uid()
@@ -956,10 +985,16 @@ class Accounts:
         subcmd = "supervised-validate" if platform == "baidu" else "validate"
         try:
             host = JobHost(
-                execution, persist, command=[*engine.command, subcmd], classify_start=True
+                execution,
+                persist,
+                command=[*engine.command, subcmd],
+                classify_start=True,
+                isolation=self.database.config.isolation,
             )
         except ProcessNotStarted as exc:
             persist({**execution, "exit_confirmed": True, "exit_proof": "create_process_rejected"})
+            if isinstance(exc, EngineImageBusy):
+                return "engine_unavailable"
             return f"validation_launch:{exc.winerror or exc.errno}"
         except Problem as exc:
             if exc.code != "invalid_engine_command":
@@ -1245,9 +1280,13 @@ class Accounts:
                             and reference == old_reference
                         ),
                     )
-                    if validation_error == "IDENTITY_QUERY_FAILED" and reference == old_reference:
-                        delay = min(30 * 2 ** min(meta.get("retry_count", 0), 5), 900)
-                        meta = {**meta, "retry_at": self.service.clock() + delay}
+                    if (
+                        validation_error == "IDENTITY_QUERY_FAILED"
+                        and reference == old_reference
+                        or validation_error == "engine_unavailable"
+                        and old_reference
+                    ):
+                        meta = self._retry_validation(meta)
                 changes = dict(
                     account_id=account_id,
                     execution=meta,

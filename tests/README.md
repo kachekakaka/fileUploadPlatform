@@ -88,9 +88,11 @@ $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路�
 - **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、待核验时排队、首次提交复查及进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖混合清单并发首提、批量写入回滚、受阻账号与其他账号分别领取、在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[数据库迁移](integration/test_v6_schema_and_migration.py)。
 - **协议与恢复**。在同级引擎仓构建 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，将 `BAIDU_FIXTURE_ENGINE_EXE` 指向生成的测试 EXE。运行 [P2](integration/test_baidu_real_engine_p2.py) 和 [P3](recovery/test_baidu_upload_recovery_p3.py) 可验证扫码、名额、分片接管、源变更、冲突、0 字节、秒传及失联查验。真实 Windows 进程连接的是本机模拟服务。
 - **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof or invalid_baidu_validation" -q -rs` 验证默认租期接管、API 句柄边界、核验与浏览失效后同 UID 重登及原任务恢复。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[网盘与批次](e2e/test_dashboard_baidu.py)使用隔离库验证扫码往返、账号提示与刷新放缓、断线、超时、定向重提和同端口切换部署。
-- **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。运行 [P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py) 可验证打包输入、引擎能力、A/B 隔离及合成 v5 副本升级回退。仅补验迁移与历史重放时可选下面的单项。
+- **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。[P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py)覆盖打包输入、能力、A/B 隔离及合成 v5 副本升级回退。双引擎用例还需 `BUE_RELEASE_ENGINE_DIR` 指向含正式 B 站 EXE 和对应能力文件的目录。测试只锁临时副本，加载当前源码，覆盖两端交替占用、补起、解锁和仅 API 在线时的复查。
+- **运行中故障**。[共享状态测试](recovery/test_engine_isolation.py)覆盖并发、迟到结果、退避和接手。业务用例另按上文提供两端协议夹具及 Chrome。跨平台积压测试同时需要 `BUE_TEST_EXECUTABLE`、`BUE_HTTP_TEST_MODULE` 和 `BAIDU_FIXTURE_ENGINE_EXE`。普通夹具验证单次未启动的收尾，[启用隔离的副本](helpers/engine_isolation.py)另验后续原单等待与恢复。正式验包始终使用正式引擎。
 
 ```powershell
+& $pythonExe -m pytest tests/e2e/test_p5_portable_isolation_and_upgrade.py::test_dual_engine_isolation_and_repair tests/recovery/test_engine_isolation.py -q -rs
 & $pythonExe -m pytest tests/e2e/test_p5_portable_isolation_and_upgrade.py::test_v5_copy_db_portable_upgrade_rehearsal_a31_a33_and_rollback -q -rs
 ```
 

@@ -12,6 +12,8 @@ import httpx
 import pytest
 from sqlalchemy import select, update
 
+from helpers.engine_isolation import isolate, lock_engine_image
+
 from helpers.login_sessions import (
     BUE_REAL_ENGINE_SKIP,
     DashboardLoginClient,
@@ -62,6 +64,99 @@ def test_unstarted_cancel_wins_and_missing_identity_stays_recovering(dashboard_r
     value = dash.wait_session(unknown, lambda x: x["phase"] == "recovering")
     assert value["outcome"] is None and not value["can_retry"]
     assert dash.post_session().status_code == 409
+
+
+@pytest.mark.parametrize("mode", ["new", "cancel", "relogin"])
+def test_locked_after_login_start_intent(dashboard_rust, tmp_path, monkeypatch, mode):
+    from upload_platform.application import login_sessions
+
+    dash, _, app, _ = dashboard_rust
+    sessions = app.state.login_sessions
+    database = sessions.database
+    body = {}
+    if mode == "relogin":
+        initial = dash.create_session()
+        account = dash.wait_session(initial, lambda x: x["outcome"] is not None)["account_id"]
+        body = {"account_id": account}
+        with database.read() as conn:
+            old = db.get(conn, db.accounts, account)["credential_reference"]
+    isolation, image = isolate(database, tmp_path, "bilibili")
+    host = login_sessions.JobHost
+
+    def reject(execution, *args, **kwargs):
+        identifier = execution["job_name"].split("Maintenance-")[1]
+        assert sessions.accounts.get(identifier)["status"] == "STARTING"
+        if mode == "cancel":
+            assert dash.post_session(f"/{identifier}/cancel").status_code == 202
+        with lock_engine_image(image):
+            return host(execution, *args, **kwargs)
+
+    monkeypatch.setattr(login_sessions, "JobHost", reject)
+    key = uid()
+    identifier = dash.post_session(body=body, key=key).json()["session_id"]
+    result = dash.wait_session(identifier, lambda x: x["outcome"] is not None)
+    assert result["outcome"] == ("cancelled" if mode == "cancel" else "failed")
+    saved = sessions.accounts.get(identifier)
+    execution = saved["execution"]
+    assert execution["never_started"] and execution["exit_confirmed"]
+    assert execution["exit_proof"] == "create_process_rejected" and not execution.get("pid")
+    assert not saved["credential_reference"] and isolation.paused() == ("bilibili",)
+    assert dash.post_session(body=body, key=key).json()["session_id"] == identifier
+    assert dash.post_session(body=body).status_code == 409
+    if mode == "relogin":
+        with database.read() as conn:
+            assert db.get(conn, db.accounts, account)["credential_reference"] == old
+            assert db.many(conn, select(db.account_blocks))
+        sessions.service.clock = lambda: execution["retry_at"] + 1
+        sessions.accounts.run_automatic_once()
+        isolation.probe("bilibili", startup=True)
+        sessions.accounts.run_automatic_once()
+        with database.read() as conn:
+            assert not db.many(conn, select(db.account_blocks))
+            assert db.get(conn, db.accounts, account)["credential_reference"] == old
+            assert sorted(conn.scalars(select(db.account_maintenance.c.kind))) == [
+                "login",
+                "login",
+                "validate",
+            ]
+
+
+def test_automatic_launch_waits_and_rechecks_only_the_same_reference(
+    dashboard_rust, tmp_path, clock
+):
+    dash, _, app, _ = dashboard_rust
+    sessions = app.state.login_sessions
+    accounts, database = sessions.accounts, sessions.database
+    initial = dash.create_session()
+    account = dash.wait_session(initial, lambda x: x["outcome"] is not None)["account_id"]
+    isolation, image = isolate(database, tmp_path, "bilibili")
+    sessions.service.clock = clock
+    accounts.startup_validate()
+    with lock_engine_image(image):
+        accounts.run_automatic_once()
+        assert isolation.paused() == ("bilibili",)
+        with database.read() as conn:
+            prior = db.one(
+                conn,
+                select(db.account_maintenance).where(db.account_maintenance.c.kind == "validate"),
+            )
+            assert prior["status"] == "FAILED" and prior["error"] == "engine_unavailable"
+            clock.value = prior["execution"]["retry_at"]
+        accounts.run_automatic_once()
+        with database.read() as conn:
+            assert len(db.many(conn, select(db.account_maintenance))) == 2
+    isolation.probe("bilibili", startup=True)
+    # A newer successful login supersedes the delayed read-only check.
+    newer = dash.create_session(account_id=account)
+    assert dash.wait_session(newer, lambda x: x["outcome"] is not None)["outcome"] == "succeeded"
+    accounts.run_automatic_once()
+    with database.read() as conn:
+        assert (
+            db.get(conn, db.accounts, account)["credential_reference"]
+            != prior["old_credential_reference"]
+        )
+        assert len(db.many(conn, select(db.account_maintenance))) == 3
+        assert not db.many(conn, select(db.account_blocks))
 
 
 def test_cancel_racing_reliable_result_returns_success(dashboard_rust, monkeypatch):

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select, update
 
 from conftest import live_api, save_manifest
+from helpers.engine_isolation import isolate, lock_engine_image
 from test_bilibili_real_engine import (
     real_bilibili as real_bilibili,
     bilibili_work as bilibili_work,
@@ -116,7 +117,7 @@ def test_browser_login_waits_for_collection(
             assert entered.wait(15)
             page.goto(origin + "/accounts")
             page.get_by_role(
-                "button", name="重新登录" if known else "添加 Bilibili 账号", exact=True
+                "button", name="重新扫码" if known else "添加 Bilibili 账号", exact=True
             ).click()
             with page.expect_response(
                 lambda r: r.url.endswith("/account-login-sessions") and r.request.method == "POST"
@@ -665,6 +666,43 @@ def test_query_or_manual_confirmation_enqueues_once(
             == len(db.many(conn, select(db.collection_jobs)))
             == 1
         )
+
+
+def test_locked_create_preserves_receipt_without_reservation(
+    real_bilibili, bilibili_work, ordinary_api, tmp_path
+):
+    service, (_, remote, _) = real_bilibili
+    database = service.database
+    accepted, _, _ = enqueue(bilibili_work, ordinary_api)
+    (tid,) = accepted["task_ids"]
+    store = ExecutionStore(database)
+    store.register()
+    Supervisor(store).execute(store.claim())
+    receipt = service.task(tid)["receipt"]
+    isolation, image = isolate(database, tmp_path, "bilibili")
+
+    class LockedCreate(EngineCollection):
+        def __call__(self, action, job, **kwargs):
+            if action == "create":
+                with lock_engine_image(image):
+                    return super().__call__(action, job, **kwargs)
+            return super().__call__(action, job, **kwargs)
+
+    CollectionWorker(database, remote=LockedCreate).tick()
+    assert isolation.paused() == ("bilibili",)
+    worker = CollectionWorker(database)
+    worker.tick()
+    with database.read() as conn:
+        assert not db.many(conn, select(db.collection_creations))
+        (job,) = db.many(conn, select(db.collection_jobs))
+        assert job["owner"] is None and job["state"] == "pending"
+    assert not any(path.split("?")[0].endswith("/season/add") for path in remote["calls"])
+    assert service.task(tid)["receipt"] == receipt and receipt
+    isolation.probe("bilibili", startup=True)
+    worker.tick()
+    assert sum(path.split("?")[0].endswith("/season/add") for path in remote["calls"]) == 1
+    assert service.task(tid)["collection"]["state"] == "joined"
+    assert len(remote["submissions"]) == 1
 
 
 def test_worker_death_during_shared_create(real_bilibili, bilibili_work, ordinary_api):

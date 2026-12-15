@@ -27,7 +27,7 @@ export const platformName = (id: string) => registry[id]?.name ?? id
 export const platformIdLabel = (id: string) => registry[id]?.idLabel ?? 'ID'
 export const platformReason = (code: string | null | undefined) => ({
   engine_not_configured: '尚未配置上传引擎',
-  engine_unavailable: '尚未配置上传引擎',
+  engine_unavailable: '引擎暂不可用，正在等待自动恢复',
   engine_incompatible: '引擎能力或版本不匹配',
   engine_interaction_incompatible: '该引擎不支持面板扫码',
   execution_not_implemented: '当前引擎不支持受监督执行',

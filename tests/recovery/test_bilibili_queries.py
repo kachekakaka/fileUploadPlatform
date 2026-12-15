@@ -136,6 +136,8 @@ def test_restart_finishes_exited_query_and_runs_next_upload(setup_bilibili, firs
 
 
 def test_review_failure_preserves_previous_reliable_status_and_query_replay(setup_bilibili):
+    from upload_platform.infrastructure.engine_isolation import EngineIsolation
+
     database, service, store, task_id, control = setup_bilibili
     Supervisor(store).execute(store.claim())
     queries = RemoteQueries(service)
@@ -143,7 +145,17 @@ def test_review_failure_preserves_previous_reliable_status_and_query_replay(setu
     key = uid()
     first = queries.query(task_id, key)[1]
     assert first["result"]["review_status"] == -4
+    engine = database.config.bilibili
+    isolation = EngineIsolation(
+        uid(), {"bilibili": engine.build_id}, lambda _: engine.capabilities()
+    )
+    database.config = replace(database.config, isolation=isolation)
+    isolation.busy(engine.build_id, 32)
     assert queries.query(task_id, key)[1] == first
+    with pytest.raises(Problem) as failure:
+        queries.query(task_id, uid())
+    assert failure.value.code == "engine_unavailable"
+    isolation.probe("bilibili", startup=True)
     control.write_text(json.dumps({"query_failure": True}))
     failed = queries.query(task_id, uid())[1]
     assert failed["error"] == "query_inconclusive"

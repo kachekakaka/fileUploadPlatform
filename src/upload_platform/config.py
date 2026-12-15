@@ -4,6 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from upload_platform.domain.core import Problem
+from upload_platform.infrastructure.engine_isolation import EngineIsolation
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,21 @@ class Config:
     bilibili: object | None = None
     baidu: object | None = None
     dashboard_dir: Path | None = None
+    isolation: EngineIsolation | None = None
+
+    def engine_reason(self, platform):
+        return self.isolation.reason(platform) if self.isolation else None
+
+    def require_engine(self, platform):
+        reason = self.engine_reason(platform)
+        if reason:
+            self.isolation.poll()
+            message = (
+                "引擎暂不可用，正在等待自动恢复"
+                if reason == "engine_unavailable"
+                else "引擎构建或能力不符"
+            )
+            raise Problem(reason, message, 409)
 
     def __post_init__(self):
         if not self.data_dir.is_absolute():

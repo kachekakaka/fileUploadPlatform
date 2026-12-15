@@ -7,7 +7,7 @@ from sqlalchemy import delete, insert, select, update
 
 from upload_platform.domain.core import Problem, now, uid
 from upload_platform.infrastructure import database as db
-from upload_platform.infrastructure.windows import JobHost
+from upload_platform.infrastructure.windows import EngineImageBusy, JobHost
 
 JOBS = db.collection_jobs
 CREATES = db.collection_creations
@@ -28,6 +28,7 @@ class EngineCollection:
         self.target = task["snapshot"]["target"]
 
     def __call__(self, action, job, *, before_send=None):
+        self.config.require_engine("bilibili")
         if (
             self.engine.build_id != self.target["engine_build_id"]
             or self.account["remote_user_id"] != self.target["expected_mid"]
@@ -57,6 +58,7 @@ class EngineCollection:
             lambda _: None,
             command=[*self.engine.command, "collection"],
             kill_on_close=True,
+            isolation=self.config.isolation,
         )
         try:
             if before_send is not None:
@@ -137,7 +139,7 @@ class CollectionWorker:
         import win32api
 
         engine = self.database.config.bilibili
-        if not engine:
+        if not engine or self.database.config.engine_reason("bilibili"):
             return
         with self.database.read() as conn:
             candidates = db.many(
@@ -204,12 +206,20 @@ class CollectionWorker:
         remote = self.remote(self.database, account, task)
         try:
             self.process(job, token, remote)
+        except EngineImageBusy:
+            pass  # No request was sent. Keep the previous state, including any add_sent evidence.
         except RemoteError as exc:
             if exc.retry_read:
                 self.save(job, token, state="uncertain", due=now() + 60, error=str(exc))
             else:
                 self.save(job, token, state="failed", error=str(exc))
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, Problem) and exc.code in (
+                "engine_unavailable",
+                "engine_incompatible",
+                "collection_fenced",
+            ):
+                return True
             self.save(
                 job,
                 token,
@@ -267,23 +277,20 @@ class CollectionWorker:
         if not count and record and record["season_id"] and known_name == job["name"]:
             self.save(job, token, season_id=record["season_id"], match_count=count, error=None)
             return True
-        with self.database.transaction() as conn:
-            if (
-                not count
-                and record
-                and record["season_id"]
-                and isinstance(known_name, str)
-                and known_name.strip()
-            ):
-                # The old ID is still visible under a different name.
-                conn.execute(delete(CREATES).where(*key))
-                record = None
-            if count and record:
+        if count and record:
+            with self.database.transaction() as conn:
                 conn.execute(update(CREATES).where(*key).values(season_id=first))
-            elif not count and not record:
-                conn.execute(
-                    insert(CREATES).values(id=uid(), account_id=job["account_id"], name=job["name"])
-                )
+        elif (
+            not count
+            and record
+            and record["season_id"]
+            and isinstance(known_name, str)
+            and known_name.strip()
+        ):
+            # The old ID is still visible under a different name.
+            with self.database.transaction() as conn:
+                conn.execute(delete(CREATES).where(*key))
+            record = None
         if not count and record:
             self.save(
                 job,
@@ -294,8 +301,19 @@ class CollectionWorker:
             )
             return False
         if not count:
+
+            def reserve():
+                with self.database.transaction() as conn:
+                    if db.get(conn, JOBS, job["id"])["owner"] != token:
+                        raise Problem("collection_fenced", "归集执行资格已改变", 409)
+                    conn.execute(
+                        insert(CREATES).values(
+                            id=uid(), account_id=job["account_id"], name=job["name"]
+                        )
+                    )
+
             try:
-                first = remote("create", job).get("season_id")
+                first = remote("create", job, before_send=reserve).get("season_id")
             except RemoteError as exc:
                 if exc.rejected:
                     with self.database.transaction() as conn:

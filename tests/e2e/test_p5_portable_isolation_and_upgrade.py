@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_V5_SQL = Path(__file__).resolve().parents[1] / "fixtures" / "schema-v5.sql"
 SCHEMA_V1_SQL = Path(__file__).resolve().parents[1] / "fixtures" / "schema-v1.sql"
 BAIDU_RELEASE_DIR = os.getenv("BAIDU_RELEASE_ENGINE_DIR")
+BUE_RELEASE_DIR = os.getenv("BUE_RELEASE_ENGINE_DIR")
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires Windows portable runtime")
 
@@ -179,6 +180,124 @@ def _run_control(
     assert completed.returncode == expected_code, (completed.returncode, payload)
     assert payload["ok"] == (expected_code == 0) and payload["version"] == 1
     return payload
+
+
+@pytest.mark.skipif(
+    not (BAIDU_RELEASE_DIR and BUE_RELEASE_DIR), reason="requires both release engines"
+)
+@pytest.mark.parametrize("blocked", ["bilibili", "baidu"])
+def test_dual_engine_isolation_and_repair(tmp_path, blocked):
+    from helpers.engine_isolation import lock_engine_image
+
+    bundle = _stage_local_portable_bundle(
+        tmp_path / "bundle", release_name="dual-test", baidu_engine_dir=Path(BAIDU_RELEASE_DIR)
+    )
+    release = bundle / "release.json"
+    manifest = json.loads(release.read_text(encoding="utf-8"))
+    bili = Path(BUE_RELEASE_DIR)
+    manifest["engine_build_id"] = json.loads(
+        (bili / "capabilities.json").read_text(encoding="utf-8")
+    )["engine_build_id"]
+    release.write_text(json.dumps(manifest), encoding="utf-8")
+    dest = bundle / "engines" / manifest["engine_build_id"]
+    dest.mkdir()
+    for name in ("capabilities.json", "bilibili-upload-engine.exe"):
+        shutil.copy2(bili / name, dest / name)
+    images = {
+        "bilibili": dest / "bilibili-upload-engine.exe",
+        "baidu": bundle / "engines" / manifest["baidu_engine_build_id"] / "baidu-upload-engine.exe",
+    }
+    healthy = next(key for key in images if key != blocked)
+    local, data = tmp_path / "local", tmp_path / "data"
+    url = f"http://127.0.0.1:{_free_port()}"
+    manager = Portable(bundle, local / "fileUploadPlatform" / "isolated", api_url=url)
+    deployment = None
+
+    def control(action="start", code=0):
+        return _run_control(
+            bundle,
+            action,
+            data,
+            local_appdata=local,
+            profile="isolated",
+            api_url=url,
+            expected=deployment,
+            expected_code=code,
+        )
+
+    def platforms():
+        return {p["id"]: p for p in manager.diagnostics("platforms")["items"]}
+
+    def wait_for(check, timeout=25):
+        deadline = time.monotonic() + timeout
+        while not check():
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+
+    try:
+        with lock_engine_image(images[blocked]):
+            with lock_engine_image(images[healthy]):
+                assert control(code=1)["code"] == "portable_engine"
+                assert not (data / "core/core.sqlite3").exists()
+            started = control()
+            deployment = started["deployment_id"]
+            assert started["status"] == "started"
+            assert "暂" in started["message"]
+            configs = [data / "engine.json", data / "baidu-engine.json"]
+            before = [p.read_bytes() for p in configs]
+            first = platforms()
+            assert first[healthy]["enabled"] and first[healthy]["capabilities"]["login"]
+            assert first[blocked]["configured"] and not first[blocked]["enabled"]
+            assert first[blocked]["reason"] == "engine_unavailable"
+            assert not first[blocked]["capabilities"]["login"]
+            assert control()["status"] == "reused"
+            for role, other in (("worker", "server"), ("server", "worker")):
+                record = manager.record(role, deployment, data)
+                survivor = manager.record(other, deployment, data)
+                manager.marker(record["token"]).touch()
+                wait_for(lambda: manager.record(role, deployment, data) is None)
+                repaired = control()
+                assert repaired["status"] == "repaired" and repaired["started_roles"] == [role]
+                assert manager.record(other, deployment, data)["pid"] == survivor["pid"]
+                assert repaired["deployment_id"] == deployment
+                assert platforms()[blocked]["reason"] == "engine_unavailable"
+            assert [p.read_bytes() for p in configs] == before
+        # Repeated probes during both repairs may already have reached the 60 s backoff.
+        wait_for(lambda: platforms()[blocked]["enabled"], timeout=75)
+        assert platforms()[healthy]["enabled"]
+        if blocked == "bilibili":
+            # A live API must also learn of an image lock first encountered by a login.
+            worker = manager.record("worker", deployment, data)
+            manager.marker(worker["token"]).touch()
+            wait_for(lambda: manager.record("worker", deployment, data) is None)
+            with lock_engine_image(images[blocked]):
+                response = httpx.post(
+                    url + "/api/v1/account-login-sessions",
+                    headers={
+                        "X-Upload-Platform-Client": "cli-v1",
+                        "Idempotency-Key": uid(),
+                        "X-Upload-Platform-Deployment": deployment,
+                    },
+                    json={"platform": blocked},
+                    trust_env=False,
+                )
+                assert response.status_code == 202, response.text
+                sid = response.json()["session_id"]
+                wait_for(
+                    lambda: (
+                        manager.diagnostics("account-login-sessions/" + sid)["outcome"] == "failed"
+                    )
+                )
+                assert platforms()[blocked]["reason"] == "engine_unavailable"
+            wait_for(lambda: platforms()[blocked]["enabled"])
+            assert manager.record("worker", deployment, data) is None
+        else:
+            with lock_engine_image(images[blocked].with_name("capabilities.json")):
+                assert control(code=1)["code"] == "portable_engine"
+            assert manager.health(deployment)["api"] == "ready"
+        assert control("stop")["status"] == "stopped"
+    finally:
+        _cleanup_isolated_profiles(local)
 
 
 def _cleanup_isolated_profiles(local_appdata: Path) -> None:

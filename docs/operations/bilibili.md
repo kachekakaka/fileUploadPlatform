@@ -103,5 +103,5 @@ upload-platform task status <task-id>
 ## 日志和故障记录
 
 - **查询中断收尾**：API 或 Worker 重启会自动收尾已有退出证明的查询；结果缺失或无效时记录 `query_invalid_or_unavailable` 并保留上次可靠审核态。尚无退出证明时，用 CLI 返回的 `request_id` 执行 `upload-platform request resume <request-id>` 核验。
-- **引擎格式无效**：任务报 `engine_invalid_executable_format:193` 或 `:216` 时，表示 Windows 拒绝创建引擎进程，任务与名额已释放；更换兼容引擎并重启服务后执行 `upload-platform task reupload <原任务编号>` 重投。
+- **引擎未启动**。任务已失败且名额已释放时，查看 `attempt.error`。`engine_launch_failed:32` 需解除程序文件占用，`invalid_engine_command` 需核对引擎路径与参数，`engine_invalid_executable_format:193` 或 `:216` 需更换兼容引擎并重启服务。修复后用 `upload-platform task reupload <原任务编号>` 显式重投。
 - **诊断与分 P 错误码**：非交互运行不落盘原始敏感 stderr，具体错误看 `upload-platform --json task status <task-id>` 的 `attempt.result.error.code`（其中 `P2` 按快照顺序指第 2 P，`PREUPLOAD_FAILED` 指申请上传，`VIDEO_UPLOAD_FAILED` 后缀 `INIT`/`READ`/`CHUNK`/`COMPLETE` 分别对应初始化、读流、传片、确认完成，末尾为安全错误分类）。请保留失败现场，不要删除执行目录、旧凭据或旧库来尝试恢复。

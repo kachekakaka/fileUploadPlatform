@@ -9,7 +9,7 @@ export const bindingError = ref(initialBindingError)
 let csrf: Promise<string> | undefined
 
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, message: string) {
+  constructor(public status: number, public code: string, message: string, public deploymentConfirmed = false) {
     super(message)
   }
 }
@@ -29,14 +29,15 @@ async function send(path: string, options: RequestInit = {}) {
   } catch {
     throw new ApiError(0, 'network_error', '连接上传平台失败。请检查服务是否还在运行。')
   }
+  const expected = headers.get(deploymentHeader)
+  const bound = response.headers.get(deploymentHeader)
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     if (embedded && body.code === 'binding') bindingError.value = body.message
     throw new ApiError(response.status, body.code ?? 'http_error',
-      body.message ?? `请求失败（${response.status}）`)
+      body.message ?? `请求失败（${response.status}）`, !!expected && bound === expected)
   }
-  const expected = headers.get(deploymentHeader)
-  if (expected && response.headers.get(deploymentHeader) !== expected) {
+  if (expected && bound !== expected) {
     if (embedded) {
       bindingError.value = '上传平台未确认此 MuMu 工作区的部署编号'
       throw new ApiError(409, 'binding', bindingError.value)
@@ -60,8 +61,8 @@ export async function batchProgress(id: string, signal: AbortSignal, deployment?
   return { data, deployment: bound }
 }
 
-export function get<T>(path: string, signal?: AbortSignal) {
-  return request<T>(path, { signal })
+export function get<T>(path: string, signal?: AbortSignal, deployment?: string) {
+  return request<T>(path, { signal, headers: deployment ? { [deploymentHeader]: deployment } : {} })
 }
 
 function session() {

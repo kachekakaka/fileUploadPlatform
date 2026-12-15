@@ -541,6 +541,14 @@ def test_v5_one_step_upgrade_preserves_data_drops_status_and_replays_v1_requests
     work_dir, v1_manifest = work_factory()
     cfg = Config(tmp_path / "upgrade-b")
     seeded = _seed_v5_database(cfg.database, work_dir, v1_manifest)
+    block = (uid(), seeded["bili_acct"], "credential_invalid", "4242-v1.json", now())
+    with closing(sqlite3.connect(cfg.database)) as conn:
+        conn.execute("UPDATE accounts SET enabled=0 WHERE reference='fake-default'")
+        conn.execute(
+            "INSERT INTO account_blocks(id, account_id, reason, owner, created_at) VALUES (?,?,?,?,?)",
+            block,
+        )
+        conn.commit()
     raw_before = cfg.database.read_bytes()
 
     # 1. Read-only inspect detects v5; Database.initialize() refuses un-upgraded v5 untouched
@@ -573,8 +581,15 @@ def test_v5_one_step_upgrade_preserves_data_drops_status_and_replays_v1_requests
             assert "preferences" in cols
             inactive = db.get(conn, db.accounts, seeded["inactive_acct"])
             assert inactive["enabled"] is False
+            manual = db.one(
+                conn, select(db.accounts).where(db.accounts.c.reference == "fake-default")
+            )
+            assert manual["enabled"] is False
             bili = db.get(conn, db.accounts, seeded["bili_acct"])
             assert bili["enabled"] is True and bili["remote_user_id"] == "4242"
+            assert conn.exec_driver_sql(
+                "SELECT id, account_id, reason, owner, created_at FROM account_blocks"
+            ).all() == [block]
             assert len(db.many(conn, select(db.collection_jobs))) == 1
             assert len(db.many(conn, select(db.collection_creations))) == 1
             assert len(db.many(conn, select(db.receipts))) == 1

@@ -19,7 +19,13 @@ from upload_platform.execution.protocol import (
 )
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import asset_info, write_json
-from upload_platform.infrastructure.windows import JobHost, boot_id, stop_verified
+from upload_platform.infrastructure.windows import (
+    BadExecutableFormat,
+    JobHost,
+    ProcessNotStarted,
+    boot_id,
+    stop_verified,
+)
 from upload_platform.scheduling.runtime import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -81,6 +87,33 @@ class Supervisor:
             return db.get(conn, db.directory_attempts, original["id"]), db.get(
                 conn, db.directory_operations, original["operation_id"]
             )
+
+    def launch_engine(self, original, execution, command) -> JobHost | None:
+        """Finish only a launch known to have failed before a child was created."""
+        if execution.get("owner_kind") == "directory_operation":
+            persist = self.store.process_identity_directory
+            finish = self.store.finish_directory
+        else:
+            persist = self.store.process_identity
+            finish = self.store.finish
+        try:
+            return JobHost(
+                execution,
+                lambda data: persist(original, data),
+                self.fault,
+                command=command,
+                classify_start=True,
+            )
+        except BadExecutableFormat as exc:
+            error = f"engine_invalid_executable_format:{exc.winerror}"
+        except ProcessNotStarted as exc:
+            error = f"engine_launch_failed:{exc.winerror or exc.errno}"
+        except Problem as exc:
+            if exc.code != "invalid_engine_command":
+                raise
+            error = exc.code
+        finish(original, "permanent", proof="create_process_rejected", error=error)
+        return None
 
     def execute_directory(self, original):
         _, op = self.current_directory(original)

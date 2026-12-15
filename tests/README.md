@@ -71,7 +71,7 @@ $env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $testRun 'contract-export'
 
 浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入五组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度扫码到批次详情的用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`。按实际缺失条件记录跳过的用例。
 
-[预览进度](e2e/test_dashboard_baidu.py)用本仓合成账号、千文件选区和回环 HTTP，在放行文件检查前核对两个页面的中途计数，覆盖停顿恢复和待查原单保护。[作品页](e2e/test_dashboard_works.py)覆盖停止等待、改选、错误结束行、断流和旧版 JSON。[统一提交](integration/test_unified_submissions.py)核对两种响应的一致性、权限、脱敏和预览期间执行已受理的模拟任务。
+[预览进度](e2e/test_dashboard_baidu.py)用合成账号、千文件选区和回环 HTTP 核对两个页面的中途计数与停顿恢复，并验证列表读取失败时查回原单、保留新草稿。[作品页](e2e/test_dashboard_works.py)覆盖停止等待、改选、断流、旧版 JSON、明确拒绝、多笔丢回执后独立查回或重试及纯目录批次。[统一提交](integration/test_unified_submissions.py)核对两种响应的一致性、权限、脱敏和预览期间执行已受理的模拟任务。
 
 ```powershell
 npm --prefix web ci
@@ -83,9 +83,9 @@ $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路�
 
 ## 百度网盘独立引擎、跨进程恢复与 P5 便携隔离/升级
 
-- **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、首次提交复查及轻量进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[数据库迁移](integration/test_v6_schema_and_migration.py)。
+- **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、待核验时排队、首次提交复查及进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖混合清单并发首提、批量写入回滚、受阻账号与其他账号分别领取、在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[数据库迁移](integration/test_v6_schema_and_migration.py)。
 - **协议与恢复**。在同级引擎仓构建 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，将 `BAIDU_FIXTURE_ENGINE_EXE` 指向生成的测试 EXE。运行 [P2](integration/test_baidu_real_engine_p2.py) 和 [P3](recovery/test_baidu_upload_recovery_p3.py) 可验证扫码、名额、分片接管、源变更、冲突、0 字节、秒传及失联查验。真实 Windows 进程连接的是本机模拟服务。
-- **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof" -q -rs` 验证默认租期接管和 API 句柄边界。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[批次浏览器测试](e2e/test_dashboard_baidu.py)使用隔离库模拟部分失败，验证断线、超时、刷新、定向重提和同端口切换部署。
+- **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof or invalid_baidu_validation" -q -rs` 验证默认租期接管、API 句柄边界、核验与浏览失效后同 UID 重登及原任务恢复。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[网盘与批次](e2e/test_dashboard_baidu.py)使用隔离库验证扫码往返、账号提示与刷新放缓、断线、超时、定向重提和同端口切换部署。
 - **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。运行 [P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py) 可验证打包输入、引擎能力、A/B 隔离及合成 v5 副本升级回退。仅补验迁移与历史重放时可选下面的单项。
 
 ```powershell

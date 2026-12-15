@@ -242,11 +242,11 @@ def create_app(config=None, database=None, service=None):
     def account_list(view: Literal["summary"] | None = None):
         with database.read() as conn:
             values = db.many(conn, select(db.accounts))
+            by_account = {}
+            for block in db.many(conn, select(db.account_blocks)):
+                by_account.setdefault(block["account_id"], []).append(block)
             for value in values:
-                value["blocks"] = db.many(
-                    conn,
-                    select(db.account_blocks).where(db.account_blocks.c.account_id == value["id"]),
-                )
+                value["blocks"] = by_account.get(value["id"], [])
             return {
                 "items": [summary(x, x["blocks"]) for x in values] if view == "summary" else values
             }

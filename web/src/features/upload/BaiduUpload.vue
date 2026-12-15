@@ -1,38 +1,41 @@
+<script lang="ts">
+// 仅同一标签页内的路由往返可恢复编辑内容。待查提交单独按原键持久化。
+let editor: {
+  deployment: string; paths: string[]; input: string; keepTop: boolean; title: string
+  accountId: string; directory: string; edited: boolean; draft: string | null
+  preview: DraftPreviewResponse | null
+} | undefined
+</script>
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ApiError, get, manage, receipt as fetchReceipt, replaySubmission } from '../../api/client'
+import { ApiError, get, manage } from '../../api/client'
+import { embeddedDeployment, embedPrefix } from '../../embed/context'
 import { previewRequest } from '../../api/preview'
 import { usePreview } from '../../shared/usePreview'
-import type {
-  Account,
-  BatchSummary,
-  DraftPreviewResponse,
-  Page,
-  Platform,
-  Receipt,
-  RemoteDirectoryItem,
-  RemoteDirectoryListing,
-} from '../../api/types'
+import type { Account, BatchSummary, DraftPreviewResponse, Page, Platform, RemoteDirectoryItem, RemoteDirectoryListing } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
 import { date, formatBytes, message, shortId } from '../../shared/display'
 import Status from '../../shared/Status.vue'
-import {
-  forgetSubmission,
-  matchesReceipt,
-  restoreSubmission,
-  saveSubmission,
-  type PendingSubmission,
-} from '../works/pendingSubmission'
+import { waitingReason } from '../accounts/accountState'
+import { useSubmissions, type SubmissionEntry } from '../works/pendingSubmission'
+import SubmissionRecords from '../works/SubmissionRecords.vue'
+import { useBaiduAccounts } from './useBaiduAccounts'
 
-const BAIDU_PENDING_PREFIX = 'upload-platform.baidu-submission.v1.'
+const { entries, restore, send, start, dismiss } = useSubmissions('upload-platform.baidu-submission.v1.')
 const router = useRouter()
-const accounts = ref<Account[]>([])
 const baiduPlatform = ref<Platform>()
 const recentBatches = ref<BatchSummary[]>([])
 const deploymentId = ref('')
-const loading = ref(true)
+const loading = ref(false)
+const bindingFailure = ref('')
 const error = ref('')
+const platformError = ref('')
+const recentError = ref('')
+let active = true
+let recentRequest: AbortController | undefined
+let browseRequest: AbortController | undefined
+let directoryEdited = false
 
 // 输入表单状态
 const selectedPaths = ref<string[]>([])
@@ -55,25 +58,41 @@ const preview = ref<DraftPreviewResponse | null>(null)
 const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview(true)
 const pickerBusy = ref(false)
 const submitBusy = ref(false)
-const pending = ref<PendingSubmission>()
-const submittedReceipt = ref<Receipt | null>(null)
-
-const baiduAccounts = computed(() => accounts.value.filter(item => item.platform === 'baidu'))
-const readyBaiduAccounts = computed(() =>
-  baiduAccounts.value.filter(item => item.enabled && item.availability === 'ready'),
-)
-const activeAccount = computed(() => baiduAccounts.value.find(item => item.id === accountId.value))
+const {
+  accounts: baiduAccounts, selected: activeAccount, error: accountError,
+  loaded: accountsLoaded, loading: accountsLoading, refresh: refreshAccounts,
+} = useBaiduAccounts(deploymentId, accountId, selectInitial, bindingChanged)
+const canQueue = computed(() => !!deploymentId.value && activeAccount.value?.enabled && !!activeAccount.value.remote_user_id)
+const canBrowse = computed(() => canQueue.value && activeAccount.value?.availability === 'ready')
 const recentDirs = computed(() => activeAccount.value?.preferences?.recent_remote_directories ?? [])
 const canToggleTopDir = computed(() => selectedPaths.value.length <= 1)
 
-watch(accountId, nextId => {
-  const acct = baiduAccounts.value.find(item => item.id === nextId)
-  remoteDirectory.value = acct?.preferences?.default_remote_directory || '/'
+function selectInitial(acct: Account) {
+  accountId.value = acct.id
+  if (!directoryEdited) remoteDirectory.value = acct.preferences?.default_remote_directory || '/'
+}
+
+function selectAccount(event: Event) {
+  const previous = accountId.value
+  accountId.value = (event.target as HTMLSelectElement).value
+  if (previous || !directoryEdited) {
+    remoteDirectory.value = activeAccount.value?.preferences?.default_remote_directory || '/'
+    directoryEdited = false
+  }
+  closeBrowser()
+  invalidatePreview()
+}
+
+function closeBrowser() {
+  browseRequest?.abort()
+  browseRequest = undefined
+  browserBusy.value = false
   browserOpen.value = false
   browserItems.value = []
   browserError.value = ''
-  invalidatePreview()
-})
+}
+
+watch(canBrowse, allowed => { if (!allowed) closeBrowser() })
 
 watch(
   () => selectedPaths.value.length,
@@ -131,7 +150,8 @@ function resetDraft() {
   selectedPaths.value = []
   title.value = ''
   keepTopDirectory.value = true
-  submittedReceipt.value = null
+  manualPathInput.value = ''
+  editor = undefined
   error.value = ''
 }
 
@@ -140,10 +160,10 @@ async function pickFolder() {
   pickerBusy.value = true
   error.value = ''
   try {
-    const res = await manage<{ directory: string | null }>('/dashboard/pick-directory', {})
-    if (res.directory) addPaths([res.directory])
+    const res = await manage<{ directory: string | null }>('/dashboard/pick-directory', {}, 'POST', undefined, deploymentId.value)
+    if (active && deploymentId.value && res.directory) addPaths([res.directory])
   } catch (failure) {
-    error.value = message(failure)
+    if (!bindingChanged(failure)) error.value = message(failure)
   } finally {
     pickerBusy.value = false
   }
@@ -154,30 +174,38 @@ async function pickFiles() {
   pickerBusy.value = true
   error.value = ''
   try {
-    const res = await manage<{ files: string[] }>('/dashboard/pick-files', {})
-    if (res.files?.length) addPaths(res.files)
+    const res = await manage<{ files: string[] }>('/dashboard/pick-files', {}, 'POST', undefined, deploymentId.value)
+    if (active && deploymentId.value && res.files?.length) addPaths(res.files)
   } catch (failure) {
-    error.value = message(failure)
+    if (!bindingChanged(failure)) error.value = message(failure)
   } finally {
     pickerBusy.value = false
   }
 }
 
 async function browseRemote(dir: string) {
-  if (!accountId.value || submitBusy.value) return
+  if (!canBrowse.value || submitBusy.value || browserBusy.value) return
+  const controller = new AbortController()
+  browseRequest = controller
   browserOpen.value = true
   browserBusy.value = true
   browserError.value = ''
   try {
     const res = await get<RemoteDirectoryListing>(
       `/accounts/${encodeURIComponent(accountId.value)}/remote-directories?dir=${encodeURIComponent(dir)}`,
+      controller.signal, deploymentId.value,
     )
+    if (browseRequest !== controller) return
     browserDir.value = res.dir
     browserItems.value = res.items.filter(item => item.isdir === 1)
   } catch (failure) {
+    if (browseRequest !== controller || bindingChanged(failure)) return
     browserError.value = message(failure)
+    if (failure instanceof ApiError && ['credential_invalid', 'account_blocked', 'account_disabled'].includes(failure.code)) {
+      void refreshAccounts()
+    }
   } finally {
-    browserBusy.value = false
+    if (browseRequest === controller) browserBusy.value = false
   }
 }
 
@@ -190,7 +218,8 @@ function parentRemoteDir(dir: string) {
 function chooseRemoteDir(dir: string) {
   if (submitBusy.value) return
   remoteDirectory.value = dir
-  browserOpen.value = false
+  directoryEdited = true
+  closeBrowser()
   invalidatePreview()
 }
 
@@ -198,7 +227,7 @@ function buildPreview() {
   if (previewBusy.value || submitBusy.value || !deploymentId.value) return
   invalidatePreview()
   error.value = ''
-  if (!accountId.value) {
+  if (!canQueue.value) {
     error.value = '请先选择可用的百度网盘账号。'
     return
   }
@@ -206,7 +235,6 @@ function buildPreview() {
     error.value = '请先选择或输入至少一个本机文件或文件夹路径。'
     return
   }
-  submittedReceipt.value = null
   const body = {
     draft_id: draftId.value,
     title: title.value.trim() || null,
@@ -223,170 +251,128 @@ function buildPreview() {
     },
     failure => {
       if (!(failure instanceof ApiError) || !failure.status) draftId.value = null
-      error.value = message(failure)
+      if (!bindingChanged(failure)) error.value = message(failure)
     },
   )
 }
 
-function forgetPending(intent: PendingSubmission) {
-  forgetSubmission(intent, BAIDU_PENDING_PREFIX)
-  pending.value = restoreSubmission(intent.deployment, BAIDU_PENDING_PREFIX)
-}
-
-function savePending(data: DraftPreviewResponse) {
-  try {
-    const intent = saveSubmission(
-      data, deploymentId.value, { application: 'dashboard_manual', kind: 'baidu_file_set' },
-      BAIDU_PENDING_PREFIX,
-    )
-    pending.value = intent
-    return intent
-  } catch {
-    error.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
-  }
-}
-
-async function finishAccepted(
-  accepted: Receipt,
-  intent: PendingSubmission,
-  snapAccountId?: string,
-  snapRemoteDir?: string,
-  snapRecents?: string[],
-) {
-  forgetPending(intent)
-  submittedReceipt.value = accepted
-  if (!snapAccountId && (previewBusy.value || draftId.value)) {
-    // 查回或重放的是旧请求，保留用户后来生成的草稿。
-    await loadRecentBatches()
-    return
-  }
-  // 提交成功后清空 draftId，避免后续编辑误复用已提交草稿
-  draftId.value = null
-  preview.value = null
-  // 仅追加到“最近使用目录”，绝不覆写用户在账号页设置的默认目录！
-  if (snapAccountId && snapRemoteDir) {
-    const merged = [
-      snapRemoteDir,
-      ...(snapRecents ?? []).filter(p => p.toLowerCase() !== snapRemoteDir.toLowerCase()),
-    ].slice(0, 10)
-    void manage(
-      `/accounts/${encodeURIComponent(snapAccountId)}/preferences`,
-      { recent_remote_directories: merged },
-      'PATCH',
-    ).catch(() => {})
-  }
-  await loadRecentBatches()
-  if (accepted.batch_id) {
-    await router.push(detailPath('batches', accepted.batch_id))
-  }
+function bindingChanged(failure: unknown) {
+  if (!(failure instanceof ApiError) || failure.code !== 'binding') return false
+  bindingFailure.value = message(failure)
+  deploymentId.value = ''
+  cancelPreview()
+  closeBrowser()
+  recentRequest?.abort()
+  return true
 }
 
 async function confirmSubmit() {
-  if (!preview.value || previewBusy.value || submitBusy.value || !deploymentId.value) return
+  const data = preview.value
+  if (!data || !canQueue.value || previewBusy.value || submitBusy.value) return
   error.value = ''
-  const snapPreview = preview.value
-  const snapAccountId = accountId.value
-  const snapRemoteDir = snapPreview.remote_directory
-  const snapRecents = [...recentDirs.value]
-  const intent = savePending(snapPreview)
-  if (!intent) return
-  submitBusy.value = true
+  let row: SubmissionEntry
   try {
-    const accepted = await replaySubmission<Receipt>(intent.body, intent.key, intent.deployment)
-    if (!matchesReceipt(accepted, intent)) {
-      error.value = '返回回执与本次草稿原请求不一致，请保留原键核查。'
-      return
-    }
-    await finishAccepted(accepted, intent, snapAccountId, snapRemoteDir, snapRecents)
+    row = start(data, deploymentId.value, { application: 'dashboard_manual', kind: 'baidu_file_set' })
+  } catch {
+    error.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
+    return
+  }
+  submitBusy.value = true
+  const recents = [...recentDirs.value]
+  try {
+    const accepted = await send(row, 'first')
+    // 原请求可能仍需读取私有清单。下一次编辑始终另起草稿。
+    draftId.value = null
+    preview.value = null
+    if (!accepted || !active || !deploymentId.value) return
+    editor = undefined
+    const dir = data.remote_directory
+    const merged = [dir, ...recents.filter(p => p.toLowerCase() !== dir.toLowerCase())].slice(0, 10)
+    void manage(
+      `/accounts/${encodeURIComponent(data.account_id)}/preferences`,
+      { recent_remote_directories: merged }, 'PATCH', undefined, row.intent.deployment,
+    ).catch(failure => { if (active) bindingChanged(failure) })
+    if (accepted.batch_id) await router.push(detailPath('batches', accepted.batch_id))
   } catch (failure) {
-    if (failure instanceof ApiError && failure.code !== 'binding' && failure.status >= 400 && failure.status < 500) {
-      forgetPending(intent)
-    }
+    if (bindingChanged(failure)) return
     error.value = message(failure)
-  } finally {
-    if (pending.value?.key === intent.key) {
-      // 尚未确定是否受理。保留原请求及它依赖的草稿，编辑区另起一份。
-      draftId.value = null
-      preview.value = null
+    if (failure instanceof ApiError && ['invalid_account', 'account_disabled'].includes(failure.code)) {
+      void refreshAccounts()
     }
+    if (failure instanceof ApiError && ['preview_expired', 'version_conflict'].includes(failure.code)) {
+      invalidatePreview()
+    }
+  } finally {
     submitBusy.value = false
   }
 }
 
-async function queryPendingReceipt() {
-  const intent = pending.value
-  if (!intent || submitBusy.value) return
-  submitBusy.value = true
-  error.value = ''
+async function recover(row: SubmissionEntry, action: 'lookup' | 'retry') {
   try {
-    const accepted = await fetchReceipt<Receipt>(intent.key, intent.deployment)
-    if (!matchesReceipt(accepted, intent)) {
-      error.value = '查回的回执与原请求不一致，请勿自动重提。'
-      return
-    }
-    await finishAccepted(accepted, intent)
+    if (await send(row, action) && deploymentId.value) void loadRecentBatches()
   } catch (failure) {
-    error.value =
-      failure instanceof ApiError && failure.status === 404
-        ? '尚未查到该原请求的受理回执，可点击“按原请求重放”继续提交。'
-        : message(failure)
-  } finally {
-    submitBusy.value = false
+    if (!bindingChanged(failure)) row.error = message(failure)
   }
-}
-
-async function replayPending() {
-  const intent = pending.value
-  if (!intent || submitBusy.value) return
-  submitBusy.value = true
-  error.value = ''
-  try {
-    const accepted = await replaySubmission<Receipt>(intent.body, intent.key, intent.deployment)
-    if (!matchesReceipt(accepted, intent)) {
-      error.value = '重放回执与原请求不一致。'
-      return
-    }
-    await finishAccepted(accepted, intent)
-  } catch (failure) {
-    if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500 && failure.status !== 409) {
-      forgetPending(intent)
-    }
-    error.value = message(failure)
-  } finally {
-    submitBusy.value = false
-  }
-}
-
-function discardPending() {
-  if (pending.value) forgetPending(pending.value)
 }
 
 async function loadRecentBatches() {
+  recentRequest?.abort()
+  const current = new AbortController()
+  recentRequest = current
+  recentError.value = ''
+  const timeout = window.setTimeout(() => current.abort(), 15000)
   try {
-    const res = await get<Page<BatchSummary>>('/batches?limit=15')
-    recentBatches.value = res.items
-  } catch {
-    // 批次列表非阻塞展示
+    const res = await get<Page<BatchSummary>>('/batches?limit=15', current.signal, deploymentId.value)
+    if (!current.signal.aborted) recentBatches.value = res.items
+  } catch (failure) {
+    if (current !== recentRequest || !active || !deploymentId.value || bindingChanged(failure)) return
+    recentError.value = current.signal.aborted ? '读取超时' : message(failure)
+  } finally {
+    window.clearTimeout(timeout)
+    if (recentRequest === current) recentRequest = undefined
   }
+}
+
+async function loadPlatform() {
+  platformError.value = ''
+  try {
+    const page = await get<Page<Platform>>('/platforms', AbortSignal.timeout(15000), deploymentId.value)
+    baiduPlatform.value = page.items.find(item => item.id === 'baidu')
+    if (!baiduPlatform.value) platformError.value = '尚未配置百度网盘平台'
+  } catch (failure) {
+    if (!bindingChanged(failure)) platformError.value = message(failure)
+  }
+}
+
+function restoreEditor(deployment: string) {
+  const saved = editor
+  editor = undefined
+  if (saved?.deployment !== deployment) return
+  selectedPaths.value = saved.paths
+  manualPathInput.value = saved.input
+  keepTopDirectory.value = saved.keepTop
+  title.value = saved.title
+  accountId.value = saved.accountId
+  remoteDirectory.value = saved.directory
+  directoryEdited = saved.edited
+  draftId.value = saved.draft
+  if (saved.preview && Date.parse(saved.preview.expires_at) > Date.now()) preview.value = saved.preview
 }
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [health, acctPage, platPage] = await Promise.all([
-      get<{ deployment_id: string }>('/system/health'),
-      get<Page<Account>>('/accounts?view=summary'),
-      get<Page<Platform>>('/platforms'),
-    ])
-    deploymentId.value = health.deployment_id
-    pending.value = restoreSubmission(health.deployment_id, BAIDU_PENDING_PREFIX)
-    accounts.value = acctPage.items
-    baiduPlatform.value = platPage.items.find(item => item.id === 'baidu')
-    if (!accountId.value && readyBaiduAccounts.value.length) {
-      accountId.value = readyBaiduAccounts.value[0].id
-    }
-    await loadRecentBatches()
+    const deployment = embedPrefix ? embeddedDeployment
+      : (await get<{ deployment_id: string }>('/system/health', AbortSignal.timeout(15000))).deployment_id
+    if (!active) return
+    if (!deployment) throw new Error('上传平台没有返回可核对的部署编号')
+    deploymentId.value = deployment
+    restoreEditor(deployment)
+    try { restore(deployment) } catch { error.value = '浏览器无法读取本地待查请求' }
+    void refreshAccounts()
+    void loadPlatform()
+    void loadRecentBatches()
   } catch (failure) {
     error.value = message(failure)
   } finally {
@@ -395,8 +381,22 @@ async function load() {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  active = false
+  closeBrowser()
+  recentRequest?.abort()
+  if (!deploymentId.value || submitBusy.value) return
+  editor = {
+    deployment: deploymentId.value, paths: [...selectedPaths.value], input: manualPathInput.value,
+    keepTop: keepTopDirectory.value, title: title.value, accountId: accountId.value,
+    directory: remoteDirectory.value, edited: directoryEdited,
+    draft: previewBusy.value ? null : draftId.value, preview: preview.value,
+  }
+})
 </script>
 <template>
+  <p v-if="bindingFailure" class="notice error" role="alert">{{ bindingFailure }}</p>
+  <template v-else>
   <header class="page-head">
     <div>
       <h1>百度网盘手动上传</h1>
@@ -405,36 +405,24 @@ onMounted(load)
     <ElButton :disabled="submitBusy" @click="resetDraft">新建草稿</ElButton>
   </header>
 
-  <section v-if="pending" class="panel" role="region" aria-label="待核查原提交">
-    <h2>检测到上次未确认的提交请求</h2>
-    <p>原请求键：<code>{{ pending.key }}</code> · 作品 <code>{{ shortId(pending.workId) }}</code></p>
-    <p class="muted">请先按原键查回是否已被服务端受理，或使用原请求键安全重放，避免重复建单。</p>
-    <div class="row">
-      <ElButton type="primary" :loading="submitBusy" @click="queryPendingReceipt">按原键查回结果</ElButton>
-      <ElButton :disabled="submitBusy" @click="replayPending">按原请求重放</ElButton>
-      <ElButton :disabled="submitBusy" @click="discardPending">已知悉，清除提示</ElButton>
-    </div>
-  </section>
+  <SubmissionRecords :entries="entries" baidu @recover="recover" @dismiss="dismiss" />
 
-  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-  <p v-if="submittedReceipt?.batch_id" class="notice" role="status">
-    原请求已受理。
-    <RouterLink :to="detailPath('batches', submittedReceipt.batch_id)">
-      查看批次 {{ shortId(submittedReceipt.batch_id) }}
-    </RouterLink>
+  <p v-if="error" class="notice error" role="alert">
+    {{ error }}
+    <ElButton v-if="!deploymentId" :loading="loading" @click="load">重试连接</ElButton>
+  </p>
+  <p v-if="platformError" class="notice error" role="alert">
+    平台读取失败。{{ platformError }} <ElButton @click="loadPlatform">重试读取平台</ElButton>
   </p>
   <p v-if="baiduPlatform && !baiduPlatform.enabled" class="notice">
     百度网盘引擎尚未就绪（{{ baiduPlatform.reason || '未配置' }}），请先在设置页核对引擎配置。
-  </p>
-  <p v-if="!loading && !readyBaiduAccounts.length" class="notice">
-    尚无可用的百度网盘账号。请先前往 <RouterLink :to="pageLocation('/accounts')">账号页</RouterLink> 扫码登录。
   </p>
 
   <section class="panel">
     <h2>1. 选择本机文件或文件夹</h2>
     <div class="row" style="margin-bottom: 12px">
-      <ElButton :disabled="pickerBusy || submitBusy" @click="pickFolder">选择文件夹</ElButton>
-      <ElButton :disabled="pickerBusy || submitBusy" @click="pickFiles">选择文件（可多选）</ElButton>
+      <ElButton :disabled="!deploymentId || pickerBusy || submitBusy" @click="pickFolder">选择文件夹</ElButton>
+      <ElButton :disabled="!deploymentId || pickerBusy || submitBusy" @click="pickFiles">选择文件（可多选）</ElButton>
       <label
         style="display: inline-flex; align-items: center; gap: 6px"
         :title="canToggleTopDir ? undefined : '仅当选择单个文件夹时可取消保留顶层文件夹名'"
@@ -470,18 +458,33 @@ onMounted(load)
 
   <section class="panel">
     <h2>2. 选择百度账号与网盘目标父目录</h2>
+    <div class="row">
+      <ElButton size="small" :loading="accountsLoading" :disabled="!deploymentId" @click="refreshAccounts()">刷新账号</ElButton>
+      <span v-if="accountError" class="notice error" role="alert">{{ accountError }}</span>
+      <template v-else-if="accountsLoaded && !baiduAccounts.length">
+        尚未添加百度网盘账号。<RouterLink :to="pageLocation('/accounts')">添加账号</RouterLink>
+      </template>
+      <template v-else-if="activeAccount && activeAccount.availability !== 'ready'">
+        <span role="status">{{ waitingReason(activeAccount) }}。{{ canQueue ? '可先排队，恢复后才能上传。请保留本机原件。' : '' }}</span>
+        <RouterLink :to="pageLocation('/accounts', { account: activeAccount.id })">查看账号</RouterLink>
+      </template>
+      <template v-else-if="accountsLoaded && !activeAccount && baiduAccounts.length">
+        {{ baiduAccounts.some(a => a.enabled) ? '请选择百度网盘账号。' : '百度网盘账号已手动停用，请先启用。' }}
+        <RouterLink :to="pageLocation('/accounts')">查看账号</RouterLink>
+      </template>
+    </div>
     <div class="filters">
       <label class="field">
         百度网盘账号
-        <select v-model="accountId" :disabled="submitBusy">
+        <select :value="accountId" :disabled="submitBusy" @change="selectAccount">
           <option value="">请选择账号</option>
           <option
             v-for="acct in baiduAccounts"
             :key="acct.id"
             :value="acct.id"
-            :disabled="!acct.enabled || acct.availability !== 'ready'"
+            :disabled="!acct.enabled || !acct.remote_user_id"
           >
-            {{ acct.display_name }}（UID {{ acct.remote_user_id }} · {{ acct.availability === 'ready' ? '可用' : '不可用' }}）
+            {{ acct.display_name }}（UID {{ acct.remote_user_id }} · {{ waitingReason(acct) || '可用' }}）
           </option>
         </select>
       </label>
@@ -491,7 +494,7 @@ onMounted(load)
           v-model="remoteDirectory"
           :disabled="submitBusy"
           placeholder="/备份"
-          @input="invalidatePreview"
+          @input="directoryEdited = true; invalidatePreview()"
         />
       </label>
       <label class="field">
@@ -506,7 +509,7 @@ onMounted(load)
     </div>
     <div class="row" style="margin-top: 10px">
       <ElButton
-        :disabled="!accountId || browserBusy || submitBusy"
+        :disabled="!canBrowse || browserBusy || submitBusy"
         @click="browseRemote(remoteDirectory.trim() || '/')"
       >
         浏览网盘目录
@@ -531,7 +534,7 @@ onMounted(load)
         <div class="row">
           <ElButton size="small" :disabled="browserDir === '/' || browserBusy" @click="browseRemote(parentRemoteDir(browserDir))">上级目录</ElButton>
           <ElButton size="small" type="primary" @click="chooseRemoteDir(browserDir)">选中当前目录</ElButton>
-          <ElButton size="small" @click="browserOpen = false">关闭</ElButton>
+          <ElButton size="small" @click="closeBrowser">关闭</ElButton>
         </div>
       </div>
       <p v-if="browserError" class="notice error" role="alert">{{ browserError }}</p>
@@ -548,7 +551,7 @@ onMounted(load)
       <ElButton
         type="primary"
         :loading="previewBusy"
-        :disabled="!deploymentId || !accountId || !selectedPaths.length || submitBusy"
+        :disabled="!canQueue || !selectedPaths.length || submitBusy"
         @click="buildPreview"
       >
         生成私有草稿并预览文件树
@@ -603,7 +606,7 @@ onMounted(load)
     </details>
 
     <div class="row" style="margin-top: 16px">
-      <ElButton type="primary" :loading="submitBusy" :disabled="!deploymentId" @click="confirmSubmit">
+      <ElButton type="primary" :loading="submitBusy" :disabled="!canQueue" @click="confirmSubmit">
         确认冻结清单并提交上传
       </ElButton>
       <span class="muted">提交后将冻结为不可变受理批次，单账号并发 1 串行执行</span>
@@ -612,6 +615,9 @@ onMounted(load)
 
   <section class="panel">
     <h2>最近上传批次</h2>
+    <p v-if="recentError" class="notice error" role="alert">
+      最近批次读取失败。{{ recentError }} <ElButton @click="loadRecentBatches">重试读取批次</ElButton>
+    </p>
     <div v-if="recentBatches.length" class="table-scroll">
       <table>
         <thead><tr><th>批次</th><th>类型</th><th>规模</th><th>状态</th><th>创建时间</th></tr></thead>
@@ -633,4 +639,5 @@ onMounted(load)
     </div>
     <div v-else class="empty">暂无上传批次记录</div>
   </section>
+  </template>
 </template>

@@ -364,20 +364,24 @@ class Service:
             db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
         if not save_details:
             return {"root_id": root["id"]}
-        asset_ids, unit_ids, target_ids = {}, {}, {}
-        for logical, asset in prepared["assets"].items():
-            asset_ids[logical] = uid()
+        asset_ids = {logical: uid() for logical in prepared["assets"]}
+        unit_ids, target_ids = {}, {}
+        if asset_ids:
             conn.execute(
-                insert(db.assets).values(
-                    id=asset_ids[logical],
-                    work_id=work_id,
-                    root_id=root["id"],
-                    logical_id=logical,
-                    relative_path=asset["relative_path"],
-                    role=asset["role"],
-                    size=asset["size"],
-                    mtime_ns=asset["mtime_ns"],
-                )
+                insert(db.assets),
+                [
+                    dict(
+                        id=asset_ids[logical],
+                        work_id=work_id,
+                        root_id=root["id"],
+                        logical_id=logical,
+                        relative_path=asset["relative_path"],
+                        role=asset["role"],
+                        size=asset["size"],
+                        mtime_ns=asset["mtime_ns"],
+                    )
+                    for logical, asset in prepared["assets"].items()
+                ],
             )
         for unit in manifest["upload_units"]:
             unit_ids[unit["id"]] = unit_id = uid()
@@ -395,14 +399,13 @@ class Service:
                 if unit["mode"] == "file_set"
                 else unit["videos"]
             )
-            for position, asset_logical_id in enumerate(unit_asset_ids):
+            if unit_asset_ids:
                 conn.execute(
-                    insert(db.unit_assets).values(
-                        id=uid(),
-                        unit_id=unit_id,
-                        asset_id=asset_ids[asset_logical_id],
-                        position=position,
-                    )
+                    insert(db.unit_assets),
+                    [
+                        dict(id=uid(), unit_id=unit_id, asset_id=asset_ids[logical], position=i)
+                        for i, logical in enumerate(unit_asset_ids)
+                    ],
                 )
             for target in unit["targets"]:
                 target_id = uid()
@@ -459,6 +462,25 @@ class Service:
             ),
         )
 
+    @staticmethod
+    def _batch_ledgers(conn, table, identities, member):
+        # Manifest validation makes each enabled unit/target/member unique. Read once
+        # under the write lock and keep misses in their original manifest positions.
+        groups = {}
+        for index, identity in enumerate(identities):
+            scope = tuple((k, v) for k, v in identity.items() if k != member)
+            groups.setdefault(scope, {})[identity[member]] = index
+        rows = [None] * len(identities)
+        for scope, positions in groups.items():
+            query = select(table).filter_by(**dict(scope))
+            keys = list(positions)
+            # Leave room for the fixed identity columns on SQLite builds limited to 999.
+            for start in range(0, len(keys), 900):
+                page = query.where(table.c[member].in_(keys[start : start + 900]))
+                for row in db.many(conn, page):
+                    rows[positions[row[member]]] = row
+        return rows
+
     def _record_engine_operation(
         self,
         conn,
@@ -475,7 +497,8 @@ class Service:
     ) -> str:
         op_id = uid()
         conn.execute(
-            insert(db.engine_operations).values(
+            insert(db.engine_operations),
+            dict(
                 id=op_id,
                 platform=platform,
                 owner_kind=owner_kind,
@@ -489,7 +512,7 @@ class Service:
                 engine_build_id=engine_build_id,
                 created_at=at,
                 updated_at=at,
-            )
+            ),
         )
         return op_id
 
@@ -719,22 +742,22 @@ class Service:
             updated_at=at,
             completed_at=at if initial_status in TERMINAL else None,
         )
-        conn.execute(insert(db.tasks).values(**values))
+        conn.execute(insert(db.tasks), values)
         for position, ref in enumerate(item["assets"]):
             conn.execute(
-                insert(db.task_assets).values(
+                insert(db.task_assets),
+                dict(
                     id=uid(),
                     task_id=task_id,
                     asset_id=saved["asset_ids"][ref["asset_id"]],
                     position=position,
                     role=ref["role"],
                     video_id=ref["video_id"],
-                )
+                ),
             )
         conn.execute(
-            update(db.ledgers)
-            .where(db.ledgers.c.id == ledger["id"])
-            .values(current_task_id=task_id, round=values["submission_round"])
+            update(db.ledgers).where(db.ledgers.c.id == ledger["id"]),
+            {"current_task_id": task_id, "round": values["submission_round"]},
         )
         if item["target"]["platform"] == "baidu":
             remote_user_id = item["target"].get("expected_uid") or ""
@@ -908,7 +931,13 @@ class Service:
         # 对于新增的 file_set / 混合批次：必须同时比对 work_id、root_id、config_version、manifest_snapshot 与完整冻结成员列表
         public_manifest = self._frozen_manifest(prepared) if has_file_set else None
         reusable_batch, reusable_members = None, None
+        identities = [self.identity(work_id, item) for item in items]
+        dir_identities = [self.directory_identity(work_id, item) for item in expanded_dirs]
+        dir_ledgers = self._batch_ledgers(
+            conn, db.directory_ledgers, dir_identities, "directory_logical_id"
+        )
         if has_file_set and not previous:
+            ledgers = self._batch_ledgers(conn, db.ledgers, identities, "item_key")
             existing_root = db.one(
                 conn, select(db.roots).where(db.roots.c.directory == prepared["directory"])
             )
@@ -921,27 +950,14 @@ class Service:
                     and existing_work["manifest"] == public_manifest
                 ):
                     effective_config_version = existing_work["config_version"]
-            expected_members = []
-            all_have_ledger = existing_root is not None
-            if all_have_ledger:
-                for dir_item in expanded_dirs:
-                    d_ledger = self.directory_ledger(
-                        conn, self.directory_identity(work_id, dir_item)
-                    )
-                    if not d_ledger or not d_ledger["current_operation_id"]:
-                        all_have_ledger = False
-                        break
-                    expected_members.append(
-                        ("directory_operation", d_ledger["current_operation_id"])
-                    )
-            if all_have_ledger:
-                for item in items:
-                    t_ledger = self.ledger(conn, self.identity(work_id, item))
-                    if not t_ledger or not t_ledger["current_task_id"]:
-                        all_have_ledger = False
-                        break
-                    expected_members.append(("task", t_ledger["current_task_id"]))
-            if all_have_ledger:
+            if (
+                existing_root is not None
+                and all(row and row["current_operation_id"] for row in dir_ledgers)
+                and all(row and row["current_task_id"] for row in ledgers)
+            ):
+                expected_members = [
+                    ("directory_operation", row["current_operation_id"]) for row in dir_ledgers
+                ] + [("task", row["current_task_id"]) for row in ledgers]
                 reusable_batch, reusable_members = self._find_reusable_batch(
                     conn,
                     work_id,
@@ -951,17 +967,17 @@ class Service:
                     execution.execution_type,
                     expected_members,
                 )
+        else:
+            ledgers = [self.ledger(conn, identity) for identity in identities]
         if has_file_set and not previous and reusable_batch is None:
             # 受理前先整体检查是否需要复用仍在途或待核验的旧项（零半批次！）
             blocked_dirs, blocked_tasks = [], []
-            for dir_item in expanded_dirs:
-                d_ledger = self.directory_ledger(conn, self.directory_identity(work_id, dir_item))
+            for d_ledger in dir_ledgers:
                 if d_ledger and d_ledger["current_operation_id"]:
                     op = db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
                     if op["status"] not in DEFINITE:
                         blocked_dirs.append(op["id"])
-            for item in items:
-                t_ledger = self.ledger(conn, self.identity(work_id, item))
+            for t_ledger in ledgers:
                 if t_ledger and t_ledger["current_task_id"]:
                     t = db.get(conn, db.tasks, t_ledger["current_task_id"])
                     if t["status"] not in DEFINITE:
@@ -984,9 +1000,7 @@ class Service:
         dir_lookup: dict[tuple[str, str, str, str], dict] = {}
         batch_member_rows: list[tuple[str, str, str]] = []
 
-        for dir_item in expanded_dirs:
-            d_identity = self.directory_identity(work_id, dir_item)
-            d_ledger = self.directory_ledger(conn, d_identity)
+        for dir_item, d_identity, d_ledger in zip(expanded_dirs, dir_identities, dir_ledgers):
             parent_key = (
                 (
                     dir_item["unit_id"],
@@ -1045,9 +1059,7 @@ class Service:
             )
 
         response = []
-        for item in items:
-            identity = self.identity(work_id, item)
-            ledger = self.ledger(conn, identity)
+        for item, identity, ledger in zip(items, identities, ledgers):
             if ledger and not previous:
                 task_id = ledger["current_task_id"]
                 if compact:
@@ -1071,7 +1083,7 @@ class Service:
                 saved = self.save_work(conn, prepared, preserve_file_registration=not from_schedule)
             if ledger is None:
                 ledger = {"id": uid(), **identity, "round": 0}
-                conn.execute(insert(db.ledgers).values(**ledger))
+                conn.execute(insert(db.ledgers), ledger)
             parent_dir_op = None
             if item.get("parent_directory_logical_id"):
                 parent_key = (
@@ -1173,9 +1185,10 @@ class Service:
                 created_at=self.clock(),
             )
         )
-        for position, (member_kind, member_id, ownership) in enumerate(batch_member_rows):
-            conn.execute(
-                insert(db.batch_members).values(
+        conn.execute(
+            insert(db.batch_members),
+            [
+                dict(
                     id=uid(),
                     batch_id=batch_id,
                     member_kind=member_kind,
@@ -1186,7 +1199,9 @@ class Service:
                     ownership=ownership,
                     position=position,
                 )
-            )
+                for position, (member_kind, member_id, ownership) in enumerate(batch_member_rows)
+            ],
+        )
         return {
             "work_id": work_id,
             "batch_id": batch_id,

@@ -1,19 +1,18 @@
 <script setup lang="ts">
 import { collectionCounts } from '../../shared/display'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { get, manage, receipt, replaySubmission } from '../../api/client'
+import { ApiError, get, manage } from '../../api/client'
 import { previewRequest } from '../../api/preview'
 import { usePreview } from '../../shared/usePreview'
 import { embeddedDeployment, embedPrefix } from '../../embed/context'
-import type { Page, Receipt, Work, WorkPreview } from '../../api/types'
+import type { Page, Work, WorkPreview } from '../../api/types'
 import { detailPath } from '../../app/paths'
 import { platformName } from '../../platforms/registry'
 import { date, message, shortId } from '../../shared/display'
 import Status from '../../shared/Status.vue'
 import ManifestView from './ManifestView.vue'
-import {
-  forgetSubmission, matchesReceipt, restoreSubmission, saveSubmission, type PendingSubmission,
-} from './pendingSubmission'
+import { useSubmissions, type SubmissionEntry } from './pendingSubmission'
+import SubmissionRecords from './SubmissionRecords.vue'
 
 const works = ref<Work[]>([])
 const page = ref(0)
@@ -27,11 +26,12 @@ const manifestPath = ref('')
 const preview = ref<WorkPreview>()
 const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview()
 let previewDeployment: string | undefined
-const result = ref<Receipt>()
 const registered = ref<string>()
 const busy = ref(false)
 const formError = ref('')
-const pending = ref<PendingSubmission>()
+const { entries, restore, start, send, dismiss } = useSubmissions()
+const waiting = computed(() => entries.value.some(row => !row.result && row.intent.workId === preview.value?.work_id))
+const submitted = computed(() => entries.value.some(row => row.result && row.previewId === preview.value?.preview_id))
 const registerKey = ref<string>()
 let active = true
 
@@ -58,7 +58,6 @@ function invalidate() {
   previewDeployment = undefined
   registered.value = undefined
   registerKey.value = undefined
-  result.value = undefined
   formError.value = ''
 }
 async function choose() {
@@ -81,15 +80,14 @@ async function currentDeployment(signal?: AbortSignal) {
 }
 function restorePending(deployment: string) {
   try {
-    pending.value = restoreSubmission(deployment)
-    if (pending.value) editing.value = true
+    restore(deployment)
+    if (entries.value.length) editing.value = true
   } catch {
-    pending.value = undefined
     formError.value = '浏览器无法读取本地待查请求'
   }
 }
 function prepare() {
-  if (busy.value || previewBusy.value || pending.value) return
+  if (busy.value || previewBusy.value) return
   invalidate()
   const body = {
     asset_root: directory.value.trim(),
@@ -99,7 +97,6 @@ function prepare() {
     const deployment = await currentDeployment(options.signal)
     if (options.signal.aborted) return
     restorePending(deployment)
-    if (pending.value) return
     const data = await previewRequest<WorkPreview>('/dashboard/works/preview', body, deployment, options)
     return { data, deployment }
   }, value => {
@@ -122,42 +119,33 @@ async function register() {
   } catch (failure) { formError.value = message(failure) }
   finally { busy.value = false }
 }
-async function submit(lookup = false) {
-  if (busy.value) return
-  if (!pending.value && !lookup) {
-    if (!preview.value?.has_enabled_targets || !previewDeployment) return
-    try {
-      pending.value = saveSubmission(preview.value, previewDeployment)
-    } catch {
-      formError.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
+async function submit() {
+  const current = preview.value
+  if (busy.value || waiting.value || !current?.has_enabled_targets || !previewDeployment) return
+  formError.value = ''
+  let entry: SubmissionEntry
+  try {
+    entry = start(current, previewDeployment)
+  } catch {
+    formError.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
+    return
+  }
+  try {
+    if (await send(entry, 'first')) void load()
+  } catch (failure) {
+    if (preview.value !== current) {
+      error.value = '作品 ' + shortId(current.work_id) + ' · ' + message(failure)
       return
     }
+    if (failure instanceof ApiError && ['preview_expired', 'version_conflict'].includes(failure.code)) invalidate()
+    formError.value = message(failure)
   }
-  const intent = pending.value
-  if (!intent) return
-  busy.value = true
-  formError.value = ''
-  try {
-    const value = lookup ? await receipt<Receipt>(intent.key, intent.deployment) :
-      await replaySubmission<Receipt>(intent.body, intent.key, intent.deployment)
-    if (!matchesReceipt(value, intent)) throw new Error('回执与原请求不一致，请核对原单')
-    if (!active) return
-    result.value = value
-    forgetSubmission(intent)
-    restorePending(intent.deployment)
-    await load()
-  } catch (failure) { formError.value = message(failure) }
-  finally { busy.value = false }
 }
 
-function dismiss() {
-  const intent = pending.value
-  if (!intent) return
+async function recover(entry: SubmissionEntry, action: 'lookup' | 'retry') {
   try {
-    forgetSubmission(intent)
-    invalidate()
-    restorePending(intent.deployment)
-  } catch { formError.value = '浏览器无法移除本地记录' }
+    if (await send(entry, action)) void load()
+  } catch (failure) { entry.error = message(failure) }
 }
 
 onMounted(async () => {
@@ -182,14 +170,14 @@ onUnmounted(() => { active = false })
     <h2>本机投稿配置</h2>
     <form @submit.prevent="prepare">
       <div class="row">
-        <label class="field field-wide">素材根目录<input v-model="directory" :disabled="busy || !!pending" required
+        <label class="field field-wide">素材根目录<input v-model="directory" :disabled="busy" required
           placeholder="D:\Media\作品" @input="invalidate" /></label>
-        <ElButton :disabled="busy || previewBusy || !!pending" @click="choose">选择素材根目录</ElButton>
+        <ElButton :disabled="busy || previewBusy" @click="choose">选择素材根目录</ElButton>
       </div>
       <label class="field">配置路径（配置与素材分开时填写）<input v-model="manifestPath"
-        :disabled="busy || !!pending" placeholder="留空时读取素材根目录中的 upload.yaml" @input="invalidate" /></label>
+        :disabled="busy" placeholder="留空时读取素材根目录中的 upload.yaml" @input="invalidate" /></label>
       <div class="row" style="margin-top: 12px">
-        <ElButton native-type="submit" :loading="previewBusy" :disabled="busy || !!pending">预览配置</ElButton>
+        <ElButton native-type="submit" :loading="previewBusy" :disabled="busy">预览配置</ElButton>
         <span v-if="progressText" role="status" class="muted">{{ progressText }}</span>
         <ElButton v-if="stalled" @click="cancelPreview">停止等待</ElButton>
       </div>
@@ -200,27 +188,17 @@ onUnmounted(() => { active = false })
       <p class="break muted">配置版本 {{ preview.config_version }}</p>
       <p v-for="warning in preview.warnings" :key="warning" class="notice">{{ warning }}</p>
       <p v-if="!preview.has_enabled_targets" class="notice" role="status">可先登记作品。在清单中启用投稿目标并重新预览后即可提交。</p>
-      <div v-if="!result && !pending" class="row">
+      <p v-if="waiting" class="notice">该作品已有待核对的请求，请先查回原请求。</p>
+      <div v-else-if="!submitted" class="row">
         <ElButton :disabled="busy || !!registered" @click="register">仅登记作品</ElButton>
         <ElButton type="primary" :disabled="busy || !preview.has_enabled_targets" @click="submit()">提交上传任务</ElButton>
       </div>
     </template>
-    <div v-if="pending && !busy" class="row">
-      <span class="muted">待核对作品 {{ shortId(pending.workId) }}</span>
-      <ElButton @click="submit(true)">查回原请求</ElButton>
-      <ElButton @click="submit()">重试原请求</ElButton>
-      <ElButton @click="dismiss">结束本次操作</ElButton>
-    </div>
     <p v-if="registered" class="notice" role="status">
       已登记 <RouterLink :to="detailPath('works', registered)">查看作品</RouterLink>
     </p>
-    <div v-if="result" class="notice" role="status">
-      已受理 {{ result.task_ids.length }} 个任务
-      <ul><li v-for="id in result.task_ids" :key="id">
-        <RouterLink :to="detailPath('tasks', id)">查看任务 {{ shortId(id) }}</RouterLink>
-      </li></ul>
-    </div>
   </section>
+  <SubmissionRecords :entries="entries" @recover="recover" @dismiss="dismiss" />
   <p v-if="error" class="notice error" role="alert">{{ error }} <ElButton size="small" @click="load(page)">重试</ElButton></p>
   <section class="panel">
     <p v-if="loading" class="muted" role="status">正在读取作品…</p>

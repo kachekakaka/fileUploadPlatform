@@ -60,6 +60,16 @@ def schedule_renewal(conn, account_id, execution, at):
     reference = execution.get("credential_reference")
     if reference != account["credential_reference"]:
         return
+    if account["platform"] == "baidu":
+        # 明确失效取代同一凭据的待核验，旧版本的结果不能影响新登录。
+        block = db.account_blocks.c
+        conn.execute(
+            delete(db.account_blocks).where(
+                block.account_id == account_id,
+                block.owner == reference,
+                block.reason == "credential_unverified",
+            )
+        )
     if db.one(
         conn,
         select(db.account_blocks).where(
@@ -883,6 +893,12 @@ class Accounts:
             return parsed
         code = result.get("error", {})
         code = code.get("code") if isinstance(code, dict) else None
+        if (
+            platform == "baidu"
+            and code == "CREDENTIAL_INVALID"
+            and result.get("outcome") != "failed"
+        ):
+            raise ValueError("unconfirmed credential failure")
         allowed = {
             "QR_REQUEST_FAILED",
             "QR_UNAVAILABLE",
@@ -1001,7 +1017,9 @@ class Accounts:
         except (OSError, ValueError, KeyError):
             return "maintenance_result_missing_or_invalid"
 
-    def _finish_block(self, conn, account_id, operation_id, reference, verified, *, retry=False):
+    def _finish_block(
+        self, conn, account_id, operation_id, reference, verified, *, retry=False, invalid=False
+    ):
         block = db.account_blocks.c
         conn.execute(
             delete(db.account_blocks).where(
@@ -1011,7 +1029,11 @@ class Accounts:
             )
         )
         target = (block.account_id == account_id, block.owner == reference)
-        if verified:
+        if invalid:
+            schedule_renewal(
+                conn, account_id, {"credential_reference": reference}, self.service.clock()
+            )
+        elif verified:
             reasons = (
                 ["credential_unverified"]
                 if retry
@@ -1217,6 +1239,11 @@ class Accounts:
                         old_reference,
                         verified,
                         retry=meta.get("reason") == "credential_retry",
+                        invalid=(
+                            current["platform"] == "baidu"
+                            and validation_error == "CREDENTIAL_INVALID"
+                            and reference == old_reference
+                        ),
                     )
                     if validation_error == "IDENTITY_QUERY_FAILED" and reference == old_reference:
                         delay = min(30 * 2 ** min(meta.get("retry_count", 0), 5), 900)

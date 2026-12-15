@@ -15,6 +15,7 @@ from upload_platform.application import drafts, submissions
 from upload_platform.application.service import Service
 from upload_platform.config import Config
 from upload_platform.domain.core import Problem, uid
+from upload_platform.execution.leases import ExecutionStore
 from upload_platform.infrastructure import database as db
 
 
@@ -502,7 +503,7 @@ def test_replaced_and_oversized_draft_cannot_issue_preview(tmp_path, clock, monk
         database.close()
 
 
-def test_p4_cross_subfolder_multiselection_overlap_rejection_and_unverified_block(tmp_path, clock):
+def test_p4_cross_subfolder_multiselection_overlap_rejection_and_unverified_queue(tmp_path, clock):
     cfg, database, service, account_id = _baidu_env(tmp_path, clock)
     try:
         base = tmp_path / "multi"
@@ -562,7 +563,7 @@ def test_p4_cross_subfolder_multiselection_overlap_rejection_and_unverified_bloc
             assert bad_flat.status_code == 422
             assert bad_flat.json()["code"] == "invalid_request"
 
-            # 4. credential_unverified account block rejects draft creation (409)
+            # 本地预览及提交均可继续。远端目录和文件领取仍由账号状态控制。
             with database.transaction() as conn:
                 conn.execute(
                     insert(db.account_blocks).values(
@@ -573,17 +574,62 @@ def test_p4_cross_subfolder_multiselection_overlap_rejection_and_unverified_bloc
                         created_at=clock(),
                     )
                 )
-            blocked = api.post(
+            draft = api.post(
                 "/api/v1/dashboard/baidu-drafts/preview",
                 headers={**write_h, "Idempotency-Key": uid()},
                 json={
                     "account_id": account_id,
-                    "remote_directory": "/合集",
+                    "remote_directory": "/",
                     "paths": [str(f1)],
                 },
             )
-            assert blocked.status_code == 409
-            assert blocked.json()["code"] == "credential_unverified"
+            assert draft.status_code == 200, draft.text
+            key = {"Idempotency-Key": uid()}
+            request = {"preview_id": draft.json()["preview_id"]}
+            submitted = api.post("/api/v1/submissions", headers=key, json=request)
+            assert submitted.status_code == 201, submitted.text
+            receipt = submitted.json()
+            (task_id,) = receipt["task_ids"]
+            store = ExecutionStore(database, clock=clock)
+            store.register()
+            assert store.claim() is None
+            progress_url = "/api/v1/dashboard/batches/" + receipt["batch_id"]
+            read = {"Sec-Fetch-Site": "same-origin"}
+            assert api.get(progress_url, headers=read).json()["waiting_accounts"] == [
+                dict(
+                    id=account_id,
+                    display_name="百度面板测试号",
+                    platform="baidu",
+                    enabled=True,
+                    block_reasons=["credential_unverified"],
+                    count=1,
+                )
+            ]
+            browse = api.get(f"/api/v1/accounts/{account_id}/remote-directories", headers=read)
+            assert browse.status_code == 409
+            with database.transaction() as conn:
+                conn.execute(
+                    db.account_blocks.delete().where(db.account_blocks.c.account_id == account_id)
+                )
+                conn.execute(
+                    db.accounts.update().where(db.accounts.c.id == account_id).values(enabled=False)
+                )
+            disabled = api.post(
+                "/api/v1/dashboard/baidu-drafts/preview",
+                headers={**write_h, "Idempotency-Key": uid()},
+                json={"account_id": account_id, "remote_directory": "/", "paths": [str(f1)]},
+            )
+            assert disabled.status_code == 409 and disabled.json()["code"] == "account_disabled"
+            assert api.post("/api/v1/submissions", headers=key, json=request).json() == receipt
+            assert api.get("/api/v1/submissions/result", headers=key).json() == receipt
+            assert store.claim() is None
+            with database.transaction() as conn:
+                conn.execute(
+                    db.accounts.update().where(db.accounts.c.id == account_id).values(enabled=True)
+                )
+            assert api.get(progress_url, headers=read).json()["waiting_accounts"] == []
+            assert store.claim()["task_id"] == task_id
+            assert store.claim() is None
     finally:
         database.close()
 

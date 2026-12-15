@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import threading
@@ -20,8 +21,10 @@ from sqlalchemy import select
 
 from upload_platform.adapters.baidu.config import BaiduEngineConfig
 from upload_platform.api.app import create_app
+from upload_platform.application.accounts import Accounts, schedule_renewal
 from upload_platform.application.contracts import (
     DirectoryResolutionRequest,
+    Empty,
     Registration,
     ResolutionRequest,
     Submission,
@@ -32,6 +35,7 @@ from upload_platform.domain.core import uid
 from upload_platform.execution.leases import ExecutionStore
 from upload_platform.execution.runtime import Supervisor, Worker
 from upload_platform.infrastructure import database as db
+from test_engine_launch import lock_engine_image
 
 
 def _find_fixture_exe() -> Path | None:
@@ -403,6 +407,93 @@ def _drain_sync(store: ExecutionStore, supervisor: Supervisor, max_steps: int = 
             supervisor.execute(t)
             continue
         break
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_locked_engine_releases_baidu_slot_for_next_file(tmp_path, clock, cancel):
+    exe = _find_fixture_exe()
+    if not exe:
+        pytest.skip("requires baidu protocol fixture")
+    image = shutil.copyfile(exe, tmp_path / "engine.exe")
+    fixture = ConfigurableMockBaidu()
+    cfg = _make_config(tmp_path, image, fixture.base_url)
+    database = db.Database(cfg)
+    service = Service(database, clock)
+    try:
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            account = _login_baidu(api)
+        database.initialize()
+        source = tmp_path / "source"
+        (source / "folder").mkdir(parents=True)
+        names = ["first", "second"]
+        for name in names:
+            (source / name).write_bytes(b"fixture")
+        target = dict(
+            platform="baidu",
+            account=account,
+            enabled=True,
+            options=dict(remote_directory="/", conflict_policy="fail"),
+        )
+        unit = dict(
+            id="u",
+            mode="file_set",
+            files=[dict(asset=name, relative_path=name) for name in names],
+            directories=[dict(id="d", relative_path="folder")],
+            targets=[target],
+        )
+        work = uid()
+        manifest = dict(
+            version=2,
+            work=dict(id=work, title="shared slot"),
+            assets=dict(files=[dict(id=name, path=name) for name in names]),
+            upload_units=[unit],
+        )
+        service.registration(uid(), Registration(directory=str(source), manifest=manifest))
+        service.submit(work, uid(), Submission(directory=str(source), manifest=manifest))
+        store = ExecutionStore(database, clock=clock)
+        store.register()
+
+        def cancel_before_creation(point):
+            if cancel and point == "after_intent":
+                if "task_id" in attempt:
+                    service.cancel(attempt["task_id"], uid(), Empty())
+                else:
+                    service.cancel_directory_operation(attempt["operation_id"], uid(), Empty())
+
+        supervisor = Supervisor(store, fault=cancel_before_creation)
+        with lock_engine_image(image):
+            attempt = store.claim_directory()
+            supervisor.execute_directory(attempt)
+            folder = service.directory_operation(attempt["operation_id"])
+            assert folder["status"] == ("CANCELLED" if cancel else "FAILED")
+            attempt = store.claim()
+            supervisor.execute(attempt)
+            file = service.task(attempt["task_id"])
+            assert file["status"] == folder["status"] and file["receipt"] is None
+
+        for item in (folder, file):
+            saved = item["attempt"]
+            assert saved["permission_at"] is None and saved["error"] == "engine_launch_failed:32"
+            assert (
+                saved["exit_confirmed"]
+                and saved["execution"]["exit_proof"] == "create_process_rejected"
+            )
+        with database.read() as conn:
+            leases = db.many(conn, select(db.leases))
+            assert len(leases) == 4 and all(row["released_at"] is not None for row in leases)
+        assert not fixture.mkdir_calls and not fixture.create_calls
+        successor = store.claim()
+        Supervisor(store).execute(successor)
+        done = service.task(successor["task_id"])
+        assert done["status"] == "SUCCEEDED" and done["account_id"] == account
+        assert fixture.create_calls == [done["snapshot"]["remote_path"]]
+    finally:
+        database.close()
+        fixture.close()
 
 
 def test_p3_file_modes_zero_byte_rapid_upload_conflict_fail_and_dir_reuse_vs_file_conflict(
@@ -1337,6 +1428,114 @@ def test_directory_exit_proof_and_api_restart(tmp_path, clock, window):
         assert not observer.handles
         database.close()
         fixture.close()
+
+
+def test_baidu_invalid_code_without_failed_outcome_is_not_definitive(tmp_path, service):
+    path = tmp_path / "result.json"
+    result = {
+        "protocol_version": 1,
+        "engine_build_id": "fixture",
+        "operation_id": uid(),
+        "error": {"code": "CREDENTIAL_INVALID"},
+    }
+    path.write_text(json.dumps(result), encoding="utf-8")
+    operation = {
+        "id": result["operation_id"],
+        "platform": "baidu",
+        "execution": {"engine_build_id": "fixture", "result_path": str(path)},
+    }
+    with pytest.raises(ValueError, match="unconfirmed credential failure"):
+        Accounts(service)._evidence(operation)
+
+
+def test_invalid_baidu_validation_and_browse_recover_with_same_uid(tmp_path):
+    exe = _find_fixture_exe()
+    if not exe:
+        pytest.skip("requires baidu protocol fixture")
+    fixture = ConfigurableMockBaidu()
+    cfg = _make_config(tmp_path, exe, fixture.base_url)
+    database = db.Database(cfg)
+    service = Service(database)
+    accounts = Accounts(service)
+    try:
+        with TestClient(
+            create_app(cfg, database, service),
+            base_url=cfg.api_url,
+            headers={"X-Upload-Platform-Client": "cli-v1"},
+        ) as api:
+            account = _login_baidu(api)
+
+            def reasons():
+                rows = api.get("/api/v1/accounts?view=summary").json()["items"]
+                return next(row["block_reasons"] for row in rows if row["id"] == account)
+
+            with fixture.lock:
+                fixture.valid_tokens.clear()
+            accounts.startup_validate()
+            accounts.run_automatic_once()
+            assert reasons() == ["credential_invalid"]
+            source = tmp_path / "queued.txt"
+            source.write_bytes(b"queued")
+            read = {"Sec-Fetch-Site": "same-origin"}
+            token = api.get("/api/v1/dashboard/session", headers=read).json()["csrf_token"]
+            draft = api.post(
+                "/api/v1/dashboard/baidu-drafts/preview",
+                headers={
+                    **read,
+                    "Origin": cfg.api_url.rstrip("/"),
+                    "X-Upload-Platform-CSRF": token,
+                    "Idempotency-Key": uid(),
+                },
+                json={"paths": [str(source)], "account_id": account, "remote_directory": "/"},
+            )
+            assert draft.status_code == 200, draft.text
+            sent = api.post(
+                "/api/v1/submissions",
+                headers={"Idempotency-Key": uid()},
+                json={"preview_id": draft.json()["preview_id"]},
+            )
+            assert sent.status_code == 201, sent.text
+            store = ExecutionStore(database)
+            store.register()
+            assert store.claim() is None
+            with fixture.lock:
+                fixture.valid_tokens[fixture.login_bduss] = (
+                    fixture.login_uid,
+                    fixture.login_username,
+                )
+            assert _login_baidu(api) == account
+            assert reasons() == []
+            with database.read() as conn:
+                old = db.get(conn, db.accounts, account)
+            with fixture.lock:
+                fixture.valid_tokens.clear()
+            browse = api.get(f"/api/v1/accounts/{account}/remote-directories")
+            assert browse.status_code == 409 and browse.json()["code"] == "credential_invalid"
+            assert reasons() == ["credential_invalid"] and store.claim() is None
+            with fixture.lock:
+                fixture.valid_tokens[fixture.login_bduss] = (
+                    fixture.login_uid,
+                    fixture.login_username,
+                )
+            assert _login_baidu(api) == account
+            with database.transaction() as conn:
+                assert (
+                    db.get(conn, db.accounts, account)["credential_reference"]
+                    != old["credential_reference"]
+                )
+                schedule_renewal(conn, account, old, service.clock())
+                assert not conn.scalar(
+                    select(db.account_maintenance.c.id).where(
+                        db.account_maintenance.c.kind == "renew"
+                    )
+                )
+            assert reasons() == []
+            _drain_sync(store, Supervisor(store))
+            assert service.task(sent.json()["task_ids"][0])["status"] == "SUCCEEDED"
+            assert fixture.create_calls == ["/queued.txt"]
+    finally:
+        fixture.close()
+        database.close()
 
 
 def test_p3_worker_e2e_single_concurrency_no_deadlock_and_credential_invalid_blocks_account(

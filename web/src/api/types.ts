@@ -145,6 +145,7 @@ export type ProgressDirectory = Pick<DirectoryOperation,
   'id' | 'remote_path' | 'status' | 'result_source' | 'remote_fs_id' | 'blocked_reason' |
   'last_observation' | 'version' | 'cancel_requested_at'> & { ownership: BatchMember['ownership'] }
 export type BatchProgress = Pick<BatchDetail, 'id' | 'work_id' | 'kind' | 'created_at' | 'status' | 'counts'> & {
+  waiting_accounts?: (Pick<Account, 'id' | 'platform' | 'display_name' | 'enabled' | 'block_reasons'> & { count: number })[]
   tasks: Array<Pick<Task, 'id' | 'status' | 'created_at'> & {
     ownership: BatchMember['ownership']
     remote_path: string | null

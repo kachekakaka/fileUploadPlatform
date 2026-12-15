@@ -1,10 +1,12 @@
+from collections import Counter
 from typing import Literal
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import case, func, select, tuple_
 from pydantic import Field
 
 from upload_platform.application.collections import attach
 from upload_platform.application.contracts import CollectionSummary, StrictModel
+from upload_platform.application.login_sessions import public_block_reasons
 from upload_platform.domain.core import DEFINITE, Problem, timestamp, aggregate
 from upload_platform.infrastructure import database as db
 
@@ -267,9 +269,54 @@ class Dashboard:
             for worker in db.many(conn, select(db.workers))
         ]
 
+    @staticmethod
+    def _waiting_accounts(conn, counts):
+        if not counts:
+            return []
+        account, block = db.accounts.c, db.account_blocks.c
+        waiting = {}
+        rows = conn.execute(
+            select(
+                account.id, account.platform, account.display_name, account.enabled, block.reason
+            )
+            .select_from(db.accounts.outerjoin(db.account_blocks))
+            .where(
+                account.id.in_(counts.keys()),
+                account.enabled.is_(False) | block.id.is_not(None),
+            )
+            .order_by(account.id)
+        )
+        for row in rows:
+            if row.id not in waiting:
+                waiting[row.id] = dict(
+                    id=row.id,
+                    platform=row.platform,
+                    display_name=row.display_name,
+                    count=counts[row.id],
+                    enabled=row.enabled,
+                    block_reasons=[],
+                )
+            if row.reason:
+                waiting[row.id]["block_reasons"].append(row.reason)
+        for item in waiting.values():
+            item["block_reasons"] = public_block_reasons(item["block_reasons"])
+        return list(waiting.values())
+
     def batch_progress(self, batch_id):
         batch, member = db.submission_batches.c, db.batch_members.c
         task, directory = db.tasks.c, db.directory_operations.c
+        at = self.service.clock()
+
+        def due_account(item):
+            due = (
+                (member.ownership == "owned")
+                & item.status.in_(("QUEUED", "RETRY_WAIT"))
+                & (item.scheduled_at <= at)
+                & (item.next_attempt_at <= at)
+                & item.cancel_requested_at.is_(None)
+            )
+            return case((due, item.account_id)).label("due_account")
+
         with self.database.read() as conn:
             header = db.one(
                 conn,
@@ -286,6 +333,7 @@ class Dashboard:
                     task.status,
                     task.created_at,
                     member.ownership,
+                    due_account(task),
                     task.snapshot["remote_path"].as_string().label("remote_path"),
                     task.snapshot["metadata"]["title"].as_string().label("title"),
                     task.snapshot["blocked_reason"].as_string().label("blocked_reason"),
@@ -307,6 +355,7 @@ class Dashboard:
                     directory.last_observation,
                     directory.cancel_requested_at,
                     member.ownership,
+                    due_account(directory),
                 )
                 .select_from(
                     db.batch_members.join(
@@ -316,8 +365,17 @@ class Dashboard:
                 .where(member.batch_id == batch_id)
                 .order_by(member.position),
             )
-        progress = aggregate([row["status"] for row in tasks + directories])
-        return {**header, **progress, "tasks": tasks, "directory_operations": directories}
+            members = tasks + directories
+            counts = Counter(row.pop("due_account") for row in members)
+            counts.pop(None, None)
+            waiting = self._waiting_accounts(conn, counts)
+        return {
+            **header,
+            **aggregate([row["status"] for row in members]),
+            "tasks": tasks,
+            "directory_operations": directories,
+            "waiting_accounts": waiting,
+        }
 
     def overview(self, version):
         with self.database.read() as conn:

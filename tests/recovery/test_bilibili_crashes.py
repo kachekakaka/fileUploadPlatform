@@ -1,7 +1,9 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +22,7 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import stop_verified
 from upload_platform.infrastructure.files import read_manifest
 from test_bilibili_runtime import setup_bilibili as setup_bilibili
+from test_engine_launch import lock_engine_image
 from test_process_crashes import env_for, wait_until
 
 
@@ -39,6 +42,53 @@ def engine_environment(config, tmp_path):
         )
     )
     return {**env_for(config), "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file)}
+
+
+@pytest.mark.parametrize("failure", ["locked", "missing", "after_create"])
+def test_engine_start_requires_proof_of_noncreation(setup_bilibili, tmp_path, failure):
+    database, service, _, task_id, _ = setup_bilibili
+    config = database.config
+    image = tmp_path / "engine.exe"
+    if failure != "after_create":
+        shutil.copyfile(config.bilibili.executable, image)
+        config = replace(config, bilibili=replace(config.bilibili, executable=image))
+
+    def interrupt(point):
+        if failure == "missing" and point == "after_intent":
+            image.rename(tmp_path / "withdrawn.exe")
+        if point == "after_create":
+            raise OSError("failed after CreateProcessW, before identity was saved")
+
+    worker_db = db.Database(config)
+    try:
+        store = ExecutionStore(worker_db)
+        store.register()
+        attempt = store.claim()
+        with lock_engine_image(image) if failure == "locked" else nullcontext():
+            Supervisor(store, interrupt).execute(attempt)
+        if failure == "after_create":
+            takeover = ExecutionStore(database, clock=lambda: now() + config.lease_seconds + 1)
+            takeover.register()
+            Supervisor(takeover).recover(takeover.recovery_claim())
+    finally:
+        worker_db.close()
+
+    task = service.task(task_id)
+    saved = task["attempt"]
+    assert saved["handed_off_at"] is None and "pid" not in saved["execution"]
+    with database.read() as conn:
+        leases = db.many(conn, select(db.leases).where(db.leases.c.attempt_id == saved["id"]))
+    assert len(leases) == 2
+    if failure == "after_create":
+        assert task["status"] == "RECOVERY_PENDING"
+        assert saved["error"] == "launch_window_unconfirmed" and not saved["exit_confirmed"]
+        assert all(row["released_at"] is None for row in leases)
+    else:
+        assert task["status"] == "FAILED" and saved["exit_confirmed"]
+        assert saved["error"] == (
+            "engine_launch_failed:32" if failure == "locked" else "invalid_engine_command"
+        )
+        assert all(row["released_at"] is not None for row in leases)
 
 
 @pytest.mark.parametrize(

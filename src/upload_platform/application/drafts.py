@@ -113,28 +113,13 @@ class BaiduUploadDrafts:
         return normalized_id, work_id
 
     def build_and_preview(self, body: DraftBuildRequest, *, progress=None) -> DraftPreviewResponse:
-        # 1. 校验目标百度账号可用性与网盘父目录（拦截全部活跃阻塞，包括 credential_unverified）
+        # 本地建单保留手动停用检查。自动阻塞在领取和远端浏览时生效。
         with self.database.read() as conn:
             account = db.get(conn, db.accounts, body.account_id)
-            blocks = db.many(
-                conn,
-                select(db.account_blocks).where(db.account_blocks.c.account_id == account["id"]),
-            )
         if account["platform"] != "baidu":
             raise Problem("invalid_account", "手动文件集草稿当前仅支持百度网盘账号", 409)
         if not account["enabled"]:
             raise Problem("account_disabled", "目标百度账号已停用，请先启用", 409)
-        if blocks:
-            reasons = {b["reason"] for b in blocks}
-            if "credential_invalid" in reasons:
-                raise Problem("credential_invalid", "百度账号登录已失效，请先重新扫码授权", 409)
-            if "maintenance" in reasons:
-                raise Problem("maintenance_active", "该百度账号正在维护中，请稍后再试", 409)
-            if "credential_unverified" in reasons:
-                raise Problem(
-                    "credential_unverified", "百度账号凭据尚待核验，请先完成重新扫码或等待核验", 409
-                )
-            raise Problem("account_blocked", "该百度账号当前受阻，暂不可创建上传草稿", 409)
 
         try:
             remote_dir = normalize_baidu_remote_path(body.remote_directory)

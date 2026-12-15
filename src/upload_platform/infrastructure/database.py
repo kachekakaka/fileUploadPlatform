@@ -670,7 +670,8 @@ def add_event(
     )
     event_id = uid()
     conn.execute(
-        insert(events).values(
+        insert(events),
+        dict(
             id=event_id,
             aggregate_id=aggregate_id,
             sequence=sequence,
@@ -681,9 +682,9 @@ def add_event(
             type=kind,
             payload=payload or {},
             created_at=now() if at is None else at,
-        )
+        ),
     )
-    conn.execute(insert(outbox).values(id=uid(), event_id=event_id))
+    conn.execute(insert(outbox), {"id": uid(), "event_id": event_id})
     return event_id
 
 

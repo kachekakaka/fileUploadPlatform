@@ -16,7 +16,7 @@ from upload_platform.adapters.baidu.protocol import (
     verify_identity,
     verify_result,
 )
-from upload_platform.domain.core import Problem, uid
+from upload_platform.domain.core import Problem, now, uid
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import asset_info
 from upload_platform.infrastructure.windows import (
@@ -256,7 +256,12 @@ def list_remote_dir(
     )
     if data.get("outcome") != "succeeded":
         code = (data.get("error") or {}).get("code") or "QUERY_FAILED"
-        if code == "CREDENTIAL_INVALID":
+        if code == "CREDENTIAL_INVALID" and data.get("outcome") == "failed":
+            if database is not None:
+                from upload_platform.application.accounts import schedule_renewal
+
+                with database.transaction() as conn:
+                    schedule_renewal(conn, account["id"], account, now())
             raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
         if code == "DIR_NOT_FOUND":
             raise Problem("not_found", f"远端目录不存在: {normalized}", 404)
@@ -444,20 +449,8 @@ def execute_task(supervisor, original: dict) -> None:
         fault("after_intent")
         ident = identity("task", {**attempt, "execution": execution}, execution["operation_id"])
         command = [*deployment.command, "supervised-exec", "--identity-json", json.dumps(ident)]
-        try:
-            host = JobHost(
-                execution,
-                lambda data: store.process_identity(original, data),
-                fault,
-                command=command,
-            )
-        except BadExecutableFormat as exc:
-            store.finish(
-                original,
-                "permanent",
-                proof="create_process_rejected",
-                error=f"engine_invalid_executable_format:{exc.winerror}",
-            )
+        host = supervisor.launch_engine(original, execution, command)
+        if host is None:
             return
 
         _supervise_baidu_loop(
@@ -552,20 +545,8 @@ def execute_directory(supervisor, original: dict) -> None:
             "directory_operation", {**attempt, "execution": execution}, execution["operation_id"]
         )
         command = [*deployment.command, "supervised-exec", "--identity-json", json.dumps(ident)]
-        try:
-            host = JobHost(
-                execution,
-                lambda data: store.process_identity_directory(original, data),
-                fault,
-                command=command,
-            )
-        except BadExecutableFormat as exc:
-            store.finish_directory(
-                original,
-                "permanent",
-                proof="create_process_rejected",
-                error=f"engine_invalid_executable_format:{exc.winerror}",
-            )
+        host = supervisor.launch_engine(original, execution, command)
+        if host is None:
             return
 
         _supervise_baidu_loop(

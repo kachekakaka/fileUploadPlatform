@@ -120,9 +120,13 @@ def utc(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def summary(account, blocks):
-    reasons = sorted({x["reason"] for x in blocks})
+def public_block_reasons(reasons):
     allowed = {"maintenance", "credential_unverified", "credential_invalid"}
+    return sorted({r if r in allowed else "account_blocked" for r in reasons})
+
+
+def summary(account, blocks):
+    reasons = public_block_reasons(x["reason"] for x in blocks)
     raw_prefs = account.get("preferences")
     safe_prefs = None
     if account.get("platform") == "baidu" and isinstance(raw_prefs, dict):
@@ -137,7 +141,7 @@ def summary(account, blocks):
             for k in ("id", "platform", "reference", "remote_user_id", "display_name", "enabled")
         },
         availability="disabled" if not account["enabled"] else "blocked" if reasons else "ready",
-        block_reasons=[r if r in allowed else "account_blocked" for r in reasons],
+        block_reasons=reasons,
         preferences=safe_prefs,
     ).model_dump(exclude_none=False)
 

@@ -1,18 +1,27 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from threading import Barrier
 
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from conftest import save_manifest
 from upload_platform.adapters.baidu.config import BaiduEngineConfig
 from upload_platform.api.app import create_app
 from upload_platform.application.contracts import Empty, Registration, ScheduleRequest, Submission
 from upload_platform.application.service import Service
-from upload_platform.application.submissions import version
+from upload_platform.application.submissions import (
+    ManualSubmission,
+    SubmissionPaths,
+    UnifiedSubmissions,
+    version,
+)
 from upload_platform.config import Config
 from upload_platform.domain.core import Problem, uid
+from upload_platform.execution.leases import ExecutionStore
 from upload_platform.infrastructure import database as db
 from upload_platform.scheduling.runtime import ScheduleService, Scheduler
 
@@ -66,14 +75,151 @@ def _post(api, route, body, key=None):
     return api.post("/api/v1" + route, json=body, headers={"Idempotency-Key": key or uid()})
 
 
+@pytest.fixture
+def mixed_submission(tmp_path, clock, work_factory):
+    _, database, service, account = _baidu_env(tmp_path, clock)
+    try:
+        directory, manifest = work_factory()
+        manifest["version"] = 2
+        (directory / "clips").mkdir()
+        manifest["upload_units"].append(
+            {
+                "id": "backup",
+                "mode": "file_set",
+                "directories": [{"id": "folder", "relative_path": "clips"}],
+                "files": [
+                    {"asset": "v2", "relative_path": "clips/second.mp4"},
+                    {"asset": "v1", "relative_path": "clips/first.mp4"},
+                ],
+                "targets": [
+                    {
+                        "platform": "baidu",
+                        "account": account,
+                        "options": {"remote_directory": "/backup", "conflict_policy": "fail"},
+                    }
+                ],
+            }
+        )
+        save_manifest(directory, manifest)
+        unified = UnifiedSubmissions(service)
+        paths = SubmissionPaths(
+            manifest_path=str(directory / "upload.yaml"), asset_root=str(directory)
+        )
+        preview = unified.preview(paths)
+        yield unified, ManualSubmission(preview_id=preview["preview_id"]), preview["manifest"]
+    finally:
+        database.close()
+
+
+def test_mixed_batch_pauses_only_the_account_in_maintenance(mixed_submission, clock):
+    unified, body, manifest = mixed_submission
+    database = unified.service.database
+    account = manifest["upload_units"][-1]["targets"][0]["account"]
+    with database.transaction() as conn:
+        conn.execute(
+            insert(db.account_blocks).values(
+                id=uid(), account_id=account, reason="maintenance", owner=uid(), created_at=clock()
+            )
+        )
+    key = uid()
+    _, receipt = unified.submit(key, body)
+    assert len(receipt["task_ids"]) == 3 and len(receipt["directory_operation_ids"]) == 2
+    store = ExecutionStore(database, clock=clock)
+    store.register()
+    assert store.claim_directory() is None
+    assert store.claim()["task_id"] == receipt["task_ids"][0]
+    with database.transaction() as conn:
+        assert not conn.scalar(
+            select(db.leases.c.id).where(db.leases.c.scope == "account:" + account)
+        )
+        conn.execute(db.account_blocks.delete().where(db.account_blocks.c.account_id == account))
+    assert store.claim_directory()["operation_id"] == receipt["directory_operation_ids"][0]
+    assert store.claim_directory() is None
+    assert unified.result(key) == receipt
+
+
+def test_first_file_set_submission_races_with_different_keys(mixed_submission, monkeypatch):
+    unified, body, manifest = mixed_submission
+    ready = Barrier(2, timeout=10)
+    manual = unified.manual
+
+    def prepare(request):
+        result = manual(request)
+        ready.wait()  # Both callers have prepared their input, neither holds the write lock.
+        return result
+
+    monkeypatch.setattr(unified, "manual", prepare)
+    keys = [uid(), uid()]
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(unified.submit, key, body) for key in keys]
+    receipt = unified.result(keys[0])
+    assert all(future.result() == (201, receipt) for future in futures)
+    assert unified.result(keys[1]) == receipt
+    assert receipt["owned_task_ids"] == receipt["task_ids"]
+    assert receipt["owned_directory_operation_ids"] == receipt["directory_operation_ids"]
+    with unified.service.database.read() as conn:
+        assert conn.scalars(select(db.submission_batches.c.id)).all() == [receipt["batch_id"]]
+        assert len(db.many(conn, select(db.ledgers))) == 3
+        assert len(db.many(conn, select(db.directory_ledgers))) == 2
+        assert len(db.many(conn, select(db.engine_operations))) == 4
+        members = db.many(conn, select(db.batch_members).order_by(db.batch_members.c.position))
+        ids = receipt["directory_operation_ids"] + receipt["task_ids"]
+        assert [m["directory_operation_id"] or m["task_id"] for m in members] == ids
+        assert all(m["ownership"] == "owned" for m in members)
+        events = select(db.events.c.aggregate_id).where(db.events.c.aggregate_id.in_(ids))
+        assert sorted(conn.scalars(events)) == sorted(ids)
+
+    # The full legacy result must expand the same immutable batch in manifest order.
+    _, legacy = unified.service.submit(receipt["work_id"], uid(), Submission())
+    assert legacy["batch_id"] == receipt["batch_id"]
+    assert [t["task_id"] for t in legacy["tasks"]] == receipt["task_ids"]
+    assert [t["snapshot"]["item_key"] for t in legacy["tasks"][1:]] == ["v2", "v1"]
+    assert all(t["snapshot"]["manifest"] == manifest for t in legacy["tasks"])
+
+
+@pytest.mark.parametrize("point", ["second_member", "before_commit"])
+def test_file_set_bulk_failure_rolls_back_whole_submission(mixed_submission, point):
+    unified, body, _ = mixed_submission
+    database = unified.service.database
+    if point == "second_member":
+        with database.transaction() as conn:
+            conn.exec_driver_sql(
+                "CREATE TRIGGER fail_member BEFORE INSERT ON batch_members WHEN NEW.position = 1 "
+                "BEGIN SELECT RAISE(ABORT, 'injected member failure'); END"
+            )
+        error = IntegrityError
+    else:
+
+        def fail(name):
+            if name == point:
+                raise RuntimeError("injected commit failure")
+
+        unified.service.fault = fail
+        error = RuntimeError
+
+    with pytest.raises(error, match="injected"):
+        unified.submit(uid(), body)
+    with database.read() as conn:
+        for table in (
+            db.works,
+            db.assets,
+            db.unit_assets,
+            db.ledgers,
+            db.directory_ledgers,
+            db.tasks,
+            db.directory_operations,
+            db.engine_operations,
+            db.submission_batches,
+            db.batch_members,
+            db.events,
+            db.outbox,
+            db.idempotency,
+        ):
+            assert conn.execute(select(table.c.id)).first() is None, table.name
+
+
 def test_selected_retry_and_shared_history(tmp_path, clock, monkeypatch):
-    from upload_platform.application.submissions import (
-        UnifiedSubmissions,
-        SubmissionPaths,
-        ManualSubmission,
-    )
     from upload_platform.application.dashboard import Dashboard
-    from concurrent.futures import ThreadPoolExecutor
 
     cfg, database, service, account = _baidu_env(tmp_path, clock)
     directory = tmp_path / "selected"

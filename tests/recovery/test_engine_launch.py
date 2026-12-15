@@ -1,5 +1,6 @@
 """Direct executable launch uses the same suspended-create and Job containment as Fake."""
 
+from contextlib import contextmanager
 import json
 import ctypes
 from ctypes import wintypes
@@ -12,12 +13,26 @@ import time
 import pytest
 import pywintypes
 import win32api
+import win32con
 import win32event
+import win32file
 import win32job
 import win32process
 
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure.windows import JobHost
+
+
+@contextmanager
+def lock_engine_image(image):
+    """Deny CreateProcess read access to a test-owned copy of the engine."""
+    handle = win32file.CreateFile(
+        str(image), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None
+    )
+    try:
+        yield
+    finally:
+        handle.Close()
 
 
 def measure_stderr_open_failures(directory):

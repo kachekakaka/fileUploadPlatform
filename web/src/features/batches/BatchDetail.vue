@@ -7,6 +7,7 @@ import { detailPath, pageLocation } from '../../app/paths'
 import { embedPrefix } from '../../embed/context'
 import { date, dirResultSource, message, shortId, state } from '../../shared/display'
 import Status from '../../shared/Status.vue'
+import { waitingReason } from '../accounts/accountState'
 
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
 const route = useRoute()
@@ -15,6 +16,8 @@ const batch = ref<BatchProgress>()
 let deployment: string | undefined
 let pending: AbortController | undefined
 let retryDelay = 2000
+let waitDelay = 2000
+let lastWait = ''
 const loading = ref(true)
 const error = ref('')
 const actionError = ref('')
@@ -87,8 +90,21 @@ function actionFailed(failure: unknown) {
   }
 }
 
-async function load() {
+function nextInterval(data: BatchProgress) {
+  const waiting = data.waiting_accounts ?? []
+  const count = waiting.reduce((sum, item) => sum + item.count, 0)
+  const active = (row: { ownership: string; status: string }) =>
+    row.ownership === 'owned' && !TERMINAL_STATES.has(row.status) && row.status !== 'WAITING_DEPENDENCY'
+  const onlyWaiting = count && count === data.tasks.filter(active).length + data.directory_operations.filter(active).length
+  const signature = onlyWaiting ? JSON.stringify([waiting, data.counts]) : ''
+  waitDelay = signature && signature === lastWait ? Math.min(waitDelay * 2, 30000) : 2000
+  lastWait = signature
+  return waitDelay
+}
+
+async function load(auto = false) {
   if (!alive) return
+  if (!auto) lastWait = ''
   clearPoll()
   pending?.abort()
   const controller = new AbortController()
@@ -104,7 +120,7 @@ async function load() {
     batch.value = data
     error.value = ''
     if (hasActiveOwned.value) {
-      pollTimer = setTimeout(() => void load(), 2000)
+      pollTimer = setTimeout(() => void load(true), nextInterval(data))
     }
   } catch (failure) {
     if (!alive || seq !== issued) return
@@ -114,7 +130,7 @@ async function load() {
     }
     const problem = controller.signal.aborted ? '读取进度超时' : message(failure)
     error.value = problem + (batch.value ? ' 当前显示上次进度，正在自动重试。' : ' 正在自动重试。')
-    pollTimer = setTimeout(() => void load(), retryDelay)
+    pollTimer = setTimeout(() => void load(true), retryDelay)
     retryDelay = Math.min(retryDelay * 2, 30000)
   } finally {
     clearTimeout(timeout)
@@ -291,7 +307,7 @@ onUnmounted(() => {
     <div class="row">
       <Status v-if="batch" :value="batch.status" />
       <ElButton v-if="hasActiveOwned" :disabled="busy" @click="cancelBatch">取消本批次</ElButton>
-      <ElButton :disabled="busy" @click="load">刷新</ElButton>
+      <ElButton :disabled="busy" @click="load()">刷新</ElButton>
     </div>
   </header>
 
@@ -306,6 +322,10 @@ onUnmounted(() => {
   </p>
 
   <template v-if="batch">
+    <p v-for="account in batch.waiting_accounts" :key="account.id" class="notice" role="status">
+      {{ account.display_name }} 有 {{ account.count }} 项等待账号恢复。{{ waitingReason(account) }}。
+      <RouterLink :to="pageLocation('/accounts', { account: account.id })">查看账号</RouterLink>
+    </p>
     <section class="panel">
       <h2>批次概览（不可变快照）</h2>
       <dl class="kv">

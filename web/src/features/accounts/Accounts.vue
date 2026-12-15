@@ -6,6 +6,7 @@ import type { Account, Page, Platform } from '../../api/types'
 import { notify } from '../../embed/protocol'
 import { platformIdLabel, platformName, platformReason, registry } from '../../platforms/registry'
 import { message } from '../../shared/display'
+import { waitingReason } from './accountState'
 
 const route = useRoute()
 const items = ref<Account[]>([])
@@ -24,11 +25,6 @@ const highlighted = computed(() => selected.value || route.query.account)
 const realPlatforms = computed(() => platforms.value.filter(item => item.id !== 'fake'))
 const platformMap = computed(() => new Map(platforms.value.map(item => [item.id, item])))
 const availability: Record<string, string> = { ready: '可用', disabled: '已停用', blocked: '受阻' }
-const blocks: Record<string, string> = {
-  maintenance: '账号维护中',
-  credential_unverified: '凭据待核验',
-  credential_invalid: '凭据失效（请重新扫码）',
-}
 
 async function load() {
   error.value = ''
@@ -144,7 +140,7 @@ onMounted(load)
             <td>
               {{ availability[account.availability] ?? account.availability }}
               <small v-if="account.block_reasons.length" class="cell-detail">
-                {{ account.block_reasons.map(reason => blocks[reason] || reason).join('、') }}
+                {{ waitingReason(account) }}
               </small>
             </td>
             <td>

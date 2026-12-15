@@ -103,7 +103,7 @@ $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路�
 [联调包用例](e2e/test_windows_package.py)会直接导入指定 MuMu 仓的模块。`$pythonExe` 所在联调环境需有本仓测试依赖、Playwright 以及 MuMu 调度模块使用的依赖（如 `psutil`），版本见对应 MuMu 仓的 `requirements.txt`。
 
 1. **基础联调与丢回执恢复（`test_unpacked_zip_with_real_mumu_client`）**：需提供已构建的候选 ZIP、匹配的 MuMu 客户端目录（含 `release.json` 中的 `platform_version`、`python_version` 与 `mumu_revision` 动态校验）、本机 Chrome 及空闲 8765 端口（不要求 FFmpeg）。
-2. **任务原片直传与 MuMu 控制台嵌入（`test_task_files_reach_receiver_and_mumu_reads_original_slices`）**：在上述前提外，另需设置 `UPLOAD_PLATFORM_TEST_FFMPEG`、空闲 8000 端口及已构建的 MuMu 前端（可选 `UPLOAD_PLATFORM_TEST_MUMU_WEB`），通过 MuMu 生产调度生成录制样本并验证 `/embed/app/tasks/{task}` 嵌入。 页面分组及切片显示分别查 MuMu 的 `web/src/views/SegmentsView.vue` 和 `web/src/components/SegmentTable.vue`。
+2. **任务原片直传与 MuMu 控制台嵌入（`test_task_files_reach_receiver_and_mumu_reads_original_slices`）**。另需设置 `UPLOAD_PLATFORM_TEST_FFMPEG`、空闲 8000 端口及同版 MuMu 前端（默认 `web/dist`，可用 `UPLOAD_PLATFORM_TEST_MUMU_WEB` 指定）。用 MuMu 生产调度生成样本，从手动和自动两组切片打开 `/embed/app/tasks/{task}`，核对实际任务编号、成功状态、部署绑定和「任务」入口。完整菜单与页内跳转由[嵌入测试](e2e/test_full_embed.py)覆盖。页面分组及切片显示分别查 MuMu 的 `web/src/views/SegmentsView.vue` 和 `web/src/components/SegmentTable.vue`。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<Chrome 可执行文件的绝对路径>'

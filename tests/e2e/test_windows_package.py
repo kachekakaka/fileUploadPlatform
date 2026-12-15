@@ -357,10 +357,16 @@ def _verify_mumu_console_and_external_browser(
                 "src", f"{ORIGIN}/embed/app/tasks/{task}?deployment={deployment}"
             )
             embedded = page.frame_locator("iframe")
-            playwright.expect(embedded.get_by_role("navigation").get_by_role("link")).to_have_count(
-                6
+            header = embedded.locator("header")
+            playwright.expect(header.locator(".status")).to_have_text("已成功")
+            playwright.expect(header.get_by_text(task, exact=True)).to_be_visible()
+            task_link = embedded.get_by_role("navigation").get_by_role(
+                "link", name="任务", exact=True
             )
-            playwright.expect(embedded.locator("header .status")).to_have_text("已成功")
+            playwright.expect(task_link).to_be_visible()
+            playwright.expect(task_link).to_have_attribute(
+                "href", f"/embed/app/tasks?deployment={deployment}"
+            )
 
         page.goto(origin)
         response = page.evaluate(

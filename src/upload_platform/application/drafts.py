@@ -11,6 +11,7 @@ from pydantic import Field
 from sqlalchemy import select
 import yaml
 
+from upload_platform.application import manifest as manifest_mod
 from upload_platform.application.contracts import (
     LocalPath,
     StrictModel,
@@ -22,6 +23,7 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import (
     atomic_write,
     is_reparse_point,
+    is_reparse_stat,
     lexical_root,
     reject_reparse_root,
     relative_path,
@@ -221,10 +223,12 @@ class BaiduUploadDrafts:
         asset_root = local_root(common_root_str)
         reject_reparse_root(str(asset_root))
 
-        # 3. 枚举目录树（仅读取元信息，绝不读取文件内容字节，不计算任何文件哈希）
+        # 3. 单遍遍历目录树并完成文件句柄校验（仅读取元信息，绝不读取文件内容字节，不计算任何文件哈希）
         file_paths: set[str] = set()
         dirs_set: set[str] = set()
         dirs_with_children: set[str] = set()
+        verified_dirs: set[Path] = {asset_root}
+        verified_assets: dict[str, dict] = {}
         total_entries = 0
 
         def enforce_limit(count: int) -> None:
@@ -255,6 +259,10 @@ class BaiduUploadDrafts:
             if rel not in file_paths:
                 check_entry_limit()
                 file_paths.add(rel)
+                # 经 manifest 模块统一文件句柄核验入口读取元信息，保持单遍校验与 E2E 进度钩子一致
+                verified_assets[rel] = manifest_mod.asset_info_at(
+                    asset_root, rel, verified_dirs=verified_dirs
+                )
 
         def walk_dir(current_dir: Path) -> None:
             nonlocal found, checked
@@ -285,42 +293,52 @@ class BaiduUploadDrafts:
                     f"无法读取本地文件夹内容: {current_dir}",
                     details={"path": str(current_dir)},
                 ) from exc
+            verified_dirs.add(current_dir)
             for entry in sorted_entries:
                 entry_path = Path(entry.path)
-                if is_reparse_point(entry_path):
-                    raise Problem(
-                        "unsupported_reparse_point",
-                        f"检测到符号链接、目录联接或重解析点，已拒绝: {entry_path}",
-                        details={"path": str(entry_path)},
-                    )
                 try:
-                    is_sub_dir = entry.is_dir(follow_symlinks=False)
-                    is_sub_file = entry.is_file(follow_symlinks=False)
+                    entry_stat = entry.stat(follow_symlinks=False)
                 except OSError as exc:
                     raise Problem(
                         "invalid_path",
                         f"无法读取文件系统条目属性: {entry_path}",
                         details={"path": str(entry_path)},
                     ) from exc
+                if is_reparse_stat(entry_stat):
+                    raise Problem(
+                        "unsupported_reparse_point",
+                        f"检测到符号链接、目录联接或重解析点，已拒绝: {entry_path}",
+                        details={"path": str(entry_path)},
+                    )
+                is_sub_dir = stat.S_ISDIR(entry_stat.st_mode)
+                is_sub_file = stat.S_ISREG(entry_stat.st_mode)
                 if not (is_sub_dir or is_sub_file):
                     raise Problem(
                         "invalid_path",
                         f"不支持特殊文件系统对象: {entry_path}",
                         details={"path": str(entry_path)},
                     )
-                if progress:
-                    checked += 1
-                    progress("scan", found=found, done=checked)
                 if is_sub_dir:
+                    if progress:
+                        checked += 1
+                        progress("scan", found=found, done=checked)
                     walk_dir(entry_path)
                 else:
                     add_file(entry_path)
+                    if progress:
+                        checked += 1
+                        progress("scan", found=found, done=checked)
 
+        direct_file_total = sum(1 for _, is_dir, _ in normalized_inputs if not is_dir)
+        direct_file_done = 0
         for item_path, is_dir, _ in normalized_inputs:
             if is_dir:
                 walk_dir(item_path)
             else:
                 add_file(item_path)
+                direct_file_done += 1
+                if progress and direct_file_total > 1:
+                    progress("files", done=direct_file_done, total=direct_file_total)
 
         if not file_paths and not dirs_set:
             raise Problem("invalid_manifest", "所选范围内没有可上传的文件或空目录")
@@ -396,11 +414,12 @@ class BaiduUploadDrafts:
             },
         )
 
-        # 5. 本地名称与顺序沿用原选区，只展示统一校验实际取得的大小与网盘路径。
+        # 5. 本地名称与顺序沿用原选区，复用本轮已核验文件元数据完成统一校验与预览签发。
         unified, expanded, directories = self.submissions.preview_draft(
             SubmissionPaths(manifest_path=str(manifest_path), asset_root=str(asset_root)),
             manifest,
             text.encode("utf-8"),
+            verified_assets=verified_assets,
             progress=progress,
         )
         by_asset = {item["item_key"]: item for item in expanded}

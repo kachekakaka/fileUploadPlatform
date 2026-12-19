@@ -131,7 +131,9 @@ def test_bound_submission_rechecks_disabled_account_before_acceptance(
     preview = panel.preview(paths, for_registration=True)
     panel.register(uid(), ManualSubmission(preview_id=preview["preview_id"]))
     body = Submission(
-        **paths.model_dump(), expected_version=service.preview(work_id)["config_version"]
+        manifest_path=paths.manifest_path,
+        asset_root=paths.asset_root,
+        expected_version=service.preview(work_id)["config_version"],
     )
 
     def disable():

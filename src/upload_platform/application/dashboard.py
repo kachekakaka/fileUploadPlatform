@@ -24,7 +24,9 @@ class TaskRow(StrictModel):
     submission_round: int
     status: str
     version: int
-    snapshot: dict
+    snapshot: dict = Field(
+        description="任务冻结快照；列表、概览与批次成员响应默认省略重复的 manifest，单条任务详情接口完整返回"
+    )
     execution_type: str
     scheduled_at: float
     max_lateness_seconds: int
@@ -76,7 +78,9 @@ class DirectoryOperationRow(StrictModel):
     evidence: dict | None = None
     last_observation: dict | None = None
     version: int
-    snapshot: dict
+    snapshot: dict = Field(
+        description="目录操作冻结快照；批次成员响应默认省略重复的 manifest，单条目录操作详情接口完整返回"
+    )
     execution_type: str
     scheduled_at: float
     max_lateness_seconds: int
@@ -405,7 +409,7 @@ class Dashboard:
                 .limit(5),
             )
             workers = self.workers(conn)
-            self.service.restore_manifests(conn, recent + incidents)
+            self.service.strip_manifests(recent + incidents)
         return {
             "version": version,
             "api": "ready",
@@ -462,7 +466,7 @@ class Dashboard:
                 )
             rows = db.many(conn, query.limit(limit + 1))
             attach(conn, rows)
-            self.service.restore_manifests(conn, rows[:limit])
+            self.service.strip_manifests(rows[:limit])
         return {
             "items": rows[:limit],
             "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None,

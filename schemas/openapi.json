@@ -7857,6 +7857,12 @@
             "minLength": 1,
             "title": "Asset Root"
           },
+          "assets_verified": {
+            "type": "boolean",
+            "title": "Assets Verified",
+            "description": "调用方已自行核验待上传文件时可传 true，受理/预览期跳过逐文件打开检查，仍由 Worker 执行前核验保底",
+            "default": false
+          },
           "expected_version": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
@@ -8669,7 +8675,8 @@
           "snapshot": {
             "additionalProperties": true,
             "type": "object",
-            "title": "Snapshot"
+            "title": "Snapshot",
+            "description": "目录操作冻结快照；批次成员响应默认省略重复的 manifest，单条目录操作详情接口完整返回"
           },
           "execution_type": {
             "type": "string",
@@ -9020,7 +9027,8 @@
           "snapshot": {
             "additionalProperties": true,
             "type": "object",
-            "title": "Snapshot"
+            "title": "Snapshot",
+            "description": "目录操作冻结快照；批次成员响应默认省略重复的 manifest，单条目录操作详情接口完整返回"
           },
           "execution_type": {
             "type": "string",
@@ -10483,6 +10491,12 @@
             "maxLength": 32767,
             "minLength": 1,
             "title": "Asset Root"
+          },
+          "assets_verified": {
+            "type": "boolean",
+            "title": "Assets Verified",
+            "description": "调用方已自行核验待上传文件时可传 true，受理/预览期跳过逐文件打开检查，仍由 Worker 执行前核验保底",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -10924,7 +10938,8 @@
           "snapshot": {
             "additionalProperties": true,
             "type": "object",
-            "title": "Snapshot"
+            "title": "Snapshot",
+            "description": "任务冻结快照；列表、概览与批次成员响应默认省略重复的 manifest，单条任务详情接口完整返回"
           },
           "execution_type": {
             "type": "string",
@@ -11225,7 +11240,8 @@
           "snapshot": {
             "additionalProperties": true,
             "type": "object",
-            "title": "Snapshot"
+            "title": "Snapshot",
+            "description": "任务冻结快照；列表、概览与批次成员响应默认省略重复的 manifest，单条任务详情接口完整返回"
           },
           "execution_type": {
             "type": "string",

@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from conftest import live_api
-from upload_platform.application import drafts, manifest
+from upload_platform.application import manifest
 from upload_platform.infrastructure import database as db
 from helpers.browser_e2e import (
     CHROME_SKIP,
@@ -498,15 +498,9 @@ def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, mo
 
     # Hold the actual file operations, not the HTTP response. A buffered implementation
     # cannot reach the assertions that release these gates.
-    scanned, first, second, works = (Event() for _ in range(4))
-    check_entry = drafts.is_reparse_point
+    first, second, works = (Event() for _ in range(3))
     read_asset = manifest.asset_info_at
     reads = 0
-
-    def check(path):
-        if path.name == "f0100":
-            assert scanned.wait(30)
-        return check_entry(path)
 
     def read(*args, **kwargs):
         nonlocal reads
@@ -516,7 +510,6 @@ def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, mo
             assert gate.wait(30)
         return read_asset(*args, **kwargs)
 
-    monkeypatch.setattr(drafts, "is_reparse_point", check)
     monkeypatch.setattr(manifest, "asset_info_at", read)
     with live_api(service) as origin, launch_chrome(playwright) as browser:
         page = browser.new_page()
@@ -528,14 +521,12 @@ def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, mo
         stop = page.get_by_role("button", name="停止等待")
         try:
             page.get_by_role("button", name="生成私有草稿并预览文件树").click()
-            expect(page.get_by_text("已发现 1000 项，已初检 100 项")).to_be_visible(timeout=15000)
-            scanned.set()
-            expect(page.get_by_text("已完成 200 / 1000")).to_be_visible(timeout=15000)
+            expect(page.get_by_text("已发现 1000 项，已初检 200 项")).to_be_visible(timeout=15000)
             expect(confirm).to_have_count(0)
             assert httpx.get(origin + "/api/v1/system/health", trust_env=False).is_success
             page.clock.fast_forward(12_000)
             first.set()
-            expect(page.get_by_text("已完成 600 / 1000")).to_be_visible(timeout=15000)
+            expect(page.get_by_text("已发现 1000 项，已初检 600 项")).to_be_visible(timeout=15000)
             page.clock.fast_forward(12_000)
             expect(stop).to_have_count(0)
             page.clock.fast_forward(9_000)
@@ -569,7 +560,7 @@ def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, mo
             assert reads == 2000
             assert not httpx.get(origin + "/api/v1/tasks", trust_env=False).json()["items"]
         finally:
-            for gate in (scanned, first, second, works):
+            for gate in (first, second, works):
                 gate.set()
 
 

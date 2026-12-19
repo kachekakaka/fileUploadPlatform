@@ -78,8 +78,8 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 
 字段结构以 [OpenAPI](../../schemas/openapi.json) 为准。清单文件名为 `upload.yaml`（UTF-8，上限 1 MiB），每次预览或自动投稿传入本机绝对 `manifest_path` 与 `asset_root`（可分开保存，素材路径相对 `asset_root` 且不得越界；调用方须保留原件至任务结束）。
 
-- **自动投稿**：按原始 YAML 字节计算 `hashlib.blake2b(path.read_bytes(), digest_size=32).hexdigest()` 作为 `expected_version`，连同路径提交。
-- **手动投稿**。先调用 `POST /api/v1/submissions/preview`，默认返回 JSON（零启用目标返回 `422 no_targets`）。凭成功结果的 `preview_id` 提交，有效期 10 分钟，API 重启后重新预览。
+- **自动投稿**：按原始 YAML 字节计算 `hashlib.blake2b(path.read_bytes(), digest_size=32).hexdigest()` 作为 `expected_version`，连同路径提交。调用方已自行核验待上传文件时可附带可选字段 `assets_verified: true`（默认 `false`），跳过受理期逐文件打开检查（仍核对清单版本、路径安全、根目录、账号、引擎能力与台账，执行前由 Worker 核验原件）。
+- **手动投稿**。先调用 `POST /api/v1/submissions/preview`（同样支持可选 `assets_verified: true`），默认返回 JSON（零启用目标返回 `422 no_targets`）。凭成功结果的 `preview_id` 提交，有效期 10 分钟，API 重启后重新预览；有效期内清单版本与素材根目录未变时提交复用预览期文件核验。列表、概览及批次成员接口默认省略重复的 `snapshot.manifest`，需要查看完整配置时可查单条详情接口或批次顶层 `manifest_snapshot`。
 
 **按需接收进度**。在预览地址加 `?progress=1`，请求体不变。根据响应类型读取。收到 `application/json` 时沿用原处理，收到 `application/x-ndjson` 时按 UTF-8 逐行解码，同一条消息可能跨多次读取。
 

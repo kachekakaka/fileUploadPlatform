@@ -298,7 +298,7 @@ def test_p4_manual_baidu_draft_preview_no_source_pollution_unified_submit_and_ba
         database.close()
 
 
-def test_draft_uses_checked_file_size_and_revalidates_on_first_submit(tmp_path, clock, monkeypatch):
+def test_draft_single_pass_size_and_preview_id_submit_contract(tmp_path, clock, monkeypatch):
     cfg, database, service, account = _baidu_env(tmp_path, clock)
     try:
         unified = submissions.UnifiedSubmissions(service)
@@ -306,22 +306,17 @@ def test_draft_uses_checked_file_size_and_revalidates_on_first_submit(tmp_path, 
         folder = tmp_path / "资料"
         (folder / "空目录").mkdir(parents=True)
         source = folder / "测试.txt"
-        source.write_bytes(b"initial")
+        source.write_bytes(b"")
         request = drafts.DraftBuildRequest(
             account_id=account, remote_directory="/备份", paths=[str(folder)]
         )
-        write, parse = drafts.atomic_write, submissions.parse_yaml
+        parse = submissions.parse_yaml
         parsed = []
-
-        def shrink_after_scan(path, text):
-            write(path, text)
-            source.write_bytes(b"")
 
         def track_parse(text):
             parsed.append(text)
             return parse(text)
 
-        monkeypatch.setattr(drafts, "atomic_write", shrink_after_scan)
         monkeypatch.setattr(submissions, "parse_yaml", track_parse)
         preview = manual.build_and_preview(request)
         assert not parsed
@@ -342,26 +337,27 @@ def test_draft_uses_checked_file_size_and_revalidates_on_first_submit(tmp_path, 
         )
         body = submissions.ManualSubmission(preview_id=preview.preview_id)
         key = uid()
-        moved = tmp_path / "moved"
-        source.rename(moved)
+        original_yaml = path.read_bytes()
+        path.write_bytes(original_yaml + b"\n# edited\n")
         with pytest.raises(Problem) as error:
             unified.submit(key, body)
-        assert error.value.code == "invalid_path"
+        assert error.value.code == "version_conflict"
         with database.read() as conn:
             for table in (db.submission_batches, db.tasks, db.directory_operations, db.idempotency):
                 assert conn.execute(select(table)).first() is None
-        moved.rename(source)
+        path.write_bytes(original_yaml)
         receipt = unified.submit(key, body)[1]
-        assert len(parsed) == 3  # 外部预览和两次首次受理尝试分别读盘
+        assert len(parsed) == 2  # 外部预览和正式首次受理各解析一次，版本冲突前不解析
         batch = service.batch(receipt["batch_id"])
+        assert batch["manifest_snapshot"] == public["manifest"]
         snapshot = batch["tasks"][0]["snapshot"]
-        assert snapshot["manifest"] == public["manifest"]
+        assert "manifest" not in snapshot and "manifest_batch_id" not in snapshot
         assert snapshot["config_version"] == preview.config_version
         assert snapshot["remote_path"] == preview.files[0].remote_path == "/备份/资料/测试.txt"
-        assert snapshot["size"] == 0
+        assert service.task(receipt["task_ids"][0])["snapshot"]["manifest"] == public["manifest"]
         path.rename(path.with_suffix(".moved"))
         assert unified.submit(key, body)[1] == receipt
-        assert len(parsed) == 3
+        assert len(parsed) == 2
     finally:
         database.close()
 
@@ -444,8 +440,9 @@ def test_draft_scan_progress_and_early_limit(tmp_path, clock, monkeypatch):
             {"found": 2, "done": 1},
             {"found": 2, "done": 2},
         ]
-        assert ("files", {"done": 1, "total": 1}) in updates
-        assert ("directories", {"done": 2}) in updates
+        assert ("manifest", {}) in updates
+        assert ("finalize", {}) in updates
+        assert not any(phase in ("files", "directories") for phase, _ in updates)
         (folder / "多一项.txt").touch()
         updates.clear()
         with pytest.raises(Problem) as error:

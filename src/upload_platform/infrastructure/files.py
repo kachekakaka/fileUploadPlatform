@@ -132,13 +132,17 @@ def _entry_info(path: Path) -> os.stat_result | None:
         ) from exc
 
 
-def _is_reparse(info: os.stat_result | None) -> bool:
+def is_reparse_stat(info: os.stat_result | None) -> bool:
+    """根据已取得的 stat/lstat 结果判断是否为符号链接或重解析点（不再触发额外系统调用）。"""
     if info is None:
         return False
     if stat.S_ISLNK(info.st_mode):
         return True
     attrs = getattr(info, "st_file_attributes", 0)
     return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+_is_reparse = is_reparse_stat
 
 
 def is_reparse_point(path: Path) -> bool:

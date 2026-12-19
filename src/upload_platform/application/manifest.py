@@ -13,6 +13,7 @@ from upload_platform.infrastructure.files import (
     asset_info_at,
     directory_info_at,
     reject_reparse_root,
+    relative_path,
     root_path,
 )
 
@@ -74,7 +75,15 @@ def _selected_unit(manifest, selection):
 
 
 def validate_manifest(
-    directory, value, *, fixed_root=False, selection=None, raw_asset_root=None, progress=None
+    directory,
+    value,
+    *,
+    fixed_root=False,
+    selection=None,
+    raw_asset_root=None,
+    progress=None,
+    verify_assets: bool = True,
+    verified_assets: dict[str, dict] | None = None,
 ):
     try:
         model = value if isinstance(value, Manifest) else Manifest.model_validate(value)
@@ -107,7 +116,9 @@ def validate_manifest(
     }
     assets = {}
     verified_dirs: set[Path] = set()
-    if progress:
+    emit_file_progress = bool(progress and verify_assets and verified_assets is None)
+    total = 0
+    if emit_file_progress:
         total = (
             sum(map(len, manifest["assets"].values())) if not selection else len(file_set_asset_ids)
         )
@@ -117,12 +128,16 @@ def validate_manifest(
         for item in group:
             if selection and item["id"] not in file_set_asset_ids:
                 continue
-            if role == "files" or item["id"] in file_set_asset_ids:
+            if verified_assets is not None and item["path"] in verified_assets:
+                info = verified_assets[item["path"]]
+            elif not verify_assets:
+                info = {"relative_path": relative_path(item["path"]), "size": 0, "mtime_ns": 0}
+            elif role == "files" or item["id"] in file_set_asset_ids:
                 info = asset_info_at(root, item["path"], verified_dirs=verified_dirs)
             else:
                 info = asset_info(root, item["path"], fixed_root=fixed_root)
             assets[item["id"]] = {**item, "role": role, **info}
-            if progress:
+            if emit_file_progress:
                 progress("files", done=len(assets), total=total)
 
     expanded = []
@@ -140,6 +155,7 @@ def validate_manifest(
                 checked_dirs,
                 progress,
                 verified_dirs,
+                verify_directories=verify_assets and verified_assets is None,
             )
             continue
         sets = [[v] for v in unit["videos"]] if unit["mode"] == "independent" else [unit["videos"]]
@@ -227,6 +243,8 @@ def _expand_file_set_unit(
     checked_dirs,
     progress,
     verified_dirs: set[Path] | None = None,
+    *,
+    verify_directories: bool = True,
 ):
     # 拒绝同一 file_set 单元内重复引用同一本机源文件（例如既选父目录又选子文件）
     seen_sources = set()
@@ -242,13 +260,16 @@ def _expand_file_set_unit(
         seen_sources.add(source_key)
 
     # 校验每个声明的本地目录真实存在、可读、不是普通文件，且路径链不含重解析点
-    if progress and unit["directories"] and not checked_dirs:
+    if progress and verify_directories and unit["directories"] and not checked_dirs:
         progress("directories", done=0)
     for directory in unit["directories"]:
-        directory_info_at(root, directory["relative_path"], verified_dirs=verified_dirs)
-        if progress:
-            checked_dirs += 1
-            progress("directories", done=checked_dirs)
+        if verify_directories:
+            directory_info_at(root, directory["relative_path"], verified_dirs=verified_dirs)
+            if progress:
+                checked_dirs += 1
+                progress("directories", done=checked_dirs)
+        else:
+            relative_path(directory["relative_path"])
 
     dir_by_path = {
         directory["relative_path"].casefold(): directory["id"] for directory in unit["directories"]

@@ -40,6 +40,9 @@ def normalized_request(model):
         # Existing persisted inline requests predate the optional file binding.
         for field in ("manifest_path", "asset_root", "expected_version"):
             value.pop(field)
+    if isinstance(model, SubmissionPaths) and not model.assets_verified:
+        # 兼容升级前落库的自动提交幂等记录（不含默认 assets_verified=False）
+        value.pop("assets_verified", None)
     if isinstance(model, CollectionRetry):
         return model.model_dump(mode="json", exclude_none=True)  # Preserve existing {} replay keys.
     if isinstance(model, SchedulePatch) or model.__class__.__name__ == "AccountPreferences":
@@ -230,6 +233,8 @@ class Service:
         selection=None,
         raw_asset_root=None,
         progress=None,
+        verify_assets: bool = True,
+        verified_assets: dict[str, dict] | None = None,
     ):
         prepared = validate_manifest(
             directory,
@@ -238,6 +243,8 @@ class Service:
             selection=selection,
             raw_asset_root=raw_asset_root,
             progress=progress,
+            verify_assets=verify_assets,
+            verified_assets=verified_assets,
         )
         if progress:
             progress("finalize")
@@ -547,8 +554,19 @@ class Service:
         return snapshot
 
     @staticmethod
-    def restore_manifests(conn, rows, *, batch=None, members=()):
-        """Expand only public full responses. A later referencing batch is never the owner."""
+    def strip_manifests(rows):
+        """列表、概览与批次成员响应去掉重复展开的整份 manifest 及内部 manifest_batch_id 引用。"""
+        for row in rows:
+            snap = row.get("snapshot")
+            if isinstance(snap, dict) and ("manifest" in snap or "manifest_batch_id" in snap):
+                cleaned = snap.copy()
+                cleaned.pop("manifest", None)
+                cleaned.pop("manifest_batch_id", None)
+                row["snapshot"] = cleaned
+
+    @staticmethod
+    def restore_manifests(conn, rows):
+        """仅用于单条详情与旧版完整响应按原创建批次还原 manifest，引用批次绝非所有者。"""
         refs = {}
         for row in rows:
             snap = row["snapshot"]
@@ -559,34 +577,25 @@ class Service:
             return
         b = db.submission_batches.c
         m = db.batch_members.c
-        owners = {batch["id"]: batch} if batch else {}
-        membership = {
-            (member["batch_id"], member["task_id"] or member["directory_operation_id"])
-            for member in members
-            if member["ownership"] == "owned"
+        owners = {
+            r["id"]: r for r in db.many_in(conn, select(db.submission_batches), b.id, refs.keys())
         }
-        missing = refs.keys() - owners.keys()
-        if missing:
-            owners.update(
-                (r["id"], r) for r in db.many_in(conn, select(db.submission_batches), b.id, missing)
+        membership = set()
+        member_id = func.coalesce(m.task_id, m.directory_operation_id)
+        for b_part in db.chunks(refs.keys(), 450):
+            b_identifiers = list(
+                dict.fromkeys(r.get("id") or r["task_id"] for owner in b_part for r in refs[owner])
             )
-            member_id = func.coalesce(m.task_id, m.directory_operation_id)
-            for b_part in db.chunks(missing, 450):
-                b_identifiers = list(
-                    dict.fromkeys(
-                        r.get("id") or r["task_id"] for owner in b_part for r in refs[owner]
-                    )
-                )
-                for id_part in db.chunks(b_identifiers, 450):
-                    membership.update(
-                        conn.execute(
-                            select(m.batch_id, member_id).where(
-                                m.batch_id.in_(b_part),
-                                m.ownership == "owned",
-                                member_id.in_(id_part),
-                            )
+            for id_part in db.chunks(b_identifiers, 450):
+                membership.update(
+                    conn.execute(
+                        select(m.batch_id, member_id).where(
+                            m.batch_id.in_(b_part),
+                            m.ownership == "owned",
+                            member_id.in_(id_part),
                         )
                     )
+                )
         for bid, group in refs.items():
             batch = owners.get(bid)
             for row in group:
@@ -2347,7 +2356,7 @@ class Service:
             if ordered_tasks:
                 collections.attach(conn, ordered_tasks)
             ordered_dirs = [dir_map[did] for did in dir_ids if did in dir_map]
-            self.restore_manifests(conn, ordered_tasks + ordered_dirs, batch=batch, members=members)
+            self.strip_manifests(ordered_tasks + ordered_dirs)
             progress = aggregate(
                 [row["status"] for row in ordered_tasks] + [row["status"] for row in ordered_dirs]
             )
@@ -2434,7 +2443,7 @@ class Service:
             items = db.many(conn, statement.order_by(relation.c.id).limit(limit + 1))
             if relation is db.tasks:
                 collections.attach(conn, items)
-                self.restore_manifests(conn, items[:limit])
+                self.strip_manifests(items[:limit])
         return {
             "items": items[:limit],
             "next_cursor": items[limit - 1]["id"] if len(items) > limit else None,

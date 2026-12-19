@@ -400,9 +400,12 @@ def test_selected_retry_and_shared_history(tmp_path, clock, monkeypatch):
         assert (
             service.preview(work_id)["expanded"][0]["existing_task"]["snapshot"]["manifest"] == full
         )
-        assert all(r["snapshot"]["manifest"] == full for r in service.listing(db.tasks)["items"])
         assert all(
-            r["snapshot"]["manifest"] == full
+            "manifest" not in r["snapshot"] and "manifest_batch_id" not in r["snapshot"]
+            for r in service.listing(db.tasks)["items"]
+        )
+        assert all(
+            "manifest" not in r["snapshot"] and "manifest_batch_id" not in r["snapshot"]
             for r in Dashboard(service, None).tasks(
                 10, None, None, None, None, None, None, None, None
             )["items"]
@@ -459,7 +462,12 @@ def test_selected_retry_and_shared_history(tmp_path, clock, monkeypatch):
         assert new["snapshot"]["manifest"]["assets"]["files"] == full["assets"]["files"]
         assert service.task(new["task_id"])["parent_directory_operation_id"] == folder
         assert service.work(work_id)["manifest"] == full
-        assert service.batch(batch_id)["tasks"][1]["snapshot"]["manifest"] == full
+        batch_view = service.batch(batch_id)
+        assert batch_view["manifest_snapshot"] == full
+        assert (
+            "manifest" not in batch_view["tasks"][1]["snapshot"]
+            and "manifest_batch_id" not in batch_view["tasks"][1]["snapshot"]
+        )
         assert service.directory_operation(root)["snapshot"]["manifest"] == full
         retry_dir = service.resubmit_directory_operation(folder, uid(), Submission())[1]
         assert (
@@ -521,12 +529,20 @@ def test_selected_retry_and_shared_history(tmp_path, clock, monkeypatch):
         assert unified.submit(uid(), again)[1] == batch
         assert fetched == [batch["batch_id"]]
         original, latest = service.batch(batch["batch_id"])["tasks"]
-        assert original["snapshot"]["manifest"] == full
-        assert latest["snapshot"]["manifest"]["work"]["title"] == "edited"
+        for member in (original, latest):
+            assert (
+                "manifest" not in member["snapshot"]
+                and "manifest_batch_id" not in member["snapshot"]
+            )
+        original_detail = service.task(a)
+        assert original_detail["snapshot"]["manifest"] == full
+        assert service.task(current)["snapshot"]["manifest"]["work"]["title"] == "edited"
         # Simulate an existing v6 inline snapshot and an invalid owner pointer.
         with database.transaction() as conn:
             conn.execute(
-                update(db.tasks).where(db.tasks.c.id == a).values(snapshot=original["snapshot"])
+                update(db.tasks)
+                .where(db.tasks.c.id == a)
+                .values(snapshot=original_detail["snapshot"])
             )
             invalid = get(conn, db.tasks, current)["snapshot"]
             invalid["manifest_batch_id"] = batch["batch_id"]

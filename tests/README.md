@@ -35,7 +35,7 @@ $LASTEXITCODE
 | --- | --- | --- |
 | 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
 | 契约 | `& $pythonExe -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
-| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、SSE 写锁响应与分批投递、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`） |
+| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、SSE 写锁响应与分批投递、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`） |
 | 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
 | 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 

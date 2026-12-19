@@ -29,6 +29,10 @@ SourceLabel = Annotated[str, Field(min_length=1, max_length=80)]
 class SubmissionPaths(StrictModel):
     manifest_path: LocalPath
     asset_root: LocalPath
+    assets_verified: bool = Field(
+        default=False,
+        description="调用方已自行核验待上传文件时可传 true，受理/预览期跳过逐文件打开检查，仍由 Worker 执行前核验保底",
+    )
 
     @field_validator("manifest_path", "asset_root")
     @classmethod
@@ -117,6 +121,7 @@ class Preview:
     paths: SubmissionPaths
     version: str
     expires: float
+    resolved_root: str
 
 
 def version(content):
@@ -163,21 +168,55 @@ class UnifiedSubmissions:
         self.lock = Lock()
         self.previews = OrderedDict()
 
-    def _prepare_work(self, paths, root, manifest, *, for_registration=False, progress=None):
+    def _prepare_work(
+        self,
+        paths,
+        root,
+        manifest,
+        *,
+        for_registration=False,
+        progress=None,
+        verify_assets: bool = True,
+        verified_assets: dict[str, dict] | None = None,
+    ):
         prepared = self.service.prepare_work(
-            root, manifest, fixed_root=True, raw_asset_root=paths.asset_root, progress=progress
+            root,
+            manifest,
+            fixed_root=True,
+            raw_asset_root=paths.asset_root,
+            progress=progress,
+            verify_assets=verify_assets,
+            verified_assets=verified_assets,
         )
         has_targets = bool(prepared["expanded"] or prepared.get("expanded_directories"))
         if not for_registration and not has_targets:
             raise Problem("no_targets", "没有启用的上传目标")
         return prepared
 
-    def prepare(self, paths, expected=None, *, for_registration=False, progress=None):
+    def prepare(
+        self,
+        paths,
+        expected=None,
+        *,
+        for_registration=False,
+        progress=None,
+        verify_assets: bool | None = None,
+    ):
         if progress:
             progress("manifest")
         manifest, root, revision = read_submission_manifest(paths, expected)
+        should_verify = (
+            (not getattr(paths, "assets_verified", False))
+            if verify_assets is None
+            else verify_assets
+        )
         prepared = self._prepare_work(
-            paths, root, manifest, for_registration=for_registration, progress=progress
+            paths,
+            root,
+            manifest,
+            for_registration=for_registration,
+            progress=progress,
+            verify_assets=should_verify,
         )
         return {
             **prepared,
@@ -185,11 +224,14 @@ class UnifiedSubmissions:
             "config_version": revision,
         }
 
-    def _issue_preview(self, paths, revision):
+    def _issue_preview(self, paths, revision, resolved_root: str):
         identifier = uid()
+        stored_paths = SubmissionPaths(
+            manifest_path=paths.manifest_path, asset_root=paths.asset_root
+        )
         with self.lock:
             expires = self.service.clock() + PREVIEW_TTL
-            self.previews[identifier] = Preview(paths, revision, expires)
+            self.previews[identifier] = Preview(stored_paths, revision, expires, resolved_root)
             if len(self.previews) > PREVIEW_LIMIT:
                 self.previews.popitem(last=False)
         return {
@@ -199,14 +241,28 @@ class UnifiedSubmissions:
             "expires_at": utc(expires),
         }
 
-    def preview_draft(self, paths, manifest, written_bytes, *, progress=None):
-        """仅供生成私有草稿的本次调用使用，提交和外部清单始终重新解析。"""
+    def preview_draft(
+        self,
+        paths,
+        manifest,
+        written_bytes,
+        *,
+        verified_assets: dict[str, dict] | None = None,
+        progress=None,
+    ):
+        """仅供生成私有草稿的本次调用使用：复用同轮已核验素材元数据，避免重复扫盘。"""
         content, root, revision = _read_submission_bytes(paths)
         if content != written_bytes:
             raise Problem("version_conflict", "草稿已变化，请重新预览", 409)
-        prepared = self._prepare_work(paths, root, manifest, progress=progress)
+        prepared = self._prepare_work(
+            paths,
+            root,
+            manifest,
+            verified_assets=verified_assets,
+            progress=progress,
+        )
         return (
-            self._issue_preview(paths, revision),
+            self._issue_preview(paths, revision, prepared["directory"]),
             prepared["expanded"],
             prepared["expanded_directories"],
         )
@@ -214,7 +270,7 @@ class UnifiedSubmissions:
     def preview(self, paths, *, for_registration=False, progress=None):
         prepared = self.prepare(paths, for_registration=for_registration, progress=progress)
         response = {
-            **self._issue_preview(paths, prepared["config_version"]),
+            **self._issue_preview(paths, prepared["config_version"], prepared["directory"]),
             "work_id": prepared["manifest"]["work"]["id"],
             "manifest": self.service.public_manifest(prepared["manifest"]),
         }
@@ -229,7 +285,18 @@ class UnifiedSubmissions:
             preview = self.previews.get(str(request.preview_id))
         if preview is None or preview.expires <= self.service.clock():
             raise Problem("preview_expired", "预览已失效，请重新预览", 409)
-        return self.prepare(preview.paths, preview.version, for_registration=for_registration)
+        # 有效 preview_id 在 upload.yaml 版本与 asset_root 未变化时复用预览期文件核验，
+        # 仍实时复核 YAML 版本、根目录重解析点、目标账号、引擎能力与台账；执行前由 Worker 兜底。
+        prepared = self.prepare(
+            preview.paths,
+            preview.version,
+            for_registration=for_registration,
+            verify_assets=False,
+        )
+        # 核对解析后的素材根目录未被替换（在 file_set 重解析点检查后补充拦截非 file_set 根目录改向）
+        if prepared["directory"] != preview.resolved_root:
+            raise Problem("invalid_path", "已校验的素材根目录位置已改变")
+        return prepared
 
     def register(self, key, request):
         def prepare():

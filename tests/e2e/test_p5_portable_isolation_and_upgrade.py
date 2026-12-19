@@ -907,8 +907,8 @@ def test_portable_offline_validation_active_ops_companion_safety_and_os_exit_loc
     with pytest.raises(Problem) as bkp_exc:
         rollback_v5_upgrade(Config(missing_bkp_dir / "core"))
     assert bkp_exc.value.code == "rollback_unavailable"
-    # 数据库未被替换，仍保持完好的 v6
-    assert inspect_database(missing_bkp_dir / "core" / "core.sqlite3")["status"] == "v6_current"
+    # 数据库未被替换，仍保持完好的 v7
+    assert inspect_database(missing_bkp_dir / "core" / "core.sqlite3")["status"] == "v7_current"
 
     # 7. 真实子进程 os._exit(77) 在 db_upgraded 后强行中止：OS 内核立即释放 migration.lock，后续 upgrade 幂等收尾成功！
     crash_dir = tmp_path / "real-os-exit-crash"

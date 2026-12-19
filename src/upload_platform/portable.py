@@ -26,10 +26,11 @@ from upload_platform.infrastructure.engine_isolation import EngineBusy, EngineIs
 from upload_platform.infrastructure.files import lexical_root
 from upload_platform.infrastructure.migration import (
     V5_SCHEMA_VERSION,
+    V6_SCHEMA_VERSION,
     inspect_database,
     read_migration_state,
-    rollback_v5_upgrade,
-    upgrade_v5_to_v6,
+    rollback_upgrade,
+    upgrade_database,
 )
 from upload_platform.infrastructure.windows import process_creation
 
@@ -940,7 +941,7 @@ class Portable:
                 deployment=expected_deployment or info.get("deployment_id"), data=data
             )
             cfg = Config(data / "core", api_url=self.api_url)
-            result = upgrade_v5_to_v6(
+            result = upgrade_database(
                 cfg,
                 companion_finalizer=lambda: self._write_engine_configs(data, bundle_info),
             )
@@ -955,7 +956,7 @@ class Portable:
                 raise Problem("rollback_unavailable", "未找到升级状态记录，无法自动回退", 409)
             self._ensure_stopped(deployment=expected_deployment, data=data)
             cfg = Config(data / "core", api_url=self.api_url)
-            return rollback_v5_upgrade(cfg, expected_deployment=expected_deployment)
+            return rollback_upgrade(cfg, expected_deployment=expected_deployment)
 
     def stop(self, *, data_dir, expected_deployment):
         with self.operation():
@@ -1014,6 +1015,11 @@ def existing_deployment(file):
                 raise Problem(
                     "portable_database",
                     f"检测到 0.2.0（格式 v5）数据库，请先执行 upgrade 一步升级后再启动\n{file}",
+                )
+            if row is not None and row[0] == V6_SCHEMA_VERSION and is_deployment_id(row[1]):
+                raise Problem(
+                    "portable_database",
+                    f"检测到旧版（格式 v6）数据库，请先执行 upgrade 一步升级后再启动\n{file}",
                 )
             if row is None or row[0] != SCHEMA_VERSION or not is_deployment_id(row[1]):
                 raise ValueError("Unsupported database")

@@ -137,7 +137,7 @@ def test_submission_failure_has_no_half_batch(service, work_factory, database, p
     service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
     before = {
         table.name: count(database, table)
-        for table in [db.tasks, db.ledgers, db.events, db.outbox, db.idempotency, db.assets]
+        for table in [db.tasks, db.ledgers, db.events, db.idempotency]
     }
 
     def fail(name):
@@ -147,7 +147,7 @@ def test_submission_failure_has_no_half_batch(service, work_factory, database, p
     failing = Service(database, service.clock, fail)
     with pytest.raises(RuntimeError):
         failing.submit(manifest["work"]["id"], uid(), Submission())
-    for table in [db.tasks, db.ledgers, db.events, db.outbox, db.idempotency, db.assets]:
+    for table in [db.tasks, db.ledgers, db.events, db.idempotency]:
         assert count(database, table) == before[table.name]
 
 

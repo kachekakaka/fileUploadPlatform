@@ -23,10 +23,10 @@ MESSAGES = {
     "repaired": "已补齐缺少的后台进程，上传后台已就绪",
     "stopped": "上传后台已正常退出",
     "already_stopped": "此部署的上传后台已经退出",
-    "upgraded": "数据库已从 0.2.0（格式 v5）一步升级至新版（格式 v6）并完成校验",
+    "upgraded": "数据库已一步升级至新版（格式 v7）并完成校验",
     "finalized": "已安全收尾中断的数据库升级并完成校验",
-    "already_upgraded": "数据库已是新版（格式 v6），无需重复升级",
-    "rolled_back": "已将数据库与配套配置恢复到升级前的 0.2.0（格式 v5）备份",
+    "already_upgraded": "数据库已是新版（格式 v7），无需重复升级",
+    "rolled_back": "已将数据库与配套配置恢复到升级前备份",
     "already_rolled_back": "此部署此前已完成升级回退",
 }
 

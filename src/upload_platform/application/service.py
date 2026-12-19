@@ -114,9 +114,9 @@ def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: fl
     while frontier:
         child_dirs = db.many_in(
             conn,
-            select(db.directory_operations).where(
-                db.directory_operations.c.status == "WAITING_DEPENDENCY"
-            ),
+            select(db.directory_operations)
+            .with_hint(db.directory_operations, "INDEXED BY dir_ops_waiting_parent", "sqlite")
+            .where(db.WAITING_DIRS_PREDICATE),
             db.directory_operations.c.parent_operation_id,
             frontier,
         )
@@ -135,7 +135,9 @@ def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: fl
                 next_frontier.append(child_dir["id"])
         child_tasks = db.many_in(
             conn,
-            select(db.tasks).where(db.tasks.c.status == "WAITING_DEPENDENCY"),
+            select(db.tasks)
+            .with_hint(db.tasks, "INDEXED BY tasks_waiting_parent", "sqlite")
+            .where(db.WAITING_TASKS_PREDICATE),
             db.tasks.c.parent_directory_operation_id,
             frontier,
         )
@@ -387,25 +389,7 @@ class Service:
             )
         if not save_details:
             return {"root_id": root["id"]}
-        asset_ids = {logical: uid() for logical in prepared["assets"]}
         unit_ids, target_ids = {}, {}
-        if asset_ids:
-            conn.execute(
-                insert(db.assets),
-                [
-                    dict(
-                        id=asset_ids[logical],
-                        work_id=work_id,
-                        root_id=root["id"],
-                        logical_id=logical,
-                        relative_path=asset["relative_path"],
-                        role=asset["role"],
-                        size=asset["size"],
-                        mtime_ns=asset["mtime_ns"],
-                    )
-                    for logical, asset in prepared["assets"].items()
-                ],
-            )
         for unit in manifest["upload_units"]:
             unit_ids[unit["id"]] = unit_id = uid()
             conn.execute(
@@ -417,19 +401,6 @@ class Service:
                     snapshot=unit,
                 )
             )
-            unit_asset_ids = (
-                [entry["asset"] for entry in unit["files"]]
-                if unit["mode"] == "file_set"
-                else unit["videos"]
-            )
-            if unit_asset_ids:
-                conn.execute(
-                    insert(db.unit_assets),
-                    [
-                        dict(id=uid(), unit_id=unit_id, asset_id=asset_ids[logical], position=i)
-                        for i, logical in enumerate(unit_asset_ids)
-                    ],
-                )
             for target in unit["targets"]:
                 target_id = uid()
                 if target["enabled"]:
@@ -446,7 +417,6 @@ class Service:
                 )
         return {
             "root_id": root["id"],
-            "asset_ids": asset_ids,
             "unit_ids": unit_ids,
             "target_ids": target_ids,
         }
@@ -776,21 +746,6 @@ class Service:
             completed_at=at if initial_status in TERMINAL else None,
         )
         conn.execute(insert(db.tasks), values)
-        if item["assets"]:
-            conn.execute(
-                insert(db.task_assets),
-                [
-                    dict(
-                        id=uid(),
-                        task_id=task_id,
-                        asset_id=saved["asset_ids"][ref["asset_id"]],
-                        position=position,
-                        role=ref["role"],
-                        video_id=ref["video_id"],
-                    )
-                    for position, ref in enumerate(item["assets"])
-                ],
-            )
         conn.execute(
             update(db.ledgers).where(db.ledgers.c.id == ledger["id"]),
             {"current_task_id": task_id, "round": values["submission_round"]},

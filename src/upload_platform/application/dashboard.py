@@ -240,6 +240,10 @@ class BatchPage(StrictModel):
     next_cursor: str | None = None
 
 
+# 面板与健康检查只展示在线或近 24 小时内有过心跳的 Worker，避免长期重启后历史行无限拉长。
+WORKER_RECENT_WINDOW_SECONDS = 24 * 3600
+
+
 class Dashboard:
     def __init__(self, service, login):
         self.service = service
@@ -271,13 +275,24 @@ class Dashboard:
 
     def workers(self, conn):
         at = self.service.clock()
+        active_cutoff = at - self.config.lease_seconds
+        recent_cutoff = at - WORKER_RECENT_WINDOW_SECONDS
+        w = db.workers.c
+        rows = db.many(
+            conn,
+            select(db.workers)
+            .where(
+                ((w.status == "RUNNING") & (w.heartbeat_at > active_cutoff))
+                | (w.heartbeat_at >= recent_cutoff)
+            )
+            .order_by(w.heartbeat_at.desc(), w.id.desc()),
+        )
         return [
             {
                 **worker,
-                "active": worker["status"] == "RUNNING"
-                and worker["heartbeat_at"] > at - self.config.lease_seconds,
+                "active": worker["status"] == "RUNNING" and worker["heartbeat_at"] > active_cutoff,
             }
-            for worker in db.many(conn, select(db.workers))
+            for worker in rows
         ]
 
     @staticmethod
@@ -404,7 +419,8 @@ class Dashboard:
             incidents = db.many(
                 conn,
                 select(db.tasks)
-                .where(db.tasks.c.status.in_(["FAILED", "UNCERTAIN", "EXPIRED"]))
+                .with_hint(db.tasks, "INDEXED BY tasks_incidents_updated", "sqlite")
+                .where(db.INCIDENT_TASKS_PREDICATE)
                 .order_by(db.tasks.c.updated_at.desc())
                 .limit(5),
             )
@@ -431,12 +447,15 @@ class Dashboard:
         if start is not None and stop is not None and start > stop:
             raise Problem("invalid_time", "起始时间须早于结束时间")
         tasks, targets = db.tasks.c, db.targets.c
-        query = select(db.tasks).join(db.targets, targets.id == tasks.target_id)
+        query = select(db.tasks)
+        if platform is not None:
+            query = query.join(db.targets, targets.id == tasks.target_id).where(
+                targets.platform == platform
+            )
         for column, value in (
             (tasks.work_id, work_id),
             (tasks.status, status),
             (tasks.account_id, account_id),
-            (targets.platform, platform),
         ):
             if value is not None:
                 query = query.where(column == value)

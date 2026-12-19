@@ -83,7 +83,7 @@ def test_account_fairness_and_partial_unique_constraints(database, clock, servic
     with database.read() as conn:
         lease = db.one(conn, select(db.leases).where(db.leases.c.attempt_id == a["id"]))
     with pytest.raises(IntegrityError), database.transaction() as conn:
-        conn.execute(insert(db.leases).values(**{**lease, "id": uid()}))
+        conn.execute(insert(db.leases).values(**{k: v for k, v in lease.items() if k != "id"}))
     with pytest.raises(IntegrityError), database.transaction() as conn:
         conn.execute(
             insert(db.attempts).values(
@@ -286,7 +286,7 @@ def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_fac
     def counts(conn):
         return [
             conn.scalar(select(func.count()).select_from(t))
-            for t in (db.tasks, db.assets, db.units, db.targets, db.unit_assets)
+            for t in (db.tasks, db.units, db.targets)
         ]
 
     history = []
@@ -302,8 +302,8 @@ def test_daily_reuse_keeps_one_set_of_details(database, clock, service, work_fac
             assert len(bindings) == day + 1 and all(b["task_id"] == task["id"] for b in bindings)
             assert sum(b["created"] for b in bindings) == 1
         clock.value += 86400
-    print("DAILY tasks/assets/units/targets/unit_assets", history)
-    assert history == [[1, 4, 1, 1, 2]] * 3
+    print("DAILY tasks/units/targets", history)
+    assert history == [[1, 1, 1]] * 3
     with database.transaction() as conn:
         conn.execute(
             insert(db.accounts).values(
@@ -390,11 +390,8 @@ def test_reused_dispatch_preserves_file_source_rechecks_account_and_rolls_back_m
             for table in (
                 db.tasks,
                 db.ledgers,
-                db.assets,
                 db.units,
                 db.targets,
-                db.unit_assets,
-                db.task_assets,
             )
         ]
 

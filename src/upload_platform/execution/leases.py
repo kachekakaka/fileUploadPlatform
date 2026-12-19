@@ -1,6 +1,7 @@
+from dataclasses import dataclass
 import os
 
-from sqlalchemy import Float, bindparam, case, insert, select, text, tuple_, update
+from sqlalchemy import Float, bindparam, case, delete, exists, insert, select, tuple_, update
 
 from upload_platform.application.service import directory_state, task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
@@ -8,15 +9,95 @@ from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import boot_id
 
 
-_CLAIM_PAGE_SIZE = 64
-# 使用与局部唯一索引 one_active_*attempt 完全一致的字面量谓词，确保 SQLite 走索引而非全表扫描。
-_ACTIVE_ATTEMPTS_PREDICATE = text("attempts.status IN ('CREATED', 'STARTING', 'RUNNING')")
-_ACTIVE_DIR_ATTEMPTS_PREDICATE = text(
-    "directory_attempts.status IN ('CREATED', 'STARTING', 'RUNNING')"
+@dataclass(frozen=True)
+class _OwnerTarget:
+    """区分任务与目录操作在 9 对机械对称租约方法中的表、列、事件前缀与提示文案。"""
+
+    owner_kind: str
+    owner_table: object
+    attempt_table: object
+    owner_fk: str
+    lease_fk: object
+    state_fn: object
+    attempt_event_prefix: str
+    engine_event_prefix: str
+    recovery_event_prefix: str
+    event_owner_kwarg: str
+    event_attempt_kwarg: str
+    finalize_intent_phases: tuple[str, ...]
+    clear_intent_phases: tuple[str, ...]
+    fenced_message: str
+    accepted_error: str
+    permit_error: str
+    event_type_error: str
+    event_perm_error: str
+    exit_proof_error: str
+
+    def add_event(self, conn, owner_id, attempt_id, kind, payload=None, *, at):
+        db.add_event(
+            conn,
+            owner_id,
+            kind,
+            payload,
+            **{
+                self.event_owner_kwarg: owner_id,
+                self.event_attempt_kwarg: attempt_id,
+            },
+            at=at,
+        )
+
+
+_TASK_TARGET = _OwnerTarget(
+    owner_kind="task",
+    owner_table=db.tasks,
+    attempt_table=db.attempts,
+    owner_fk="task_id",
+    lease_fk=db.leases.c.attempt_id,
+    state_fn=task_state,
+    attempt_event_prefix="attempt",
+    engine_event_prefix="engine",
+    recovery_event_prefix="recovery",
+    event_owner_kwarg="task_id",
+    event_attempt_kwarg="attempt_id",
+    finalize_intent_phases=("precreate_intent", "create_intent"),
+    clear_intent_phases=("uploading_chunks", "finished"),
+    fenced_message="执行所有权已失效，禁止提交或授权新动作",
+    accepted_error="百度引擎受理阶段无效",
+    permit_error="百度引擎未完成受理或已授予许可",
+    event_type_error="百度任务阶段消息类型无效",
+    event_perm_error="百度任务未获执行许可不能报告执行进度",
+    exit_proof_error="缺少可靠执行树退出证据",
+)
+_DIR_TARGET = _OwnerTarget(
+    owner_kind="directory_operation",
+    owner_table=db.directory_operations,
+    attempt_table=db.directory_attempts,
+    owner_fk="operation_id",
+    lease_fk=db.leases.c.directory_attempt_id,
+    state_fn=directory_state,
+    attempt_event_prefix="directory_attempt",
+    engine_event_prefix="directory_engine",
+    recovery_event_prefix="directory_recovery",
+    event_owner_kwarg="directory_operation_id",
+    event_attempt_kwarg="directory_attempt_id",
+    finalize_intent_phases=("mkdir_intent",),
+    clear_intent_phases=("finished",),
+    fenced_message="目录执行所有权已失效，禁止提交或授权新动作",
+    accepted_error="百度目录操作受理阶段无效",
+    permit_error="百度目录操作未完成受理或已授予许可",
+    event_type_error="百度目录操作阶段消息类型无效",
+    event_perm_error="百度目录操作未获许可不能报告执行进度",
+    exit_proof_error="缺少可靠目录执行树退出证据",
 )
 
 
-def _candidate_query(table):
+_CLAIM_PAGE_SIZE = 64
+# Worker 注册后顺手清理 7 天以上且无历史执行尝试引用的旧心跳记录（有界分批，不新增后台线程）。
+WORKER_STALE_PRUNE_SECONDS = 7 * 86400
+_WORKER_PRUNE_BATCH_LIMIT = 50
+
+
+def _candidate_query(table, due_predicate, index_name):
     """只复用查询结构。每次领取重新传入时刻，在当前事务中判断账号名额。"""
     c = table.c
     at = bindparam("claim_at", type_=Float)
@@ -42,8 +123,9 @@ def _candidate_query(table):
             settle_as.label("settle_as"),
             c.retry_policy["max_attempts"].as_integer().label("max_attempts"),
         )
+        .with_hint(table, f"INDEXED BY {index_name}", "sqlite")
         .where(
-            c.status.in_(["QUEUED", "RETRY_WAIT"]),
+            due_predicate,
             c.next_attempt_at <= at,
             c.scheduled_at <= at,
         )
@@ -52,8 +134,10 @@ def _candidate_query(table):
     )
 
 
-_TASK_CANDIDATES = _candidate_query(db.tasks)
-_DIRECTORY_CANDIDATES = _candidate_query(db.directory_operations)
+_TASK_CANDIDATES = _candidate_query(db.tasks, db.DUE_TASKS_PREDICATE, "tasks_claim_due")
+_DIRECTORY_CANDIDATES = _candidate_query(
+    db.directory_operations, db.DUE_DIRS_PREDICATE, "dir_ops_claim_due"
+)
 
 
 class ExecutionStore:
@@ -64,13 +148,55 @@ class ExecutionStore:
     def register(self):
         boot = boot_id()
         with self.database.transaction() as conn:
+            at = self.clock()
             conn.execute(
                 insert(db.workers).values(
                     id=self.worker_id,
                     boot_id=boot,
                     pid=os.getpid(),
-                    heartbeat_at=self.clock(),
+                    heartbeat_at=at,
                     status="RUNNING",
+                )
+            )
+        # 在注册写锁外只读筛选可清理旧行，仅确有候选时才开启小批短写事务并原子复核外键引用。
+        stale_cutoff = at - max(WORKER_STALE_PRUNE_SECONDS, self.config.lease_seconds)
+        with self.database.read() as conn:
+            stale_ids = list(
+                conn.scalars(
+                    select(db.workers.c.id).where(
+                        db.workers.c.id != self.worker_id,
+                        db.workers.c.heartbeat_at < stale_cutoff,
+                    )
+                )
+            )
+            if not stale_ids:
+                return
+            referenced = set()
+            for part in db.chunks(stale_ids):
+                referenced.update(
+                    conn.scalars(
+                        select(db.attempts.c.worker_id)
+                        .where(db.attempts.c.worker_id.in_(part))
+                        .distinct()
+                    )
+                )
+                referenced.update(
+                    conn.scalars(
+                        select(db.directory_attempts.c.worker_id)
+                        .where(db.directory_attempts.c.worker_id.in_(part))
+                        .distinct()
+                    )
+                )
+        prunable = [wid for wid in stale_ids if wid not in referenced][:_WORKER_PRUNE_BATCH_LIMIT]
+        if not prunable:
+            return
+        with self.database.transaction() as conn:
+            conn.execute(
+                delete(db.workers).where(
+                    db.workers.c.id.in_(prunable),
+                    db.workers.c.heartbeat_at < stale_cutoff,
+                    ~exists(select(1).where(db.attempts.c.worker_id == db.workers.c.id)),
+                    ~exists(select(1).where(db.directory_attempts.c.worker_id == db.workers.c.id)),
                 )
             )
 
@@ -166,7 +292,7 @@ class ExecutionStore:
             (slot for slot in range(account["concurrency_limit"]) if slot not in occupied), None
         )
 
-    def _has_due_queue_item(self, table):
+    def _has_due_queue_item(self, table, due_predicate, index_name):
         """先经轻量只读探查确认存在到期候选，空队列时避免争抢 SQLite 全局写锁。
         此处不预读账号与租约表，确保锁边界复查与受阻账号读取次数约定不变。
         """
@@ -176,8 +302,9 @@ class ExecutionStore:
             return (
                 conn.scalar(
                     select(c.id)
+                    .with_hint(table, f"INDEXED BY {index_name}", "sqlite")
                     .where(
-                        c.status.in_(["QUEUED", "RETRY_WAIT"]),
+                        due_predicate,
                         c.next_attempt_at <= at,
                         c.scheduled_at <= at,
                     )
@@ -194,7 +321,7 @@ class ExecutionStore:
     def has_due_recovery(self, *, directory=False):
         """供 Worker 主循环在进入恢复写事务前只读判断是否真有已过期尝试。"""
         table = db.directory_attempts if directory else db.attempts
-        predicate = _ACTIVE_DIR_ATTEMPTS_PREDICATE if directory else _ACTIVE_ATTEMPTS_PREDICATE
+        predicate = db.ACTIVE_DIR_ATTEMPTS_PREDICATE if directory else db.ACTIVE_ATTEMPTS_PREDICATE
         lease_fk = db.leases.c.directory_attempt_id if directory else db.leases.c.attempt_id
         at = self.clock()
         with self.database.read() as conn:
@@ -225,6 +352,7 @@ class ExecutionStore:
                     conn.scalar(
                         select(db.leases.c.id)
                         .where(
+                            lease_fk.is_not(None),
                             lease_fk.in_(part),
                             db.leases.c.released_at.is_(None),
                             db.leases.c.expires_at <= at,
@@ -237,7 +365,7 @@ class ExecutionStore:
         return False
 
     def claim(self):
-        if not self._has_due_queue_item(db.tasks):
+        if not self._has_due_queue_item(db.tasks, db.DUE_TASKS_PREDICATE, "tasks_claim_due"):
             return None
         with self.database.transaction() as conn:
             at = self.clock()
@@ -288,7 +416,6 @@ class ExecutionStore:
                 ]:
                     conn.execute(
                         insert(db.leases).values(
-                            id=uid(),
                             scope=scope,
                             slot=index,
                             attempt_id=attempt["id"],
@@ -308,14 +435,14 @@ class ExecutionStore:
                 return attempt
         return None
 
-    def owned(self, conn, original, recovery=False):
+    def _owned(self, target: _OwnerTarget, conn, original, recovery=False):
         at = self.clock()
-        attempt = db.get(conn, db.attempts, original["id"])
-        task = db.get(conn, db.tasks, attempt["task_id"])
+        attempt = db.get(conn, target.attempt_table, original["id"])
+        owner = db.get(conn, target.owner_table, attempt[target.owner_fk])
         valid = (
             attempt["status"] in ACTIVE_ATTEMPTS
-            and task["current_attempt_id"] == attempt["id"]
-            and task["fence"] == original["fence"]
+            and owner["current_attempt_id"] == attempt["id"]
+            and owner["fence"] == original["fence"]
         )
         if recovery:
             valid = (
@@ -328,7 +455,7 @@ class ExecutionStore:
             leases = db.many(
                 conn,
                 select(db.leases).where(
-                    db.leases.c.attempt_id == attempt["id"], db.leases.c.released_at.is_(None)
+                    target.lease_fk == attempt["id"], db.leases.c.released_at.is_(None)
                 ),
             )
             valid = (
@@ -339,67 +466,245 @@ class ExecutionStore:
                 and all(lease["expires_at"] > at for lease in leases)
             )
         if not valid:
-            raise Problem("execution_fenced", "执行所有权已失效，禁止提交或授权新动作", 409)
-        return task, attempt
+            raise Problem("execution_fenced", target.fenced_message, 409)
+        return owner, attempt
 
-    def heartbeat(self, attempt, recovery=False):
+    def _heartbeat(self, target: _OwnerTarget, attempt, recovery=False):
         with self.database.transaction() as conn:
             at = self.clock()
-            self.owned(conn, attempt, recovery)
+            self._owned(target, conn, attempt, recovery)
             if recovery:
                 conn.execute(
-                    update(db.attempts)
-                    .where(db.attempts.c.id == attempt["id"])
+                    update(target.attempt_table)
+                    .where(target.attempt_table.c.id == attempt["id"])
                     .values(recovery_expires=at + self.config.lease_seconds)
                 )
             else:
                 conn.execute(
                     update(db.leases)
-                    .where(
-                        db.leases.c.attempt_id == attempt["id"], db.leases.c.released_at.is_(None)
-                    )
+                    .where(target.lease_fk == attempt["id"], db.leases.c.released_at.is_(None))
                     .values(expires_at=at + self.config.lease_seconds)
                 )
                 conn.execute(
-                    update(db.attempts)
-                    .where(db.attempts.c.id == attempt["id"])
+                    update(target.attempt_table)
+                    .where(target.attempt_table.c.id == attempt["id"])
                     .values(heartbeat_at=at)
                 )
 
-    def starting(self, original, execution):
+    def _starting(self, target: _OwnerTarget, original, execution):
         with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original)
-            if task["cancel_requested_at"]:
+            owner, attempt = self._owned(target, conn, original)
+            if owner["cancel_requested_at"]:
                 return False
-            task_state(conn, task, "VALIDATING", self.clock())
+            target.state_fn(conn, owner, "VALIDATING", self.clock())
             transition(attempt["status"], "STARTING", attempt=True)
             conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == attempt["id"])
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == attempt["id"])
                 .values(status="STARTING", phase="execution_intent", execution=execution)
             )
-            db.add_event(
+            target.add_event(
                 conn,
-                task["id"],
-                "attempt.starting",
-                task_id=task["id"],
-                attempt_id=attempt["id"],
+                owner["id"],
+                attempt["id"],
+                f"{target.attempt_event_prefix}.starting",
                 at=self.clock(),
             )
             return True
 
-    def process_identity(self, original, execution):
+    def _process_identity(self, target: _OwnerTarget, original, execution):
         with self.database.transaction() as conn:
-            self.owned(conn, original)
+            self._owned(target, conn, original)
             conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == original["id"])
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == original["id"])
                 .values(execution=execution, phase="process_recorded")
             )
         if execution.get("adapter") == "baidu":
             from upload_platform.execution.job_observer import retain_job
 
             retain_job(self.database, original["id"])
+
+    def _baidu_accepted(self, target: _OwnerTarget, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            owner, attempt = self._owned(target, conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, target.owner_kind, attempt, operation_id)
+            if (
+                message.type != "progress"
+                or message.phase != "accepted"
+                or message.sequence != 1
+                or attempt["status"] != "STARTING"
+                or attempt["execution"].get("accepted")
+                or attempt["permission_at"] is not None
+            ):
+                raise Problem("invalid_handshake", target.accepted_error, 409)
+            at = self.clock()
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            observed[str(message.sequence)] = message.model_dump()
+            conn.execute(
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase="accepted",
+                    execution={
+                        **attempt["execution"],
+                        "accepted": True,
+                        "observed_events": observed,
+                    },
+                )
+            )
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(accepted_at=at, updated_at=at)
+            )
+            target.add_event(
+                conn,
+                owner["id"],
+                attempt["id"],
+                f"{target.engine_event_prefix}.accepted",
+                {"sequence": message.sequence, "details": message.details or {}},
+                at=at,
+            )
+
+    def _baidu_permit(self, target: _OwnerTarget, original):
+        with self.database.transaction() as conn:
+            owner, attempt = self._owned(target, conn, original)
+            if owner["cancel_requested_at"] is not None:
+                return False
+            if not attempt["execution"].get("accepted") or attempt["permission_at"] is not None:
+                raise Problem("invalid_handshake", target.permit_error, 409)
+            at = self.clock()
+            target.state_fn(conn, owner, "RUNNING", at)
+            transition(attempt["status"], "RUNNING", attempt=True)
+            conn.execute(
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == attempt["id"])
+                .values(status="RUNNING", phase="permitted", permission_at=at)
+            )
+            target.add_event(
+                conn,
+                owner["id"],
+                attempt["id"],
+                f"{target.attempt_event_prefix}.permitted",
+                {"operation_id": attempt["execution"]["operation_id"]},
+                at=at,
+            )
+            return True
+
+    def _baidu_event(self, target: _OwnerTarget, original, message):
+        from upload_platform.adapters.baidu.protocol import verify_identity
+
+        with self.database.transaction() as conn:
+            owner, attempt = self._owned(target, conn, original)
+            operation_id = attempt["execution"]["operation_id"]
+            verify_identity(message, target.owner_kind, attempt, operation_id)
+            if message.type != "progress" or message.phase == "accepted":
+                raise Problem("host_phase", target.event_type_error, 409)
+            if attempt["permission_at"] is None and message.phase != "finished":
+                raise Problem("host_phase", target.event_perm_error, 409)
+            observed = dict(attempt["execution"].get("observed_events", {}))
+            key = str(message.sequence)
+            value = message.model_dump()
+            if key in observed:
+                if observed[key] != value:
+                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
+                return
+            if message.sequence <= attempt["host_sequence"]:
+                raise Problem("host_sequence", "阶段事件序号倒退", 409)
+            at = self.clock()
+            observed[key] = value
+            conn.execute(
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == attempt["id"])
+                .values(
+                    host_sequence=message.sequence,
+                    phase=message.phase,
+                    execution={**attempt["execution"], "observed_events": observed},
+                )
+            )
+            eo_updates = {"updated_at": at}
+            if message.phase in target.finalize_intent_phases:
+                eo_updates["finalize_intent"] = message.phase
+            elif message.phase in target.clear_intent_phases:
+                eo_updates["finalize_intent"] = None
+            conn.execute(
+                update(db.engine_operations)
+                .where(db.engine_operations.c.id == operation_id)
+                .values(**eo_updates)
+            )
+            target.add_event(
+                conn,
+                owner["id"],
+                attempt["id"],
+                f"{target.engine_event_prefix}.progress",
+                {
+                    "sequence": message.sequence,
+                    "phase": message.phase,
+                    "details": message.details or {},
+                },
+                at=at,
+            )
+
+    def _recovery_note(self, target: _OwnerTarget, original, reason):
+        with self.database.transaction() as conn:
+            owner, attempt = self._owned(target, conn, original, True)
+            self._delay_stalled_recovery(conn, target.attempt_table, attempt, reason)
+            if attempt["error"] != reason:
+                conn.execute(
+                    update(target.attempt_table)
+                    .where(target.attempt_table.c.id == attempt["id"])
+                    .values(error=reason)
+                )
+                target.add_event(
+                    conn,
+                    owner["id"],
+                    attempt["id"],
+                    f"{target.recovery_event_prefix}.blocked",
+                    {"reason": reason},
+                    at=self.clock(),
+                )
+
+    def _confirm_exit(self, target: _OwnerTarget, original, proof, *, recovery=False):
+        """在关闭活动 Job 句柄前持久化已核实的进程树退出证明，同时保持两条租约名额不释放。"""
+        if proof not in ("job_empty_and_host_exited", "previous_boot_exited"):
+            raise Problem("exit_unconfirmed", target.exit_proof_error, 409)
+        with self.database.transaction() as conn:
+            owner, attempt = self._owned(target, conn, original, recovery)
+            if attempt["exit_confirmed"]:
+                return
+            conn.execute(
+                update(target.attempt_table)
+                .where(target.attempt_table.c.id == attempt["id"])
+                .values(
+                    exit_confirmed=True,
+                    execution={**attempt["execution"], "exit_proof": proof},
+                )
+            )
+            target.add_event(
+                conn,
+                owner["id"],
+                attempt["id"],
+                f"{target.attempt_event_prefix}.exit_confirmed",
+                {"proof": proof},
+                at=self.clock(),
+            )
+
+    def owned(self, conn, original, recovery=False):
+        return self._owned(_TASK_TARGET, conn, original, recovery)
+
+    def heartbeat(self, attempt, recovery=False):
+        self._heartbeat(_TASK_TARGET, attempt, recovery)
+
+    def starting(self, original, execution):
+        return self._starting(_TASK_TARGET, original, execution)
+
+    def process_identity(self, original, execution):
+        self._process_identity(_TASK_TARGET, original, execution)
 
     def permit(self, original):
         with self.database.transaction() as conn:
@@ -525,132 +830,13 @@ class ExecutionStore:
             )
 
     def baidu_accepted(self, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
-
-        with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original)
-            operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, "task", attempt, operation_id)
-            if (
-                message.type != "progress"
-                or message.phase != "accepted"
-                or message.sequence != 1
-                or attempt["status"] != "STARTING"
-                or attempt["execution"].get("accepted")
-                or attempt["permission_at"] is not None
-            ):
-                raise Problem("invalid_handshake", "百度引擎受理阶段无效", 409)
-            at = self.clock()
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            observed[str(message.sequence)] = message.model_dump()
-            conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == attempt["id"])
-                .values(
-                    host_sequence=message.sequence,
-                    phase="accepted",
-                    execution={
-                        **attempt["execution"],
-                        "accepted": True,
-                        "observed_events": observed,
-                    },
-                )
-            )
-            conn.execute(
-                update(db.engine_operations)
-                .where(db.engine_operations.c.id == operation_id)
-                .values(accepted_at=at, updated_at=at)
-            )
-            db.add_event(
-                conn,
-                task["id"],
-                "engine.accepted",
-                {"sequence": message.sequence, "details": message.details or {}},
-                task_id=task["id"],
-                attempt_id=attempt["id"],
-                at=at,
-            )
+        self._baidu_accepted(_TASK_TARGET, original, message)
 
     def baidu_permit(self, original):
-        with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original)
-            if task["cancel_requested_at"] is not None:
-                return False
-            if not attempt["execution"].get("accepted") or attempt["permission_at"] is not None:
-                raise Problem("invalid_handshake", "百度引擎未完成受理或已授予许可", 409)
-            at = self.clock()
-            task_state(conn, task, "RUNNING", at)
-            transition(attempt["status"], "RUNNING", attempt=True)
-            conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == attempt["id"])
-                .values(status="RUNNING", phase="permitted", permission_at=at)
-            )
-            db.add_event(
-                conn,
-                task["id"],
-                "attempt.permitted",
-                {"operation_id": attempt["execution"]["operation_id"]},
-                task_id=task["id"],
-                attempt_id=attempt["id"],
-                at=at,
-            )
-            return True
+        return self._baidu_permit(_TASK_TARGET, original)
 
     def baidu_event(self, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
-
-        with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original)
-            operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, "task", attempt, operation_id)
-            if message.type != "progress" or message.phase == "accepted":
-                raise Problem("host_phase", "百度任务阶段消息类型无效", 409)
-            if attempt["permission_at"] is None and message.phase != "finished":
-                raise Problem("host_phase", "百度任务未获执行许可不能报告执行进度", 409)
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            key = str(message.sequence)
-            value = message.model_dump()
-            if key in observed:
-                if observed[key] != value:
-                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
-                return
-            if message.sequence <= attempt["host_sequence"]:
-                raise Problem("host_sequence", "阶段事件序号倒退", 409)
-            at = self.clock()
-            observed[key] = value
-            conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == attempt["id"])
-                .values(
-                    host_sequence=message.sequence,
-                    phase=message.phase,
-                    execution={**attempt["execution"], "observed_events": observed},
-                )
-            )
-            eo_updates = {"updated_at": at}
-            if message.phase in ("precreate_intent", "create_intent"):
-                eo_updates["finalize_intent"] = message.phase
-            elif message.phase in ("uploading_chunks", "finished"):
-                eo_updates["finalize_intent"] = None
-            conn.execute(
-                update(db.engine_operations)
-                .where(db.engine_operations.c.id == operation_id)
-                .values(**eo_updates)
-            )
-            db.add_event(
-                conn,
-                task["id"],
-                "engine.progress",
-                {
-                    "sequence": message.sequence,
-                    "phase": message.phase,
-                    "details": message.details or {},
-                },
-                task_id=task["id"],
-                attempt_id=attempt["id"],
-                at=at,
-            )
+        self._baidu_event(_TASK_TARGET, original, message)
 
     def await_baidu_inspection(self, original, *, directory, recovery=False):
         owned = self.owned_directory if directory else self.owned
@@ -678,14 +864,16 @@ class ExecutionStore:
         )
 
     def recovery_claim(self, *, prechecked=False):
-        if not prechecked and not self._has_active_attempt(db.attempts, _ACTIVE_ATTEMPTS_PREDICATE):
+        if not prechecked and not self._has_active_attempt(
+            db.attempts, db.ACTIVE_ATTEMPTS_PREDICATE
+        ):
             return None
         with self.database.transaction() as conn:
             at = self.clock()
             candidates = db.many(
                 conn,
                 select(db.attempts)
-                .where(_ACTIVE_ATTEMPTS_PREDICATE)
+                .where(db.ACTIVE_ATTEMPTS_PREDICATE)
                 .order_by(db.attempts.c.started_at),
             )
             for attempt in candidates:
@@ -729,24 +917,7 @@ class ExecutionStore:
         return None
 
     def recovery_note(self, original, reason):
-        with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original, True)
-            self._delay_stalled_recovery(conn, db.attempts, attempt, reason)
-            if attempt["error"] != reason:
-                conn.execute(
-                    update(db.attempts)
-                    .where(db.attempts.c.id == attempt["id"])
-                    .values(error=reason)
-                )
-                db.add_event(
-                    conn,
-                    task["id"],
-                    "recovery.blocked",
-                    {"reason": reason},
-                    task_id=task["id"],
-                    attempt_id=attempt["id"],
-                    at=self.clock(),
-                )
+        self._recovery_note(_TASK_TARGET, original, reason)
 
     def _delay_stalled_recovery(self, conn, table, attempt, reason):
         if (
@@ -762,30 +933,7 @@ class ExecutionStore:
             )
 
     def confirm_exit(self, original, proof, *, recovery=False):
-        """Persist an observed exit before losing the live Job handle; retain both slots."""
-        if proof not in ("job_empty_and_host_exited", "previous_boot_exited"):
-            raise Problem("exit_unconfirmed", "缺少可靠执行树退出证据", 409)
-        with self.database.transaction() as conn:
-            task, attempt = self.owned(conn, original, recovery)
-            if attempt["exit_confirmed"]:
-                return
-            conn.execute(
-                update(db.attempts)
-                .where(db.attempts.c.id == attempt["id"])
-                .values(
-                    exit_confirmed=True,
-                    execution={**attempt["execution"], "exit_proof": proof},
-                )
-            )
-            db.add_event(
-                conn,
-                task["id"],
-                "attempt.exit_confirmed",
-                {"proof": proof},
-                task_id=task["id"],
-                attempt_id=attempt["id"],
-                at=self.clock(),
-            )
+        self._confirm_exit(_TASK_TARGET, original, proof, recovery=recovery)
 
     def finish(
         self,
@@ -1011,25 +1159,31 @@ class ExecutionStore:
     def _promote_dependents(self, conn, parent_operation_id: str, at: float):
         child_dirs = db.many(
             conn,
-            select(db.directory_operations).where(
+            select(db.directory_operations)
+            .with_hint(db.directory_operations, "INDEXED BY dir_ops_waiting_parent", "sqlite")
+            .where(
+                db.WAITING_DIRS_PREDICATE,
                 db.directory_operations.c.parent_operation_id == parent_operation_id,
-                db.directory_operations.c.status == "WAITING_DEPENDENCY",
             ),
         )
         for child_dir in child_dirs:
             directory_state(conn, child_dir, "QUEUED", at, payload={"parent_succeeded": True})
         child_tasks = db.many(
             conn,
-            select(db.tasks).where(
+            select(db.tasks)
+            .with_hint(db.tasks, "INDEXED BY tasks_waiting_parent", "sqlite")
+            .where(
+                db.WAITING_TASKS_PREDICATE,
                 db.tasks.c.parent_directory_operation_id == parent_operation_id,
-                db.tasks.c.status == "WAITING_DEPENDENCY",
             ),
         )
         for child_task in child_tasks:
             task_state(conn, child_task, "QUEUED", at, payload={"parent_succeeded": True})
 
     def claim_directory(self):
-        if not self._has_due_queue_item(db.directory_operations):
+        if not self._has_due_queue_item(
+            db.directory_operations, db.DUE_DIRS_PREDICATE, "dir_ops_claim_due"
+        ):
             return None
         with self.database.transaction() as conn:
             at = self.clock()
@@ -1082,7 +1236,6 @@ class ExecutionStore:
                 ]:
                     conn.execute(
                         insert(db.leases).values(
-                            id=uid(),
                             scope=scope,
                             slot=index,
                             owner_kind="directory_operation",
@@ -1105,231 +1258,29 @@ class ExecutionStore:
         return None
 
     def owned_directory(self, conn, original, recovery=False):
-        at = self.clock()
-        attempt = db.get(conn, db.directory_attempts, original["id"])
-        op = db.get(conn, db.directory_operations, attempt["operation_id"])
-        valid = (
-            attempt["status"] in ACTIVE_ATTEMPTS
-            and op["current_attempt_id"] == attempt["id"]
-            and op["fence"] == original["fence"]
-        )
-        if recovery:
-            valid = (
-                valid
-                and attempt["recovery_owner"] == self.worker_id
-                and attempt["recovery_generation"] == original["recovery_generation"]
-                and attempt["recovery_expires"] > at
-            )
-        else:
-            leases = db.many(
-                conn,
-                select(db.leases).where(
-                    db.leases.c.directory_attempt_id == attempt["id"],
-                    db.leases.c.released_at.is_(None),
-                ),
-            )
-            valid = (
-                valid
-                and attempt["worker_id"] == self.worker_id
-                and attempt["recovery_owner"] is None
-                and len(leases) == 2
-                and all(lease["expires_at"] > at for lease in leases)
-            )
-        if not valid:
-            raise Problem("execution_fenced", "目录执行所有权已失效，禁止提交或授权新动作", 409)
-        return op, attempt
+        return self._owned(_DIR_TARGET, conn, original, recovery)
 
     def heartbeat_directory(self, attempt, recovery=False):
-        with self.database.transaction() as conn:
-            at = self.clock()
-            self.owned_directory(conn, attempt, recovery)
-            if recovery:
-                conn.execute(
-                    update(db.directory_attempts)
-                    .where(db.directory_attempts.c.id == attempt["id"])
-                    .values(recovery_expires=at + self.config.lease_seconds)
-                )
-            else:
-                conn.execute(
-                    update(db.leases)
-                    .where(
-                        db.leases.c.directory_attempt_id == attempt["id"],
-                        db.leases.c.released_at.is_(None),
-                    )
-                    .values(expires_at=at + self.config.lease_seconds)
-                )
-                conn.execute(
-                    update(db.directory_attempts)
-                    .where(db.directory_attempts.c.id == attempt["id"])
-                    .values(heartbeat_at=at)
-                )
+        self._heartbeat(_DIR_TARGET, attempt, recovery)
 
     def starting_directory(self, original, execution):
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original)
-            if op["cancel_requested_at"]:
-                return False
-            directory_state(conn, op, "VALIDATING", self.clock())
-            transition(attempt["status"], "STARTING", attempt=True)
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == attempt["id"])
-                .values(status="STARTING", phase="execution_intent", execution=execution)
-            )
-            db.add_event(
-                conn,
-                op["id"],
-                "directory_attempt.starting",
-                directory_operation_id=op["id"],
-                directory_attempt_id=attempt["id"],
-                at=self.clock(),
-            )
-            return True
+        return self._starting(_DIR_TARGET, original, execution)
 
     def process_identity_directory(self, original, execution):
-        with self.database.transaction() as conn:
-            self.owned_directory(conn, original)
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == original["id"])
-                .values(execution=execution, phase="process_recorded")
-            )
-        if execution.get("adapter") == "baidu":
-            from upload_platform.execution.job_observer import retain_job
-
-            retain_job(self.database, original["id"])
+        self._process_identity(_DIR_TARGET, original, execution)
 
     def baidu_accepted_directory(self, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
-
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original)
-            operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, "directory_operation", attempt, operation_id)
-            if (
-                message.type != "progress"
-                or message.phase != "accepted"
-                or message.sequence != 1
-                or attempt["status"] != "STARTING"
-                or attempt["execution"].get("accepted")
-                or attempt["permission_at"] is not None
-            ):
-                raise Problem("invalid_handshake", "百度目录操作受理阶段无效", 409)
-            at = self.clock()
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            observed[str(message.sequence)] = message.model_dump()
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == attempt["id"])
-                .values(
-                    host_sequence=message.sequence,
-                    phase="accepted",
-                    execution={
-                        **attempt["execution"],
-                        "accepted": True,
-                        "observed_events": observed,
-                    },
-                )
-            )
-            conn.execute(
-                update(db.engine_operations)
-                .where(db.engine_operations.c.id == operation_id)
-                .values(accepted_at=at, updated_at=at)
-            )
-            db.add_event(
-                conn,
-                op["id"],
-                "directory_engine.accepted",
-                {"sequence": message.sequence, "details": message.details or {}},
-                directory_operation_id=op["id"],
-                directory_attempt_id=attempt["id"],
-                at=at,
-            )
+        self._baidu_accepted(_DIR_TARGET, original, message)
 
     def baidu_permit_directory(self, original):
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original)
-            if op["cancel_requested_at"] is not None:
-                return False
-            if not attempt["execution"].get("accepted") or attempt["permission_at"] is not None:
-                raise Problem("invalid_handshake", "百度目录操作未完成受理或已授予许可", 409)
-            at = self.clock()
-            directory_state(conn, op, "RUNNING", at)
-            transition(attempt["status"], "RUNNING", attempt=True)
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == attempt["id"])
-                .values(status="RUNNING", phase="permitted", permission_at=at)
-            )
-            db.add_event(
-                conn,
-                op["id"],
-                "directory_attempt.permitted",
-                {"operation_id": attempt["execution"]["operation_id"]},
-                directory_operation_id=op["id"],
-                directory_attempt_id=attempt["id"],
-                at=at,
-            )
-            return True
+        return self._baidu_permit(_DIR_TARGET, original)
 
     def baidu_event_directory(self, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
-
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original)
-            operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, "directory_operation", attempt, operation_id)
-            if message.type != "progress" or message.phase == "accepted":
-                raise Problem("host_phase", "百度目录操作阶段消息类型无效", 409)
-            if attempt["permission_at"] is None and message.phase != "finished":
-                raise Problem("host_phase", "百度目录操作未获许可不能报告执行进度", 409)
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            key = str(message.sequence)
-            value = message.model_dump()
-            if key in observed:
-                if observed[key] != value:
-                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
-                return
-            if message.sequence <= attempt["host_sequence"]:
-                raise Problem("host_sequence", "阶段事件序号倒退", 409)
-            at = self.clock()
-            observed[key] = value
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == attempt["id"])
-                .values(
-                    host_sequence=message.sequence,
-                    phase=message.phase,
-                    execution={**attempt["execution"], "observed_events": observed},
-                )
-            )
-            eo_updates = {"updated_at": at}
-            if message.phase == "mkdir_intent":
-                eo_updates["finalize_intent"] = message.phase
-            elif message.phase == "finished":
-                eo_updates["finalize_intent"] = None
-            conn.execute(
-                update(db.engine_operations)
-                .where(db.engine_operations.c.id == operation_id)
-                .values(**eo_updates)
-            )
-            db.add_event(
-                conn,
-                op["id"],
-                "directory_engine.progress",
-                {
-                    "sequence": message.sequence,
-                    "phase": message.phase,
-                    "details": message.details or {},
-                },
-                directory_operation_id=op["id"],
-                directory_attempt_id=attempt["id"],
-                at=at,
-            )
+        self._baidu_event(_DIR_TARGET, original, message)
 
     def recovery_claim_directory(self, *, prechecked=False):
         if not prechecked and not self._has_active_attempt(
-            db.directory_attempts, _ACTIVE_DIR_ATTEMPTS_PREDICATE
+            db.directory_attempts, db.ACTIVE_DIR_ATTEMPTS_PREDICATE
         ):
             return None
         with self.database.transaction() as conn:
@@ -1337,7 +1288,7 @@ class ExecutionStore:
             candidates = db.many(
                 conn,
                 select(db.directory_attempts)
-                .where(_ACTIVE_DIR_ATTEMPTS_PREDICATE)
+                .where(db.ACTIVE_DIR_ATTEMPTS_PREDICATE)
                 .order_by(db.directory_attempts.c.started_at),
             )
             for attempt in candidates:
@@ -1383,49 +1334,10 @@ class ExecutionStore:
         return None
 
     def recovery_note_directory(self, original, reason):
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original, True)
-            self._delay_stalled_recovery(conn, db.directory_attempts, attempt, reason)
-            if attempt["error"] != reason:
-                conn.execute(
-                    update(db.directory_attempts)
-                    .where(db.directory_attempts.c.id == attempt["id"])
-                    .values(error=reason)
-                )
-                db.add_event(
-                    conn,
-                    op["id"],
-                    "directory_recovery.blocked",
-                    {"reason": reason},
-                    directory_operation_id=op["id"],
-                    directory_attempt_id=attempt["id"],
-                    at=self.clock(),
-                )
+        self._recovery_note(_DIR_TARGET, original, reason)
 
     def confirm_exit_directory(self, original, proof, *, recovery=False):
-        if proof not in ("job_empty_and_host_exited", "previous_boot_exited"):
-            raise Problem("exit_unconfirmed", "缺少可靠目录执行树退出证据", 409)
-        with self.database.transaction() as conn:
-            op, attempt = self.owned_directory(conn, original, recovery)
-            if attempt["exit_confirmed"]:
-                return
-            conn.execute(
-                update(db.directory_attempts)
-                .where(db.directory_attempts.c.id == attempt["id"])
-                .values(
-                    exit_confirmed=True,
-                    execution={**attempt["execution"], "exit_proof": proof},
-                )
-            )
-            db.add_event(
-                conn,
-                op["id"],
-                "directory_attempt.exit_confirmed",
-                {"proof": proof},
-                directory_operation_id=op["id"],
-                directory_attempt_id=attempt["id"],
-                at=self.clock(),
-            )
+        self._confirm_exit(_DIR_TARGET, original, proof, recovery=recovery)
 
     def finish_directory(
         self,

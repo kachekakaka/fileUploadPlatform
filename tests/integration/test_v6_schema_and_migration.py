@@ -331,7 +331,7 @@ def _seed_v5_database(db_path: Path, work_dir: Path, v1_manifest: dict):
 
 
 def test_v6_schema_constraints_baidu_account_and_shared_owner_leases(database):
-    assert db.SCHEMA_VERSION == 6
+    assert db.SCHEMA_VERSION == 7
     assert "status" not in db.accounts.c
 
     # 1. Valid Baidu account with concurrency=1 succeeds; invalid UID or concurrency>1 rejected
@@ -508,7 +508,6 @@ def test_v6_schema_constraints_baidu_account_and_shared_owner_leases(database):
         )
         conn.execute(
             insert(db.leases).values(
-                id=uid(),
                 scope="account:" + baidu_id,
                 slot=0,
                 owner_kind="directory_operation",
@@ -523,7 +522,6 @@ def test_v6_schema_constraints_baidu_account_and_shared_owner_leases(database):
     with pytest.raises(IntegrityError), database.transaction() as conn:
         conn.execute(
             insert(db.leases).values(
-                id=uid(),
                 scope="account:" + baidu_id,
                 slot=0,
                 owner_kind="task",
@@ -562,7 +560,7 @@ def test_v5_one_step_upgrade_preserves_data_drops_status_and_replays_v1_requests
         raw_db.close()
     assert cfg.database.read_bytes() == raw_before
 
-    # 2. Execute one-step v5 -> v6 upgrade
+    # 2. Execute one-step v5 -> v7 upgrade
     result = upgrade_v5_to_v6(cfg)
     assert result["status"] == "upgraded"
     assert result["deployment_id"] == seeded["deployment_id"]
@@ -570,7 +568,7 @@ def test_v5_one_step_upgrade_preserves_data_drops_status_and_replays_v1_requests
     assert backup_db.is_file()
     assert inspect_database(backup_db)["status"] == "v5_upgradeable"
 
-    # 3. Strict v6 Database.initialize() now succeeds and preserves deployment_id & all v5 records
+    # 3. Strict v7 Database.initialize() now succeeds and preserves deployment_id & all v5 records
     upgraded_db = db.Database(cfg)
     try:
         dep_id = upgraded_db.initialize()
@@ -675,12 +673,12 @@ def test_v5_upgrade_unfinished_crash_recovery_and_rollback(tmp_path, work_factor
     assert finished["status"] == "finalized"
     assert finished["deployment_id"] == seeded["deployment_id"]
 
-    # Rollback succeeds before any new v6 business writes exist
+    # Rollback succeeds before any new v7 business writes exist
     rolled = rollback_v5_upgrade(cfg)
     assert rolled["status"] == "rolled_back"
     assert inspect_database(cfg.database)["status"] == "v5_upgradeable"
 
-    # Re-upgrade, add a new v6 row, then rollback must refuse to silently drop new data
+    # Re-upgrade, add a new v7 row, then rollback must refuse to silently drop new data
     upgrade_v5_to_v6(cfg)
     live = db.Database(cfg)
     try:
@@ -794,7 +792,7 @@ def test_v5_upgrade_crash_after_sql_commit_companions_active_worker_lock_and_inp
     finally:
         blocked.close()
 
-    # Retry safely detects v6_current + backup_verified and finalizes without losing backup!
+    # Retry safely detects v7_current + backup_verified and finalizes without losing backup!
     finished = upgrade_v5_to_v6(cfg)
     assert finished["status"] == "finalized"
     assert finished["deployment_id"] == seeded["deployment_id"]

@@ -29,7 +29,7 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 & $pythonExe -m upload_platform server
 ```
 
-另开已设置相同环境的终端运行 `& $pythonExe -m upload_platform worker`。空库首次启动创建 v6 结构。遇到不兼容的库会保留原库并拒绝启动，原 0.2.0（v5）见[升级步骤](baidu.md#从-020格式-v5一步升级与回退)。可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
+另开已设置相同环境的终端运行 `& $pythonExe -m upload_platform worker`。空库首次启动创建 v7 结构。遇到不兼容的旧库（如 v5/v6）会保留原库并拒绝启动，升级见[升级步骤](baidu.md#从格式-v6-或-020格式-v5一步升级与回退)。可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
 
 ## 面板操作
 

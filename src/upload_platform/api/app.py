@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse, Response
 from fastapi.openapi.utils import get_openapi
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException
@@ -64,7 +64,7 @@ from upload_platform.application.accounts import (
     AccountEnabled,
 )
 from upload_platform.config import Config
-from upload_platform.domain.core import Problem, uid, now, TASK_TRANSITIONS
+from upload_platform.domain.core import Problem, uid, TASK_TRANSITIONS
 from upload_platform.infrastructure import database as db
 from upload_platform.scheduling.runtime import ScheduleService
 
@@ -495,14 +495,6 @@ def create_app(config=None, database=None, service=None):
         except ValueError as exc:
             raise Problem("invalid_cursor", "Last-Event-ID 必须为非负整数") from exc
 
-        def mark_published(delivered):
-            with database.transaction() as conn:
-                conn.execute(
-                    update(db.outbox)
-                    .where(db.outbox.c.event_id.in_(delivered), db.outbox.c.published_at.is_(None))
-                    .values(published_at=now())
-                )
-
         async def generate():
             nonlocal after
             stopping = getattr(app.state, "portable_stopping", None)
@@ -512,15 +504,9 @@ def create_app(config=None, database=None, service=None):
                     yield ": keepalive\n\n"
                     await asyncio.sleep(0.5)
                     continue
-                delivered = []
-                try:
-                    for item in page["items"]:
-                        yield f"id: {item['sequence']}\nevent: task\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
-                        after = item["sequence"]
-                        delivered.append(item["id"])
-                finally:
-                    if delivered:
-                        await asyncio.to_thread(mark_published, delivered)
+                for item in page["items"]:
+                    yield f"id: {item['sequence']}\nevent: task\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                    after = item["sequence"]
 
         return StreamingResponse(
             generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
@@ -667,19 +653,12 @@ def create_app(config=None, database=None, service=None):
     def health():
         with database.read() as conn:
             conn.execute(select(db.schema_version)).all()
-            registered = db.many(conn, select(db.workers))
+            workers = dashboard_data.workers(conn)
         return {
             "api": "ready",
             "database": "ready",
             "deployment_id": app.state.deployment_id,
-            "workers": [
-                {
-                    **worker,
-                    "active": worker["status"] == "RUNNING"
-                    and worker["heartbeat_at"] > now() - config.lease_seconds,
-                }
-                for worker in registered
-            ],
+            "workers": workers,
         }
 
     web.attach_web(app, config, dashboard, UnifiedSubmissions(service))

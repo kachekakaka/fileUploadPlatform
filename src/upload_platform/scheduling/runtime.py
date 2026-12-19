@@ -358,10 +358,11 @@ class Scheduler:
                 conn.scalar(
                     select(db.runs.c.id)
                     .where(
+                        db.ACTIVE_RUNS_PREDICATE,
                         or_(
                             db.runs.c.status == "PENDING",
                             (db.runs.c.status == "DISPATCHING") & (db.runs.c.expires_at <= at),
-                        )
+                        ),
                     )
                     .limit(1)
                 )
@@ -377,10 +378,11 @@ class Scheduler:
                 conn,
                 select(db.runs)
                 .where(
+                    db.ACTIVE_RUNS_PREDICATE,
                     or_(
                         db.runs.c.status == "PENDING",
                         (db.runs.c.status == "DISPATCHING") & (db.runs.c.expires_at <= at),
-                    )
+                    ),
                 )
                 .order_by(db.runs.c.planned_at, db.runs.c.id)
                 .limit(1),

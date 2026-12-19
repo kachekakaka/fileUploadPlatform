@@ -23,7 +23,9 @@ from sqlalchemy import (
     select,
     insert,
     func,
+    text,
 )
+from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateTable, CreateIndex
 
@@ -38,7 +40,7 @@ from upload_platform.domain.core import (
 
 
 metadata = MetaData()
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def col(name, kind=String, **kw):
@@ -128,17 +130,7 @@ works = table(
     col("created_at", Float, nullable=False),
     col("updated_at", Float, nullable=False),
 )
-upload_drafts = table(
-    "upload_drafts",
-    col("work_id", nullable=False),
-    ref("root_id", "source_roots.id", nullable=False),
-    col("manifest_path", nullable=False),
-    col("config_version", nullable=False),
-    col("manifest", JSON, nullable=False),
-    col("source", JSON),
-    col("created_at", Float, nullable=False),
-    col("updated_at", Float, nullable=False),
-)
+Index("upload_works_created_id", works.c.created_at, works.c.id)
 units = table(
     "upload_units",
     ref("work_id", "upload_works.id", nullable=False),
@@ -146,24 +138,6 @@ units = table(
     col("mode", nullable=False),
     col("snapshot", JSON, nullable=False),
     CheckConstraint("mode IN ('multipart','independent','file_set')"),
-)
-assets = table(
-    "assets",
-    ref("work_id", "upload_works.id", nullable=False),
-    ref("root_id", "source_roots.id", nullable=False),
-    col("logical_id", nullable=False),
-    col("relative_path", nullable=False),
-    col("role", nullable=False),
-    col("size", Integer, nullable=False),
-    col("mtime_ns", Integer, nullable=False),
-    CheckConstraint("size >= 0"),
-)
-unit_assets = table(
-    "upload_unit_assets",
-    ref("unit_id", "upload_units.id", nullable=False),
-    ref("asset_id", "assets.id", nullable=False),
-    col("position", Integer, nullable=False),
-    UniqueConstraint("unit_id", "position"),
 )
 targets = table(
     "upload_targets",
@@ -229,6 +203,26 @@ directory_operations = table(
     ),
     CheckConstraint("status IN (" + ",".join(repr(x) for x in DIRECTORY_TRANSITIONS) + ")"),
 )
+Index(
+    "dir_ops_claim_due",
+    directory_operations.c.next_attempt_at,
+    directory_operations.c.created_at,
+    directory_operations.c.id,
+    sqlite_where=directory_operations.c.status.in_(["QUEUED", "RETRY_WAIT"]),
+)
+Index(
+    "dir_ops_waiting_parent",
+    directory_operations.c.parent_operation_id,
+    sqlite_where=(directory_operations.c.status == "WAITING_DEPENDENCY")
+    & directory_operations.c.parent_operation_id.is_not(None),
+)
+Index("dir_ops_work_id", directory_operations.c.work_id, directory_operations.c.id)
+# 与上述目录局部索引完全一致的字面量谓词（单一事实来源，供队列领取与依赖流转共用）。
+DUE_DIRS_PREDICATE = text("directory_operations.status IN ('QUEUED', 'RETRY_WAIT')")
+WAITING_DIRS_PREDICATE = text(
+    "directory_operations.status = 'WAITING_DEPENDENCY' "
+    "AND directory_operations.parent_operation_id IS NOT NULL"
+)
 ledgers = table(
     "submission_ledger",
     ref("work_id", "upload_works.id", nullable=False),
@@ -274,15 +268,34 @@ tasks = table(
     CheckConstraint("execution_type IN ('immediate','scheduled')"),
     CheckConstraint("status IN (" + ",".join(repr(x) for x in TASK_TRANSITIONS) + ")"),
 )
-task_assets = table(
-    "task_assets",
-    ref("task_id", "tasks.id", nullable=False),
-    ref("asset_id", "assets.id", nullable=False),
-    col("position", Integer, nullable=False),
-    col("role", nullable=False),
-    col("video_id"),
-    UniqueConstraint("task_id", "position"),
+Index(
+    "tasks_claim_due",
+    tasks.c.next_attempt_at,
+    tasks.c.created_at,
+    tasks.c.id,
+    sqlite_where=tasks.c.status.in_(["QUEUED", "RETRY_WAIT"]),
 )
+Index(
+    "tasks_waiting_parent",
+    tasks.c.parent_directory_operation_id,
+    sqlite_where=(tasks.c.status == "WAITING_DEPENDENCY")
+    & tasks.c.parent_directory_operation_id.is_not(None),
+)
+Index("tasks_created_id", tasks.c.created_at, tasks.c.id)
+Index("tasks_work_id", tasks.c.work_id, tasks.c.id)
+Index("tasks_status_created", tasks.c.status, tasks.c.created_at, tasks.c.id)
+Index("tasks_account_created", tasks.c.account_id, tasks.c.created_at, tasks.c.id)
+Index(
+    "tasks_incidents_updated",
+    tasks.c.updated_at,
+    sqlite_where=tasks.c.status.in_(["FAILED", "UNCERTAIN", "EXPIRED"]),
+)
+# 与上述任务局部索引完全一致的字面量谓词（单一事实来源，供领取、级联阻塞与概览查询共用）。
+DUE_TASKS_PREDICATE = text("tasks.status IN ('QUEUED', 'RETRY_WAIT')")
+WAITING_TASKS_PREDICATE = text(
+    "tasks.status = 'WAITING_DEPENDENCY' AND tasks.parent_directory_operation_id IS NOT NULL"
+)
+INCIDENT_TASKS_PREDICATE = text("tasks.status IN ('FAILED', 'UNCERTAIN', 'EXPIRED')")
 submission_batches = table(
     "submission_batches",
     ref("work_id", "upload_works.id", nullable=False),
@@ -295,6 +308,19 @@ submission_batches = table(
     col("created_at", Float, nullable=False),
     CheckConstraint("kind IN ('video','file_set','mixed')"),
     CheckConstraint("execution_type IN ('immediate','scheduled')"),
+)
+Index(
+    "submission_batches_created_id",
+    submission_batches.c.created_at,
+    submission_batches.c.id,
+)
+Index(
+    "submission_batches_reuse",
+    submission_batches.c.work_id,
+    submission_batches.c.root_id,
+    submission_batches.c.execution_type,
+    submission_batches.c.config_version,
+    submission_batches.c.created_at,
 )
 batch_members = table(
     "batch_members",
@@ -353,6 +379,7 @@ Index(
     unique=True,
     sqlite_where=attempts.c.status.in_(["CREATED", "STARTING", "RUNNING"]),
 )
+ACTIVE_ATTEMPTS_PREDICATE = text("attempts.status IN ('CREATED', 'STARTING', 'RUNNING')")
 directory_attempts = table(
     "directory_attempts",
     ref("operation_id", "directory_operations.id", nullable=False),
@@ -385,6 +412,9 @@ Index(
     directory_attempts.c.operation_id,
     unique=True,
     sqlite_where=directory_attempts.c.status.in_(["CREATED", "STARTING", "RUNNING"]),
+)
+ACTIVE_DIR_ATTEMPTS_PREDICATE = text(
+    "directory_attempts.status IN ('CREATED', 'STARTING', 'RUNNING')"
 )
 engine_operations = table(
     "engine_operations",
@@ -466,8 +496,10 @@ Index(
     unique=True,
     sqlite_where=remote_queries.c.directory_operation_id.is_not(None),
 )
-leases = table(
+leases = Table(
     "leases",
+    metadata,
+    col("id", Integer, primary_key=True),
     col("scope", nullable=False),
     col("slot", Integer, nullable=False),
     col("owner_kind", nullable=False, default="task", server_default="task"),
@@ -490,6 +522,16 @@ Index(
     unique=True,
     sqlite_where=leases.c.released_at.is_(None),
 )
+Index(
+    "leases_active_attempt",
+    leases.c.attempt_id,
+    sqlite_where=leases.c.released_at.is_(None) & leases.c.attempt_id.is_not(None),
+)
+Index(
+    "leases_active_dir_attempt",
+    leases.c.directory_attempt_id,
+    sqlite_where=leases.c.released_at.is_(None) & leases.c.directory_attempt_id.is_not(None),
+)
 events = table(
     "events",
     col("aggregate_id", nullable=False),
@@ -503,11 +545,6 @@ events = table(
     col("created_at", Float, nullable=False),
     UniqueConstraint("aggregate_id", "sequence"),
     CheckConstraint("sequence > 0"),
-)
-outbox = table(
-    "outbox_events",
-    ref("event_id", "events.id", nullable=False, unique=True),
-    col("published_at", Float),
 )
 receipts = table(
     "receipts",
@@ -605,6 +642,14 @@ runs = table(
         "status IN ('PENDING','DISPATCHING','COMPLETED','COMPLETED_WITH_ERRORS','SKIPPED')"
     ),
 )
+Index("schedule_runs_schedule_planned", runs.c.schedule_id, runs.c.planned_at)
+Index(
+    "schedule_runs_active",
+    runs.c.status,
+    runs.c.expires_at,
+    sqlite_where=runs.c.status.in_(["PENDING", "DISPATCHING"]),
+)
+ACTIVE_RUNS_PREDICATE = text("schedule_runs.status IN ('PENDING', 'DISPATCHING')")
 run_works = table(
     "schedule_run_works",
     ref("run_id", "schedule_runs.id", nullable=False),
@@ -707,7 +752,6 @@ def add_event(
             created_at=now() if at is None else at,
         ),
     )
-    conn.execute(insert(outbox), {"id": uid(), "event_id": event_id})
     return event_id
 
 
@@ -730,6 +774,13 @@ def expected_ddl_map(engine, target_metadata=None):
     return expected
 
 
+class _SQLiteHintCompiler(SQLiteCompiler):
+    """允许 Select.with_hint(..., 'INDEXED BY ...', 'sqlite') 在当前引擎生效，避免无 ANALYZE 时误选索引。"""
+
+    def get_from_hint_text(self, table, text):
+        return text
+
+
 class Database:
     """SQLAlchemy Core repository/UoW with explicit SQLite transaction control."""
 
@@ -741,6 +792,7 @@ class Database:
             connect_args={"check_same_thread": False},
             pool_pre_ping=True,
         )
+        self.engine.dialect.statement_compiler = _SQLiteHintCompiler
 
         @event.listens_for(self.engine, "connect")
         def setup(connection, _):
@@ -805,7 +857,7 @@ class Database:
                         if versions != [("core", SCHEMA_VERSION)]:
                             raise Problem(
                                 "unsupported_database",
-                                "数据库版本不受支持；请先执行 v5 升级或使用新的独立运行目录",
+                                "数据库版本不受支持；请先执行数据库升级或使用新的独立运行目录",
                                 503,
                             )
             except sqlite3.DatabaseError as exc:

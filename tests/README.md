@@ -35,11 +35,11 @@ $LASTEXITCODE
 | --- | --- | --- |
 | 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
 | 契约 | `& $pythonExe -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
-| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、SSE 写锁响应与分批投递、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`） |
+| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、纯只读 SSE 并发响应与断线续接、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`）、Schema v7 17 个索引真实查询计划/5 张无读表清理/纯只读 SSE/`leases` 整数主键/`workers` 惰性清理与近 24 小时窗口及 `v6→v7`/`v5→v7` 升级中断回退（`test_schema_v7_and_migration.py`） |
 | 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
 | 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 
-时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql` 为有意冻结的历史库结构负向夹具，用于验证 `Database.initialize()` 在只读探查阶段拒开旧库且不修改原库或生成 WAL。
+时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql`、`schema-v5.sql`、`schema-v6.sql` 为有意冻结的历史库结构夹具，用于验证 `Database.initialize()` 只读拒开旧库且不修改原库或生成 WAL，以及 `v6 → v7` / `v5 → v7` 升级与安全回退。
 
 [任务](integration/test_leases_and_schedules.py)与[目录](integration/test_file_set_batches_and_directories.py)的跨页领取用例共用[排队样本和查询计数](helpers/claim_queue.py)。在隔离库中构造带取消标记或超过迟到窗口的排队项，验证受阻账号的收尾、其他账号的领取和名额恢复。只统计候选分页时排除读取租约及依赖子项的查询。写锁等待期间的时间边界见[锁与时钟用例](integration/test_lock_time_boundaries.py)。
 
@@ -85,7 +85,7 @@ $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路�
 
 ## 百度网盘独立引擎、跨进程恢复与 P5 便携隔离/升级
 
-- **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、待核验时排队、首次提交复查及进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖混合清单并发首提、批量写入回滚、受阻账号与其他账号分别领取、在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[数据库迁移](integration/test_v6_schema_and_migration.py)。
+- **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、待核验时排队、首次提交复查及进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖混合清单并发首提、批量写入回滚、受阻账号与其他账号分别领取、在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[历史 v5 升级](integration/test_v6_schema_and_migration.py)与[Schema v7 索引及迁移回退](integration/test_schema_v7_and_migration.py)。
 - **协议与恢复**。在同级引擎仓构建 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，将 `BAIDU_FIXTURE_ENGINE_EXE` 指向生成的测试 EXE。运行 [P2](integration/test_baidu_real_engine_p2.py) 和 [P3](recovery/test_baidu_upload_recovery_p3.py) 可验证扫码、名额、分片接管、源变更、冲突、0 字节、秒传及失联查验。真实 Windows 进程连接的是本机模拟服务。
 - **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof or invalid_baidu_validation" -q -rs` 验证默认租期接管、API 句柄边界、核验与浏览失效后同 UID 重登及原任务恢复。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[网盘与批次](e2e/test_dashboard_baidu.py)使用隔离库验证扫码往返、账号提示与刷新放缓、断线、超时、定向重提和同端口切换部署。
 - **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。[P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py)覆盖打包输入、能力、A/B 隔离及合成 v5 副本升级回退。双引擎用例还需 `BUE_RELEASE_ENGINE_DIR` 指向含正式 B 站 EXE 和对应能力文件的目录。测试只锁临时副本，加载当前源码，覆盖两端交替占用、补起、解锁和仅 API 在线时的复查。

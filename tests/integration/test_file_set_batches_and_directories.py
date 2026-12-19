@@ -313,8 +313,6 @@ def test_file_set_bulk_failure_rolls_back_whole_submission(mixed_submission, poi
     with database.read() as conn:
         for table in (
             db.works,
-            db.assets,
-            db.unit_assets,
             db.ledgers,
             db.directory_ledgers,
             db.tasks,
@@ -323,7 +321,6 @@ def test_file_set_bulk_failure_rolls_back_whole_submission(mixed_submission, poi
             db.submission_batches,
             db.batch_members,
             db.events,
-            db.outbox,
             db.idempotency,
         ):
             assert conn.execute(select(table.c.id)).first() is None, table.name

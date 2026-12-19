@@ -91,24 +91,33 @@ def directory_info(directory, relative, *, fixed_root=False):
     return directory_info_at(root_path(directory, fixed_root=fixed_root), relative)
 
 
-def directory_info_at(root: Path, relative):
+def directory_info_at(root: Path, relative, *, verified_dirs: set[Path] | None = None):
     """在本次已解析的素材根下检查目录，逐项复核路径链和可读性。"""
     rel = relative_path(relative)
-    reject_reparse_chain(root, rel)
+    reject_reparse_chain(root, rel, verified_dirs=verified_dirs)
     candidate = root / rel
     try:
         resolved = candidate.resolve(strict=True)
         if not resolved.is_relative_to(root) or not resolved.is_dir():
             raise OSError()
+        if verified_dirs is not None and Path(lexical_root(str(resolved))) != Path(
+            lexical_root(str(candidate))
+        ):
+            # 路径解析与预期不一致时（例如并发替换为根内联接），立即绕过缓存完整复查路径链。
+            reject_reparse_chain(root, rel)
         # 核验目录可读性（不读取任何文件内容）
         with os.scandir(candidate):
             pass
+    except Problem:
+        raise
     except (OSError, RuntimeError) as exc:
         raise Problem(
             "invalid_path",
             "目录不存在、不可读、不是文件夹或已越出作品目录",
             details={"relative_path": rel},
         ) from exc
+    if verified_dirs is not None:
+        verified_dirs.add(candidate)
     return {"relative_path": rel}
 
 
@@ -137,18 +146,26 @@ def is_reparse_point(path: Path) -> bool:
     return _is_reparse(_entry_info(path))
 
 
-def reject_reparse_chain(root: Path, rel: str) -> os.stat_result | None:
+def reject_reparse_chain(
+    root: Path, rel: str, *, verified_dirs: set[Path] | None = None
+) -> os.stat_result | None:
     """逐段拒绝链接和重解析点，返回末段已读取的属性。"""
     current = root
-    info = _entry_info(current)
-    if _is_reparse(info):
-        raise Problem(
-            "unsupported_reparse_point",
-            "源根目录不能是符号链接或目录联接",
-            details={"relative_path": rel},
-        )
-    for segment in rel.split("/"):
+    if verified_dirs is None or current not in verified_dirs:
+        info = _entry_info(current)
+        if _is_reparse(info):
+            raise Problem(
+                "unsupported_reparse_point",
+                "源根目录不能是符号链接或目录联接",
+                details={"relative_path": rel},
+            )
+        if verified_dirs is not None and info is not None and stat.S_ISDIR(info.st_mode):
+            verified_dirs.add(current)
+    segments = rel.split("/")
+    for segment in segments[:-1]:
         current = current / segment
+        if verified_dirs is not None and current in verified_dirs:
+            continue
         info = _entry_info(current)
         if _is_reparse(info):
             raise Problem(
@@ -156,13 +173,31 @@ def reject_reparse_chain(root: Path, rel: str) -> os.stat_result | None:
                 "文件集默认不跟随符号链接、目录联接或重解析点",
                 details={"relative_path": rel, "segment": segment},
             )
+        if verified_dirs is not None and info is not None and stat.S_ISDIR(info.st_mode):
+            verified_dirs.add(current)
+    leaf = segments[-1]
+    current = current / leaf
+    info = _entry_info(current)
+    if _is_reparse(info):
+        raise Problem(
+            "unsupported_reparse_point",
+            "文件集默认不跟随符号链接、目录联接或重解析点",
+            details={"relative_path": rel, "segment": leaf},
+        )
     return info
 
 
 @contextmanager
-def _open_asset_at(root: Path, relative, *, text=False, reject_reparse=False):
+def _open_asset_at(
+    root: Path,
+    relative,
+    *,
+    text=False,
+    reject_reparse=False,
+    verified_dirs: set[Path] | None = None,
+):
     rel = relative_path(relative)
-    entry = reject_reparse_chain(root, rel) if reject_reparse else None
+    entry = reject_reparse_chain(root, rel, verified_dirs=verified_dirs) if reject_reparse else None
     candidate = root / rel
     handle = None
     try:
@@ -193,6 +228,17 @@ def _open_asset_at(root: Path, relative, *, text=False, reject_reparse=False):
             final = candidate.resolve(strict=True)
         if not final.is_relative_to(root):
             raise OSError()
+        if (
+            reject_reparse
+            and verified_dirs is not None
+            and final != Path(lexical_root(str(candidate)))
+        ):
+            # 实际打开句柄的最终路径与预期不一致（例如中间目录被替换为根内联接），绕过缓存复查整条链。
+            reject_reparse_chain(root, rel)
+    except Problem:
+        if handle:
+            handle.close()
+        raise
     except (OSError, RuntimeError) as exc:
         if handle:
             handle.close()
@@ -214,9 +260,13 @@ def open_asset(directory, relative, *, text=False, fixed_root=False, reject_repa
         yield handle
 
 
-def asset_info_at(root: Path, relative, *, reject_reparse=True):
+def asset_info_at(
+    root: Path, relative, *, reject_reparse=True, verified_dirs: set[Path] | None = None
+):
     """只复用本次已解析的根路径，元信息取自实际打开且已核准的文件。"""
-    with _open_asset_at(root, relative, reject_reparse=reject_reparse) as (_, rel, info):
+    with _open_asset_at(
+        root, relative, reject_reparse=reject_reparse, verified_dirs=verified_dirs
+    ) as (_, rel, info):
         return {"relative_path": rel, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
 
 

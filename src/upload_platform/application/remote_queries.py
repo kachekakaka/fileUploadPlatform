@@ -4,6 +4,7 @@ from pathlib import Path
 import time
 import threading
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from sqlalchemy import insert, select, update
 
@@ -21,19 +22,18 @@ from upload_platform.infrastructure.windows import (
 )
 
 
+_UNSET = object()
+
+
 class RemoteQueries:
     def __init__(self, service):
         self.service, self.database = service, service.database
         self.lock = threading.RLock()
-        self._owner_locks: dict[str, threading.RLock] = {}
+        self._owner_locks: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
 
     def _owner_lock(self, key: str) -> threading.RLock:
         with self.lock:
-            lock = self._owner_locks.get(key)
-            if lock is None:
-                lock = threading.RLock()
-                self._owner_locks[key] = lock
-            return lock
+            return self._owner_locks.setdefault(key, threading.RLock())
 
     @staticmethod
     def _check_baidu_account_queryable(conn, account: dict, expected_uid: str | None) -> None:
@@ -70,36 +70,54 @@ class RemoteQueries:
                 "credential_unverified", "百度账号凭据尚未核实，请等待核验或重新扫码", 409
             )
 
-    def prepare(self, task_id):
-        with self.database.read() as conn:
-            task = db.get(conn, db.tasks, task_id)
-            platform = task["snapshot"]["target"]["platform"]
+    def prepare(self, task_id, *, conn=None, task=None, attempt=None, receipt=_UNSET):
+        def load(active_conn):
+            row = task if task is not None else db.get(active_conn, db.tasks, task_id)
+            platform = row["snapshot"]["target"]["platform"]
             self.database.config.require_engine(platform)
             if platform == "baidu":
-                if task["status"] not in ("SUCCEEDED", "UNCERTAIN"):
+                if row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
                     raise Problem(
                         "query_not_applicable", "仅查询百度网盘已成功或结果不明的任务", 409
                     )
-                if not task["current_attempt_id"]:
+                if not row["current_attempt_id"]:
                     raise Problem("exit_unconfirmed", "任务尚未执行完成，无法远端查询", 409)
-                attempt = db.get(conn, db.attempts, task["current_attempt_id"])
-                if not attempt["exit_confirmed"]:
-                    raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
-                account = db.get(conn, db.accounts, task["account_id"])
-                self._check_baidu_account_queryable(
-                    conn, account, task["snapshot"]["target"].get("expected_uid")
+                att = (
+                    attempt
+                    if attempt is not None
+                    else db.get(active_conn, db.attempts, row["current_attempt_id"])
                 )
-            else:
-                if platform != "bilibili" or task["status"] not in (
-                    "SUCCEEDED",
-                    "UNCERTAIN",
-                ):
-                    raise Problem("query_not_applicable", "仅查询已受理或结果不明的远端任务", 409)
-                attempt = db.get(conn, db.attempts, task["current_attempt_id"])
-                if not attempt["exit_confirmed"]:
+                if not att["exit_confirmed"]:
                     raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
-                receipt = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
-                account = db.get(conn, db.accounts, task["account_id"])
+                account = db.get(active_conn, db.accounts, row["account_id"])
+                self._check_baidu_account_queryable(
+                    active_conn, account, row["snapshot"]["target"].get("expected_uid")
+                )
+                return row, platform, att, None, account
+            if platform != "bilibili" or row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
+                raise Problem("query_not_applicable", "仅查询已受理或结果不明的远端任务", 409)
+            att = (
+                attempt
+                if attempt is not None
+                else db.get(active_conn, db.attempts, row["current_attempt_id"])
+            )
+            if not att["exit_confirmed"]:
+                raise Problem("exit_unconfirmed", "需先确认旧执行进程树退出", 409)
+            rc = (
+                receipt
+                if receipt is not _UNSET
+                else db.one(
+                    active_conn, select(db.receipts).where(db.receipts.c.task_id == task_id)
+                )
+            )
+            account = db.get(active_conn, db.accounts, row["account_id"])
+            return row, platform, att, rc, account
+
+        if conn is not None:
+            task, platform, attempt, receipt, account = load(conn)
+        else:
+            with self.database.read() as read_conn:
+                task, platform, attempt, receipt, account = load(read_conn)
         if platform == "baidu":
             engine = self.database.config.baidu
             if engine is None:
@@ -157,24 +175,37 @@ class RemoteQueries:
             raise Problem("engine_incompatible", "本次执行的引擎版本不可用", 409)
         return task, account, engine, keys, evidence
 
-    def prepare_directory(self, operation_id):
-        with self.database.read() as conn:
-            op = db.get(conn, db.directory_operations, operation_id)
-            platform = op["snapshot"]["target"]["platform"]
+    def prepare_directory(self, operation_id, *, conn=None, op=None, attempt=None):
+        def load(active_conn):
+            row = (
+                op if op is not None else db.get(active_conn, db.directory_operations, operation_id)
+            )
+            platform = row["snapshot"]["target"]["platform"]
             self.database.config.require_engine(platform)
-            if platform != "baidu" or op["status"] not in ("SUCCEEDED", "UNCERTAIN"):
+            if platform != "baidu" or row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
                 raise Problem(
                     "query_not_applicable", "仅查询百度网盘已成功或结果不明的目录操作", 409
                 )
-            if not op["current_attempt_id"]:
+            if not row["current_attempt_id"]:
                 raise Problem("exit_unconfirmed", "目录操作尚未执行完成，无法远端查询", 409)
-            attempt = db.get(conn, db.directory_attempts, op["current_attempt_id"])
-            if not attempt["exit_confirmed"]:
-                raise Problem("exit_unconfirmed", "需先确认旧目录执行进程树退出", 409)
-            account = db.get(conn, db.accounts, op["account_id"])
-            self._check_baidu_account_queryable(
-                conn, account, op["snapshot"]["target"].get("expected_uid")
+            att = (
+                attempt
+                if attempt is not None
+                else db.get(active_conn, db.directory_attempts, row["current_attempt_id"])
             )
+            if not att["exit_confirmed"]:
+                raise Problem("exit_unconfirmed", "需先确认旧目录执行进程树退出", 409)
+            account = db.get(active_conn, db.accounts, row["account_id"])
+            self._check_baidu_account_queryable(
+                active_conn, account, row["snapshot"]["target"].get("expected_uid")
+            )
+            return row, account
+
+        if conn is not None:
+            op, account = load(conn)
+        else:
+            with self.database.read() as read_conn:
+                op, account = load(read_conn)
         engine = self.database.config.baidu
         if engine is None:
             raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)

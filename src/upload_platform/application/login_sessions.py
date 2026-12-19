@@ -228,12 +228,17 @@ class LoginSessions:
         self.stopping = threading.Event()
         self.owner = uid()
 
-    def _platform_login_status(self, platform: str) -> dict:
+    def _platform_login_status(self, platform: str, *, prefetched=None) -> dict:
         reason = None
         try:
-            capability = (
-                self.accounts.deployment(platform).capabilities().get("login_interaction", {})
-            )
+            if prefetched is not None and platform in prefetched:
+                self.database.config.require_engine(platform)
+                engine_caps, err = prefetched[platform]
+                if err is not None:
+                    return {"available": False, "reason": err}
+            else:
+                _, engine_caps = self.accounts.deployment_with_capabilities(platform)
+            capability = (engine_caps or {}).get("login_interaction", {})
             if platform == "bilibili":
                 ok = capability == {
                     "version": 1,
@@ -254,9 +259,10 @@ class LoginSessions:
             reason = exc.code
         return {"available": reason is None, "reason": reason}
 
-    def capabilities(self):
+    def capabilities(self, *, prefetched=None):
         by_platform = {
-            platform: self._platform_login_status(platform) for platform in ("bilibili", "baidu")
+            platform: self._platform_login_status(platform, prefetched=prefetched)
+            for platform in ("bilibili", "baidu")
         }
         available_platforms = [p for p, st in by_platform.items() if st["available"]]
         any_available = bool(available_platforms)
@@ -279,14 +285,21 @@ class LoginSessions:
             }
         }
 
-    def _operation(self, identifier):
-        operation = self.accounts.get(identifier)
+    @staticmethod
+    def _validate_session_row(operation):
         metadata = operation["execution"].get("login_session")
         if not metadata:
             raise Problem("login_session_not_found", "扫码会话不存在", 404)
         if metadata.get("version") != 1:
             raise Problem("login_version_incompatible", "扫码会话版本不兼容", 409)
         return operation
+
+    def _operation_row(self, conn, identifier):
+        """只读维护主行并校验会话版本，跳过视图不需要的 waiting_reason 多表查询。"""
+        return self._validate_session_row(db.get(conn, db.account_maintenance, identifier))
+
+    def _operation(self, identifier):
+        return self._validate_session_row(self.accounts.get(identifier))
 
     def _set(self, identifier, generation=None, **values):
         with self.database.transaction() as conn:
@@ -306,8 +319,8 @@ class LoginSessions:
                 )
             )
 
-    def view(self, identifier):
-        operation = self._operation(identifier)
+    def _build_view(self, operation, account_summary=None):
+        identifier = operation["id"]
         meta = operation["execution"]["login_session"]
         phase, outcome = meta["phase"], meta["outcome"]
         challenge = None
@@ -324,15 +337,6 @@ class LoginSessions:
                     deadline_at=utc(image[2]),
                     image_path=f"/api/v1/account-login-sessions/{identifier}/qr?challenge_id={image[0]}",
                 )
-        account = None
-        if operation["account_id"] and outcome is not None:
-            with self.database.read() as conn:
-                item = db.get(conn, db.accounts, operation["account_id"])
-                blocks = db.many(
-                    conn,
-                    select(db.account_blocks).where(db.account_blocks.c.account_id == item["id"]),
-                )
-                account = summary(item, blocks)
         return LoginView(
             session_id=identifier,
             operation_id=identifier,
@@ -349,11 +353,25 @@ class LoginSessions:
             can_resume=phase == "recovering",
             can_retry=outcome in ("failed", "expired", "cancelled"),
             challenge=challenge,
-            account_summary=account,
+            account_summary=account_summary,
             error=LoginError(code=meta["error"], message="登录未完成，请根据会话状态恢复或重试")
             if meta.get("error")
             else None,
         ).model_dump()
+
+    def view(self, identifier):
+        with self.database.read() as conn:
+            operation = self._operation_row(conn, identifier)
+            meta = operation["execution"]["login_session"]
+            account = None
+            if operation["account_id"] and meta["outcome"] is not None:
+                item = db.get(conn, db.accounts, operation["account_id"])
+                blocks = db.many(
+                    conn,
+                    select(db.account_blocks).where(db.account_blocks.c.account_id == item["id"]),
+                )
+                account = summary(item, blocks)
+        return self._build_view(operation, account)
 
     def listing(self, active=True, account_id=None):
         with self.database.read() as conn:
@@ -373,8 +391,36 @@ class LoginSessions:
             rows = db.many(
                 conn, query.order_by(db.account_maintenance.c.created_at.desc()).limit(100)
             )
-        identifiers = [r["id"] for r in rows]
-        return {"items": [self.view(i) for i in identifiers]}
+            account_ids = [
+                r["account_id"]
+                for r in rows
+                if r["account_id"] and r["execution"]["login_session"]["outcome"] is not None
+            ]
+            summaries = {}
+            if account_ids:
+                accounts_by_id = {
+                    a["id"]: a
+                    for a in db.many_in(conn, select(db.accounts), db.accounts.c.id, account_ids)
+                }
+                blocks_by_id: dict[str, list[dict]] = {}
+                for blk in db.many_in(
+                    conn, select(db.account_blocks), db.account_blocks.c.account_id, account_ids
+                ):
+                    blocks_by_id.setdefault(blk["account_id"], []).append(blk)
+                for aid, acct in accounts_by_id.items():
+                    summaries[aid] = summary(acct, blocks_by_id.get(aid, []))
+        return {
+            "items": [
+                self._build_view(
+                    row,
+                    summaries.get(row["account_id"])
+                    if row["account_id"]
+                    and row["execution"]["login_session"]["outcome"] is not None
+                    else None,
+                )
+                for row in rows
+            ]
+        }
 
     def create(self, key, body):
         platform = body.platform
@@ -401,12 +447,13 @@ class LoginSessions:
         return status, self.view(receipt["session_id"])
 
     def image(self, identifier, challenge_id):
-        view = self.view(identifier)
+        with self.database.read() as conn:
+            operation = self._operation_row(conn, identifier)
+        view = self._build_view(operation)
         with self.lock:
             image = self.images.get(identifier)
             if image and view["challenge"] and image[0] == challenge_id:
                 return image[1]
-        operation = self._operation(identifier)
         old = operation["execution"]["login_session"].get("challenge_id")
         raise Problem(
             "login_challenge_expired" if old else "login_qr_not_ready",

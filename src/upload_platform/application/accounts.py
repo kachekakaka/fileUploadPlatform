@@ -197,21 +197,22 @@ class Accounts:
             except (OSError, pywintypes.error, Problem):
                 pass  # Keep the persisted pause; an unreadable identity is never exit proof.
 
-    def deployment(self, platform: str = "bilibili"):
+    def deployment_with_capabilities(self, platform: str = "bilibili"):
         self.database.config.require_engine(platform)
         if platform == "bilibili":
             engine = self.database.config.bilibili
             if engine is None:
                 raise Problem("engine_not_configured", "尚未配置 Bilibili 引擎", 409)
-            engine.capabilities()
-            return engine
+            return engine, engine.capabilities()
         if platform == "baidu":
             engine = self.database.config.baidu
             if engine is None:
                 raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
-            engine.capabilities()
-            return engine
+            return engine, engine.capabilities()
         raise Problem("unsupported_platform", f"不支持平台维护操作: {platform}", 409)
+
+    def deployment(self, platform: str = "bilibili"):
+        return self.deployment_with_capabilities(platform)[0]
 
     def run_automatic_once(self, pool=None):
         import pywintypes

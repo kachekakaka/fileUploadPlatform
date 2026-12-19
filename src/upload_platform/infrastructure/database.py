@@ -632,6 +632,16 @@ run_directory_operations = table(
 )
 
 
+IN_CHUNK_SIZE = 900
+
+
+def chunks(values, size=IN_CHUNK_SIZE):
+    """按 SQLite 绑定变量安全上限切分序列，留足同查询固定参数余量。"""
+    items = list(values)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def one(conn, statement):
     result = conn.execute(statement).mappings().first()
     return dict(result) if result is not None else None
@@ -639,6 +649,17 @@ def one(conn, statement):
 
 def many(conn, statement):
     return [dict(row) for row in conn.execute(statement).mappings()]
+
+
+def many_in(conn, statement, column, values, *, chunk_size=IN_CHUNK_SIZE):
+    """去重并分批执行 IN 查询，统一避免超出 SQLite 参数数量限制。"""
+    items = list(dict.fromkeys(values))
+    if not items:
+        return []
+    rows = []
+    for part in chunks(items, chunk_size):
+        rows.extend(many(conn, statement.where(column.in_(part))))
+    return rows
 
 
 def get(conn, relation, identifier):
@@ -659,15 +680,17 @@ def add_event(
     directory_operation_id=None,
     directory_attempt_id=None,
     at=None,
+    sequence=None,
 ):
-    sequence = (
-        conn.execute(
-            select(func.coalesce(func.max(events.c.sequence), 0)).where(
-                events.c.aggregate_id == aggregate_id
-            )
-        ).scalar_one()
-        + 1
-    )
+    if sequence is None:
+        sequence = (
+            conn.execute(
+                select(func.coalesce(func.max(events.c.sequence), 0)).where(
+                    events.c.aggregate_id == aggregate_id
+                )
+            ).scalar_one()
+            + 1
+        )
     event_id = uid()
     conn.execute(
         insert(events),

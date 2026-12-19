@@ -471,7 +471,8 @@ def execute_task(supervisor, original: dict) -> None:
             store.finish(original, "cancelled", proof="no_execution_intent")
             return
         fault("after_intent")
-        ident = identity("task", {**attempt, "execution": execution}, execution["operation_id"])
+        identity_attempt = {**attempt, "execution": execution}
+        ident = identity("task", identity_attempt, execution["operation_id"])
         command = [*deployment.command, "supervised-exec", "--identity-json", json.dumps(ident)]
         host = supervisor.launch_engine(original, execution, command)
         if host is None:
@@ -481,6 +482,7 @@ def execute_task(supervisor, original: dict) -> None:
             supervisor=supervisor,
             host=host,
             original=original,
+            identity_attempt=identity_attempt,
             owner_kind="task",
             ident=ident,
             execution=execution,
@@ -565,9 +567,8 @@ def execute_directory(supervisor, original: dict) -> None:
             store.finish_directory(original, "cancelled", proof="no_execution_intent")
             return
         fault("after_intent")
-        ident = identity(
-            "directory_operation", {**attempt, "execution": execution}, execution["operation_id"]
-        )
+        identity_attempt = {**attempt, "execution": execution}
+        ident = identity("directory_operation", identity_attempt, execution["operation_id"])
         command = [*deployment.command, "supervised-exec", "--identity-json", json.dumps(ident)]
         host = supervisor.launch_engine(original, execution, command)
         if host is None:
@@ -577,6 +578,7 @@ def execute_directory(supervisor, original: dict) -> None:
             supervisor=supervisor,
             host=host,
             original=original,
+            identity_attempt=identity_attempt,
             owner_kind="directory_operation",
             ident=ident,
             execution=execution,
@@ -608,6 +610,7 @@ def _supervise_baidu_loop(
     supervisor,
     host: JobHost,
     original: dict,
+    identity_attempt: dict,
     owner_kind: str,
     ident: dict,
     execution: dict,
@@ -619,6 +622,8 @@ def _supervise_baidu_loop(
     operation_id = execution["operation_id"]
 
     start = heartbeat = time.monotonic()
+    cancel_interval = min(0.5, config.poll_seconds * 2)
+    last_cancel_check = start - cancel_interval
     accept_sent = False
     permitted = False
     cancel_sent = False
@@ -627,34 +632,40 @@ def _supervise_baidu_loop(
     error = None
 
     while True:
-        if time.monotonic() - heartbeat >= config.heartbeat_seconds:
+        now_mono = time.monotonic()
+        if now_mono - heartbeat >= config.heartbeat_seconds:
             if is_dir:
                 store.heartbeat_directory(original)
             else:
                 store.heartbeat(original)
             heartbeat = time.monotonic()
 
-        attempt, owner_row = (
-            supervisor.current_directory(original) if is_dir else supervisor.current(original)
-        )
-        if owner_row["cancel_requested_at"] is not None and not cancel_sent and not in_finalize:
-            if not accept_sent:
-                # 尚未进入 accept 协议握手，直接关闭 stdin 并进入统一退出收尾，避免误发 cancel 破坏握手
-                if host.stdin:
+        can_cancel = not cancel_sent and not in_finalize and not (is_dir and permitted)
+        if can_cancel and now_mono - last_cancel_check >= cancel_interval:
+            last_cancel_check = now_mono
+            cancelled_at = (
+                supervisor.directory_cancel_requested_at(original["operation_id"])
+                if is_dir
+                else supervisor.cancel_requested_at(original["task_id"])
+            )
+            if cancelled_at is not None:
+                if not accept_sent:
+                    # 尚未进入 accept 协议握手，直接关闭 stdin 并进入统一退出收尾，避免误发 cancel 破坏握手
+                    if host.stdin:
+                        try:
+                            host.stdin.close()
+                        except OSError:
+                            pass
+                    cancel_sent = True
+                    break
+                elif not permitted or not is_dir:
                     try:
-                        host.stdin.close()
+                        host.send({"type": "cancel", "identity": ident})
                     except OSError:
                         pass
-                cancel_sent = True
-                break
-            elif not permitted or not is_dir:
-                try:
-                    host.send({"type": "cancel", "identity": ident})
-                except OSError:
-                    pass
-                cancel_sent = True
+                    cancel_sent = True
 
-        if not permitted and time.monotonic() - start > config.handshake_timeout:
+        if not permitted and now_mono - start > config.handshake_timeout:
             error = "engine_handshake_timeout"
             break
         if getattr(host, "protocol_overflow", False):
@@ -678,7 +689,7 @@ def _supervise_baidu_loop(
 
         try:
             message = BaiduMessage.model_validate_json(line)
-            verify_identity(message, owner_kind, attempt, operation_id)
+            verify_identity(message, owner_kind, identity_attempt, operation_id)
 
             if message.type == "hello":
                 if accept_sent:

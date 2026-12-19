@@ -351,11 +351,14 @@ def create_app(config=None, database=None, service=None):
     def register(body: Registration, request: Request):
         return response(service.registration(key(request), body))
 
+    def require_exists(relation, identifier):
+        with database.read() as conn:
+            if conn.scalar(select(relation.c.id).where(relation.c.id == identifier)) is None:
+                raise Problem("not_found", "资源不存在", 404)
+
     @app.get(prefix + "/works")
     def works(limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
-        page = service.listing(db.works, limit, cursor)
-        page["items"] = [service.work(item["id"]) for item in page["items"]]
-        return page
+        return service.work_page(limit, cursor)
 
     @app.get(prefix + "/works/{work_id}")
     def work(work_id: str):
@@ -371,7 +374,7 @@ def create_app(config=None, database=None, service=None):
 
     @app.get(prefix + "/works/{work_id}/tasks")
     def work_tasks(work_id: str, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
-        service.work(work_id)
+        require_exists(db.works, work_id)
         return service.listing(db.tasks, limit, cursor, work_id=work_id)
 
     @app.get(prefix + "/tasks", response_model=TaskPage)
@@ -396,26 +399,7 @@ def create_app(config=None, database=None, service=None):
         prefix + "/tasks/{task_id}", response_model=TaskDetail, response_model_exclude_unset=True
     )
     def task(task_id: str, request: Request):
-        data = service.task(task_id)
-        actions = service.available_actions(data)
-        if data.get("collection"):
-            retryable = data["collection"]["state"] in ("failed", "uncertain")
-            actions["collection/retry"] = {
-                "allowed": retryable,
-                "reason": None if retryable else "当前无需重试归集",
-            }
-            if retryable:
-                with database.read() as conn:
-                    sequence = collections.confirmation_sequence(conn, task_id)
-                if sequence is not None:
-                    actions["collection/retry"]["confirmation_sequence"] = sequence
-        query_reason = None
-        try:
-            remote_queries.prepare(task_id)
-        except Problem as exc:
-            query_reason = exc.message
-        actions["query"] = {"allowed": query_reason is None, "reason": query_reason}
-        return web.management_view(request, {**data, "available_actions": actions})
+        return web.management_view(request, service.task_detail(task_id, remote_queries))
 
     @app.post(prefix + "/tasks/{task_id}/query")
     def task_query(task_id: str, body: Empty, request: Request):
@@ -554,7 +538,7 @@ def create_app(config=None, database=None, service=None):
     ):
         page = service.listing(db.schedules, limit, cursor)
         if view == "summary":
-            page["items"] = [schedules.with_recent_run(row) for row in page["items"]]
+            page["items"] = schedules.with_recent_runs(page["items"])
         return page
 
     @app.get(prefix + "/schedules/{schedule_id}")
@@ -569,7 +553,7 @@ def create_app(config=None, database=None, service=None):
     def schedule_runs(
         schedule_id: str, limit: int = Query(50, ge=1, le=200), cursor: str | None = None
     ):
-        schedules.detail(schedule_id)
+        require_exists(db.schedules, schedule_id)
         return service.listing(db.runs, limit, cursor, schedule_id=schedule_id)
 
     @app.get(prefix + "/schedule-runs/{run_id}")
@@ -603,15 +587,9 @@ def create_app(config=None, database=None, service=None):
         response_model=DirectoryOperationDetail,
     )
     def directory_operation_detail(operation_id: str, request: Request):
-        data = service.directory_operation(operation_id)
-        actions = dict(data["available_actions"])
-        query_reason = None
-        try:
-            remote_queries.prepare_directory(operation_id)
-        except Problem as exc:
-            query_reason = exc.message
-        actions["query"] = {"allowed": query_reason is None, "reason": query_reason}
-        return web.management_view(request, {**data, "available_actions": actions})
+        return web.management_view(
+            request, service.directory_operation_detail(operation_id, remote_queries)
+        )
 
     @app.post(
         prefix + "/directory-operations/{operation_id}/query",

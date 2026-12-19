@@ -62,9 +62,7 @@ def attach(conn, tasks):
         return
     for row in named.values():
         row["collection"] = {"name": row["snapshot"]["collection_name"], "state": "awaiting_upload"}
-    for job in db.many(
-        conn, select(db.collection_jobs).where(db.collection_jobs.c.task_id.in_(named))
-    ):
+    for job in db.many_in(conn, select(db.collection_jobs), db.collection_jobs.c.task_id, named):
         named[job["task_id"]]["collection"] = summary(job)
 
 
@@ -74,9 +72,11 @@ def confirmation_sequence(conn, task_id):
     dispatch = func.max(events.sequence).filter(events.payload["add_sent"].as_boolean().is_(True))
     return conn.scalar(
         select(func.coalesce(dispatch, func.min(events.sequence)))
-        .join(db.collection_jobs, jobs.task_id == events.task_id)
+        .join(db.collection_jobs, jobs.task_id == events.aggregate_id)
         .where(
             jobs.task_id == task_id,
+            events.aggregate_id == task_id,
+            events.task_id == task_id,
             jobs.state.in_(["uncertain", "failed"]),
             jobs.owner.is_(None),
             jobs.add_sent.is_(True),

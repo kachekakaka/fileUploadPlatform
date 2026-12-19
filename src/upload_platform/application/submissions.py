@@ -294,20 +294,21 @@ class UnifiedSubmissions:
         from upload_platform.infrastructure import database as db
         from upload_platform.application.collections import attach
 
-        original = self.result(key)
-        ids = original["task_ids"]
-        dir_ids = original.get("directory_operation_ids")
         with self.service.database.read() as conn:
-            tasks = db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(ids))) if ids else []
+            record = self.service.receipt_record(conn, SCOPE, key)
+            if record is None:
+                raise Problem("submission_not_found", "没有找到该请求的受理回执", 404)
+            original = record["response"]
+            ids = original["task_ids"]
+            dir_ids = original.get("directory_operation_ids")
+            tasks = db.many_in(conn, select(db.tasks), db.tasks.c.id, ids) if ids else []
             if tasks:
                 attach(conn, tasks)
             by_id = {row["id"]: row for row in tasks}
             receipts = (
                 {
                     row["task_id"]: row["evidence"]
-                    for row in db.many(
-                        conn, select(db.receipts).where(db.receipts.c.task_id.in_(ids))
-                    )
+                    for row in db.many_in(conn, select(db.receipts), db.receipts.c.task_id, ids)
                 }
                 if ids
                 else {}
@@ -315,11 +316,11 @@ class UnifiedSubmissions:
             dir_by_id = (
                 {
                     row["id"]: row
-                    for row in db.many(
+                    for row in db.many_in(
                         conn,
-                        select(db.directory_operations).where(
-                            db.directory_operations.c.id.in_(dir_ids)
-                        ),
+                        select(db.directory_operations),
+                        db.directory_operations.c.id,
+                        dir_ids,
                     )
                 }
                 if dir_ids

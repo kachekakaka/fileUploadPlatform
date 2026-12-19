@@ -59,16 +59,19 @@ def execute(supervisor, original):
             store.finish(original, "cancelled", proof="no_execution_intent")
             return
         fault("after_intent")
+        identity_attempt = {**attempt, "execution": execution}
         command = [
             *deployment.command,
             "upload",
             "--identity-json",
-            json.dumps(identity({**attempt, "execution": execution})),
+            json.dumps(identity(identity_attempt)),
         ]
         host = supervisor.launch_engine(original, execution, command)
         if host is None:
             return
         start = heartbeat = time.monotonic()
+        cancel_interval = min(0.5, config.poll_seconds * 2)
+        last_cancel_check = start - cancel_interval
         handed_off = False
         sent = threading.Event()
         send_failed = threading.Event()
@@ -84,15 +87,17 @@ def execute(supervisor, original):
                 sent.set()
 
         while True:
-            if time.monotonic() - heartbeat >= config.heartbeat_seconds:
+            now_mono = time.monotonic()
+            if now_mono - heartbeat >= config.heartbeat_seconds:
                 store.heartbeat(original)
                 heartbeat = time.monotonic()
-            attempt, task = supervisor.current(original)
-            if not handed_off and task["cancel_requested_at"] is not None:
-                host.stdin.close()
-                host.stdin = None
-                break
-            if not handed_off and time.monotonic() - start > config.handshake_timeout:
+            if not handed_off and now_mono - last_cancel_check >= cancel_interval:
+                last_cancel_check = now_mono
+                if supervisor.cancel_requested_at(original["task_id"]) is not None:
+                    host.stdin.close()
+                    host.stdin = None
+                    break
+            if not handed_off and now_mono - start > config.handshake_timeout:
                 error = "engine_handshake_timeout"
                 break
             if send_failed.is_set():
@@ -116,7 +121,7 @@ def execute(supervisor, original):
                 output_closed = True
                 continue
             message = Message.model_validate_json(line)
-            verify_identity(message, attempt)
+            verify_identity(message, identity_attempt)
             if message.type == "hello":
                 if handed_off:
                     raise Problem("invalid_handshake", "交接后出现重复握手", 409)

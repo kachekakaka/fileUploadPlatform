@@ -40,7 +40,9 @@ def _reject_directories(directory_item: dict, config: object, *, capabilities=No
     )
 
 
-def _describe_fake(config: object, login_capabilities: dict, available: int) -> dict:
+def _describe_fake(
+    config: object, login_capabilities: dict, available: int, *, prefetched_caps=None
+) -> dict:
     return {
         "id": "fake",
         "implemented": True,
@@ -72,23 +74,34 @@ def _validate_bilibili_item(item: dict, config: object, *, capabilities=None) ->
     validate_item(item, config.bilibili, capabilities=capabilities)
 
 
-def _describe_bilibili(config: object, login_capabilities: dict, available: int) -> dict:
+def _resolve_engine_capabilities(deployment, platform: str, prefetched_caps):
+    """单次请求内优先复用已读取的能力字典，否则现读；始终保持错误语义一致。"""
+    if prefetched_caps is not None and platform in prefetched_caps:
+        raw_caps, error = prefetched_caps[platform]
+        return (raw_caps or {}), error
+    if deployment is None:
+        return {}, "engine_not_configured"
+    try:
+        return deployment.capabilities(), None
+    except Problem as exc:
+        return {}, exc.code
+
+
+def _describe_bilibili(
+    config: object, login_capabilities: dict, available: int, *, prefetched_caps=None
+) -> dict:
     deployment = config.bilibili
     gui_login = login_capabilities["gui_login"]
     login = (gui_login.get("by_platform") or {}).get("bilibili", gui_login)
-    engine, error = {}, None
-    if deployment is None:
-        error = "engine_not_configured"
-    else:
-        try:
-            engine = deployment.capabilities()
-            if engine.get("upload_ready") is not True or not (
-                engine.get("verified_publish_modes")
-                or (deployment.allow_self_only and engine.get("supports_self_only") is True)
-            ):
-                error = "upload_not_open"
-        except Problem as exc:
-            error = exc.code
+    engine, error = _resolve_engine_capabilities(deployment, "bilibili", prefetched_caps)
+    if error is None and (
+        engine.get("upload_ready") is not True
+        or not (
+            engine.get("verified_publish_modes")
+            or (deployment.allow_self_only and engine.get("supports_self_only") is True)
+        )
+    ):
+        error = "upload_not_open"
     return {
         "id": "bilibili",
         "implemented": True,
@@ -163,20 +176,15 @@ def _validate_baidu_directory(directory_item: dict, config: object, *, capabilit
     )
 
 
-def _describe_baidu(config: object, login_capabilities: dict, available: int) -> dict:
+def _describe_baidu(
+    config: object, login_capabilities: dict, available: int, *, prefetched_caps=None
+) -> dict:
     deployment = getattr(config, "baidu", None)
     gui_login = login_capabilities.get("gui_login", {})
     baidu_login = (gui_login.get("by_platform") or {}).get("baidu")
-    engine, error = {}, None
-    if deployment is None:
-        error = "engine_not_configured"
-    else:
-        try:
-            engine = deployment.capabilities()
-            if engine.get("supervised_exec") is not True:
-                error = "execution_not_implemented"
-        except Problem as exc:
-            error = exc.code
+    engine, error = _resolve_engine_capabilities(deployment, "baidu", prefetched_caps)
+    if error is None and engine.get("supervised_exec") is not True:
+        error = "execution_not_implemented"
     login_available = bool(baidu_login and baidu_login.get("available")) if baidu_login else False
     login_reason = (
         baidu_login.get("reason")
@@ -259,11 +267,35 @@ def get_platform(platform_id: str) -> PlatformSpec:
     return spec
 
 
+def probe_engine_capabilities(config: object) -> dict[str, tuple[dict | None, str | None]]:
+    """单次请求内按平台只读一次 capabilities.json，不跨请求缓存。"""
+    result: dict[str, tuple[dict | None, str | None]] = {}
+    for platform in ("bilibili", "baidu"):
+        deployment = getattr(config, platform, None)
+        if deployment is None:
+            result[platform] = (None, "engine_not_configured")
+            continue
+        try:
+            result[platform] = (deployment.capabilities(), None)
+        except Problem as exc:
+            result[platform] = (None, exc.code)
+    return result
+
+
 def list_platform_descriptors(
-    config: object, login_capabilities: dict, available_accounts: dict[str, int]
+    config: object,
+    login_capabilities: dict,
+    available_accounts: dict[str, int],
+    *,
+    prefetched_caps: dict[str, tuple[dict | None, str | None]] | None = None,
 ) -> list[dict]:
     items = [
-        spec.describe(config, login_capabilities, available_accounts.get(spec.id, 0))
+        spec.describe(
+            config,
+            login_capabilities,
+            available_accounts.get(spec.id, 0),
+            prefetched_caps=prefetched_caps,
+        )
         for spec in REGISTRY.values()
     ]
     for entry in items:

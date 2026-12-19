@@ -6,6 +6,7 @@ import threading
 import time
 
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from upload_platform.application.service import Service
 from upload_platform.domain.core import Problem
@@ -86,6 +87,20 @@ class Supervisor:
         with self.store.database.read() as conn:
             return db.get(conn, db.directory_attempts, original["id"]), db.get(
                 conn, db.directory_operations, original["operation_id"]
+            )
+
+    def cancel_requested_at(self, task_id):
+        with self.store.database.read() as conn:
+            return conn.scalar(
+                select(db.tasks.c.cancel_requested_at).where(db.tasks.c.id == task_id)
+            )
+
+    def directory_cancel_requested_at(self, operation_id):
+        with self.store.database.read() as conn:
+            return conn.scalar(
+                select(db.directory_operations.c.cancel_requested_at).where(
+                    db.directory_operations.c.id == operation_id
+                )
             )
 
     def launch_engine(self, original, execution, command) -> JobHost | None:
@@ -203,18 +218,22 @@ class Supervisor:
             )
             host.send(request.model_dump())
             started, heartbeat = time.monotonic(), time.monotonic()
+            cancel_interval = min(0.5, self.config.poll_seconds * 2)
+            last_cancel_check = started - cancel_interval
             granted = False
             cancelled_at = None
             error = None
             while True:
-                elapsed = time.monotonic() - started
-                if time.monotonic() - heartbeat >= self.config.heartbeat_seconds:
+                now_mono = time.monotonic()
+                elapsed = now_mono - started
+                if now_mono - heartbeat >= self.config.heartbeat_seconds:
                     self.store.heartbeat(original)
                     heartbeat = time.monotonic()
-                attempt, task = self.current(original)
-                if task["cancel_requested_at"] and cancelled_at is None:
-                    host.send({**identity(original), "type": "cancel"})
-                    cancelled_at = time.monotonic()
+                if cancelled_at is None and now_mono - last_cancel_check >= cancel_interval:
+                    last_cancel_check = now_mono
+                    if self.cancel_requested_at(original["task_id"]) is not None:
+                        host.send({**identity(original), "type": "cancel"})
+                        cancelled_at = time.monotonic()
                 if (
                     (not granted and elapsed > self.config.handshake_timeout)
                     or elapsed > self.config.execution_timeout
@@ -454,13 +473,23 @@ class Worker:
         accounts.startup_validate()
         accounts.recover_observers()
 
+        base_wait = self.config.poll_seconds
+        max_schedule_wait = max(base_wait, min(1.0, base_wait * 4))
+        max_idle_wait = min(self.config.heartbeat_seconds, max_schedule_wait)
+
         def schedule_loop():
+            wait = base_wait
             while not self.stop.is_set():
+                dispatched = None
                 try:
-                    self.scheduler.tick()
+                    dispatched = self.scheduler.tick()
                 except Exception as exc:
                     logger.warning("scheduling deferred: %s", type(exc).__name__)
-                self.stop.wait(self.config.poll_seconds)
+                if dispatched:
+                    wait = base_wait
+                else:
+                    self.stop.wait(wait)
+                    wait = min(max_schedule_wait, wait * 2)
 
         scheduler_thread = threading.Thread(target=schedule_loop, daemon=True)
         scheduler_thread.start()
@@ -482,42 +511,62 @@ class Worker:
         maintenance_thread = threading.Thread(target=maintenance_loop, daemon=True)
         maintenance_thread.start()
         futures = set()
+        idle_wait = base_wait
         try:
             with ThreadPoolExecutor(max_workers=16, thread_name_prefix="upload-supervisor") as pool:
                 heartbeat = 0
                 while not self.stop.is_set():
                     futures = {f for f in futures if not f.done()}
+                    claimed_any = False
                     try:
                         if time.monotonic() - heartbeat >= self.config.heartbeat_seconds:
                             self.store.worker_heartbeat()
                             heartbeat = time.monotonic()
-                        if len(futures) < 16:
-                            recovery = self.store.recovery_claim()
+                        while not self.stop.is_set() and len(futures) < 16:
+                            futures = {f for f in futures if not f.done()}
+                            if len(futures) >= 16:
+                                break
+                            recovery = (
+                                self.store.recovery_claim(prechecked=True)
+                                if self.store.has_due_recovery()
+                                else None
+                            )
                             if recovery:
                                 futures.add(pool.submit(self.supervisor.recover, recovery))
-                            else:
-                                dir_recovery = self.store.recovery_claim_directory()
-                                if dir_recovery:
-                                    futures.add(
-                                        pool.submit(self.supervisor.recover_directory, dir_recovery)
-                                    )
-                                else:
-                                    dir_attempt = self.store.claim_directory()
-                                    if dir_attempt:
-                                        futures.add(
-                                            pool.submit(
-                                                self.supervisor.execute_directory, dir_attempt
-                                            )
-                                        )
-                                    else:
-                                        attempt = self.store.claim()
-                                        if attempt:
-                                            futures.add(
-                                                pool.submit(self.supervisor.execute, attempt)
-                                            )
+                                claimed_any = True
+                                continue
+                            dir_recovery = (
+                                self.store.recovery_claim_directory(prechecked=True)
+                                if self.store.has_due_recovery(directory=True)
+                                else None
+                            )
+                            if dir_recovery:
+                                futures.add(
+                                    pool.submit(self.supervisor.recover_directory, dir_recovery)
+                                )
+                                claimed_any = True
+                                continue
+                            dir_attempt = self.store.claim_directory()
+                            if dir_attempt:
+                                futures.add(
+                                    pool.submit(self.supervisor.execute_directory, dir_attempt)
+                                )
+                                claimed_any = True
+                                continue
+                            attempt = self.store.claim()
+                            if attempt:
+                                futures.add(pool.submit(self.supervisor.execute, attempt))
+                                claimed_any = True
+                                continue
+                            break
                     except Exception as exc:
                         logger.warning("worker deferred: %s", type(exc).__name__)
-                    self.stop.wait(self.config.poll_seconds)
+                    if claimed_any or futures:
+                        idle_wait = base_wait
+                        self.stop.wait(base_wait)
+                    else:
+                        self.stop.wait(idle_wait)
+                        idle_wait = min(max_idle_wait, idle_wait * 2)
         finally:
             self.stop.set()
             scheduler_thread.join(timeout=self.config.lease_seconds)

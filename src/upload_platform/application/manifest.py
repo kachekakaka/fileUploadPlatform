@@ -106,6 +106,7 @@ def validate_manifest(
         for entry in unit["files"]
     }
     assets = {}
+    verified_dirs: set[Path] = set()
     if progress:
         total = (
             sum(map(len, manifest["assets"].values())) if not selection else len(file_set_asset_ids)
@@ -117,7 +118,7 @@ def validate_manifest(
             if selection and item["id"] not in file_set_asset_ids:
                 continue
             if role == "files" or item["id"] in file_set_asset_ids:
-                info = asset_info_at(root, item["path"])
+                info = asset_info_at(root, item["path"], verified_dirs=verified_dirs)
             else:
                 info = asset_info(root, item["path"], fixed_root=fixed_root)
             assets[item["id"]] = {**item, "role": role, **info}
@@ -131,7 +132,14 @@ def validate_manifest(
     for unit in manifest["upload_units"]:
         if unit["mode"] == "file_set":
             checked_dirs = _expand_file_set_unit(
-                root, assets, unit, expanded, expanded_directories, checked_dirs, progress
+                root,
+                assets,
+                unit,
+                expanded,
+                expanded_directories,
+                checked_dirs,
+                progress,
+                verified_dirs,
             )
             continue
         sets = [[v] for v in unit["videos"]] if unit["mode"] == "independent" else [unit["videos"]]
@@ -211,7 +219,14 @@ def validate_manifest(
 
 
 def _expand_file_set_unit(
-    root: Path, assets, unit, expanded, expanded_directories, checked_dirs, progress
+    root: Path,
+    assets,
+    unit,
+    expanded,
+    expanded_directories,
+    checked_dirs,
+    progress,
+    verified_dirs: set[Path] | None = None,
 ):
     # 拒绝同一 file_set 单元内重复引用同一本机源文件（例如既选父目录又选子文件）
     seen_sources = set()
@@ -230,7 +245,7 @@ def _expand_file_set_unit(
     if progress and unit["directories"] and not checked_dirs:
         progress("directories", done=0)
     for directory in unit["directories"]:
-        directory_info_at(root, directory["relative_path"])
+        directory_info_at(root, directory["relative_path"], verified_dirs=verified_dirs)
         if progress:
             checked_dirs += 1
             progress("directories", done=checked_dirs)

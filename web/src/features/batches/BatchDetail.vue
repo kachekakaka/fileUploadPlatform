@@ -1,15 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, batchProgress, manage } from '../../api/client'
 import type { BatchProgress, ProgressDirectory as DirectoryOperation } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
 import { embedPrefix } from '../../embed/context'
 import { date, dirResultSource, message, shortId, state } from '../../shared/display'
+import Pager from '../../shared/Pager.vue'
 import Status from '../../shared/Status.vue'
 import { waitingReason } from '../accounts/accountState'
 
-const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
+type StatusFilter = 'all' | 'active' | 'abnormal' | 'succeeded'
+const PAGE_SIZE = 100
+const ACTIVE_STATES = new Set([
+  'WAITING_DEPENDENCY', 'QUEUED', 'CLAIMED', 'VALIDATING', 'RUNNING', 'RETRY_WAIT', 'RECOVERY_PENDING',
+])
+const ABNORMAL_STATES = new Set(['FAILED', 'UNCERTAIN', 'CANCELLED', 'EXPIRED', 'BLOCKED'])
+const TERMINAL_STATES = new Set(['SUCCEEDED', ...ABNORMAL_STATES])
 const route = useRoute()
 const id = String(route.params.id)
 const batch = ref<BatchProgress>()
@@ -29,10 +36,83 @@ const resolvingDirId = ref<string | null>(null)
 const resolveConclusion = ref<'succeeded' | 'failed' | 'uncertain'>('succeeded')
 const resolveReason = ref('')
 const resolveEvidence = ref('')
+const statusFilter = ref<StatusFilter>('all')
+const dirPage = ref(1)
+const taskPage = ref(1)
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let alive = true
 let issued = 0
 const actionKeys = new Map<string, string>()
+
+function matchesStatusFilter(status: string, filter: StatusFilter) {
+  if (filter === 'all') return true
+  if (filter === 'active') return ACTIVE_STATES.has(status)
+  if (filter === 'abnormal') return ABNORMAL_STATES.has(status)
+  return status === 'SUCCEEDED'
+}
+
+const filterOptions = computed(() => {
+  const dirs = batch.value?.directory_operations ?? []
+  const tasks = batch.value?.tasks ?? []
+  const all = dirs.length + tasks.length
+  let activeCount = 0
+  let abnormalCount = 0
+  let succeededCount = 0
+  for (const row of dirs) {
+    if (ACTIVE_STATES.has(row.status)) activeCount += 1
+    else if (ABNORMAL_STATES.has(row.status)) abnormalCount += 1
+    else if (row.status === 'SUCCEEDED') succeededCount += 1
+  }
+  for (const row of tasks) {
+    if (ACTIVE_STATES.has(row.status)) activeCount += 1
+    else if (ABNORMAL_STATES.has(row.status)) abnormalCount += 1
+    else if (row.status === 'SUCCEEDED') succeededCount += 1
+  }
+  return [
+    { key: 'all' as const, label: '全部', count: all },
+    { key: 'active' as const, label: '进行中', count: activeCount },
+    { key: 'abnormal' as const, label: '异常', count: abnormalCount },
+    { key: 'succeeded' as const, label: '已成功', count: succeededCount },
+  ]
+})
+
+const filteredDirs = computed(() =>
+  (batch.value?.directory_operations ?? []).filter(op => matchesStatusFilter(op.status, statusFilter.value)),
+)
+const filteredTasks = computed(() =>
+  (batch.value?.tasks ?? []).filter(task => matchesStatusFilter(task.status, statusFilter.value)),
+)
+const pagedDirs = computed(() => {
+  const start = (dirPage.value - 1) * PAGE_SIZE
+  return filteredDirs.value.slice(start, start + PAGE_SIZE)
+})
+const pagedTasks = computed(() => {
+  const start = (taskPage.value - 1) * PAGE_SIZE
+  return filteredTasks.value.slice(start, start + PAGE_SIZE)
+})
+
+function setStatusFilter(next: StatusFilter) {
+  if (statusFilter.value === next) return
+  statusFilter.value = next
+  dirPage.value = 1
+  taskPage.value = 1
+  resolvingDirId.value = null
+}
+
+watch(
+  () => filteredDirs.value.length,
+  length => {
+    const maxPage = Math.max(1, Math.ceil(length / PAGE_SIZE))
+    if (dirPage.value > maxPage) dirPage.value = maxPage
+  },
+)
+watch(
+  () => filteredTasks.value.length,
+  length => {
+    const maxPage = Math.max(1, Math.ceil(length / PAGE_SIZE))
+    if (taskPage.value > maxPage) taskPage.value = maxPage
+  },
+)
 
 const hasActiveOwned = computed(() => {
   if (!batch.value) return false
@@ -345,17 +425,36 @@ onUnmounted(() => {
           <span v-if="!countsEntries.length" class="muted">—</span>
         </dd>
       </dl>
+      <div class="row" role="group" aria-label="状态筛选" style="margin-top: 12px">
+        <span class="muted">状态筛选：</span>
+        <ElButton
+          v-for="opt in filterOptions"
+          :key="opt.key"
+          size="small"
+          :type="statusFilter === opt.key ? 'primary' : 'default'"
+          :aria-pressed="statusFilter === opt.key"
+          @click="setStatusFilter(opt.key)"
+        >
+          {{ opt.label }}（{{ opt.count }}）
+        </ElButton>
+      </div>
     </section>
 
     <section v-if="batch.directory_operations.length" class="panel">
-      <h2>远端目录操作（{{ batch.directory_operations.length }}）</h2>
-      <div class="table-scroll">
+      <h2>
+        远端目录操作（{{
+          statusFilter === 'all'
+            ? batch.directory_operations.length
+            : `${filteredDirs.length} / ${batch.directory_operations.length}`
+        }}）
+      </h2>
+      <div v-if="filteredDirs.length" class="table-scroll">
         <table>
           <thead>
             <tr><th>目标网盘目录</th><th>归属</th><th>状态</th><th>来源 / fs_id</th><th>最新只读观察</th><th>操作</th></tr>
           </thead>
           <tbody>
-            <template v-for="op in batch.directory_operations" :key="op.id">
+            <template v-for="op in pagedDirs" :key="op.id">
               <tr>
                 <td>
                   <code>{{ op.remote_path }}</code>
@@ -448,15 +547,28 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
+      <div v-else class="empty">当前筛选条件下无匹配的目录操作</div>
+      <Pager
+        v-model:page="dirPage"
+        :total="filteredDirs.length"
+        :page-size="PAGE_SIZE"
+        label="批次目录分页"
+      />
     </section>
 
     <section class="panel">
-      <h2>文件上传任务（{{ batch.tasks.length }}）</h2>
-      <div v-if="batch.tasks.length" class="table-scroll">
+      <h2>
+        文件上传任务（{{
+          statusFilter === 'all'
+            ? batch.tasks.length
+            : `${filteredTasks.length} / ${batch.tasks.length}`
+        }}）
+      </h2>
+      <div v-if="filteredTasks.length" class="table-scroll">
         <table>
           <thead><tr><th>目标网盘文件</th><th>归属</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
           <tbody>
-            <tr v-for="task in batch.tasks" :key="task.id">
+            <tr v-for="task in pagedTasks" :key="task.id">
               <td>
                 <RouterLink :to="detailPath('tasks', task.id)">
                   {{ task.remote_path || task.title || shortId(task.id) }}
@@ -482,7 +594,14 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
-      <div v-else class="empty">本批次仅包含目录操作，无文件上传任务</div>
+      <div v-else-if="!batch.tasks.length" class="empty">本批次仅包含目录操作，无文件上传任务</div>
+      <div v-else class="empty">当前筛选条件下无匹配的文件任务</div>
+      <Pager
+        v-model:page="taskPage"
+        :total="filteredTasks.length"
+        :page-size="PAGE_SIZE"
+        label="批次文件分页"
+      />
     </section>
   </template>
 </template>

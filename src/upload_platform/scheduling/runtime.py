@@ -3,7 +3,7 @@ import threading
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import select, insert, update, or_
+from sqlalchemy import case, func, insert, literal_column, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from upload_platform.application.contracts import ScheduleRequest, Submission
@@ -58,7 +58,7 @@ class ScheduleService:
                     id=uid(), schedule_id=identifier, version=1, config=config
                 )
             )
-            db.add_event(conn, identifier, "schedule.created", {"version": 1}, at=at)
+            db.add_event(conn, identifier, "schedule.created", {"version": 1}, at=at, sequence=1)
             return values
 
         return self.service.mutate("POST:/schedules", key, request, prepare, action, 201)
@@ -172,25 +172,121 @@ class ScheduleService:
             )
         return summary
 
-    def with_recent_run(self, schedule):
+    def with_recent_runs(self, schedules):
+        if not schedules:
+            return []
+        schedule_ids = [s["id"] for s in schedules]
+        r = db.runs.c
         with self.database.read() as conn:
-            run = db.one(
-                conn,
-                select(db.runs)
-                .where(db.runs.c.schedule_id == schedule["id"])
-                .order_by(db.runs.c.planned_at.desc())
-                .limit(1),
-            )
-        if not run:
-            return {**schedule, "recent_run": None}
-        detail = self.run_detail(run["id"])
-        return {
-            **schedule,
-            "recent_run": {
-                **{field: run[field] for field in ("id", "planned_at", "status")},
-                **detail["summary"],
-            },
-        }
+            latest_by_schedule = {}
+            for part in db.chunks(schedule_ids):
+                ranked = (
+                    select(
+                        r.id,
+                        r.schedule_id,
+                        r.planned_at,
+                        r.status,
+                        r.error,
+                        func.coalesce(func.json_array_length(r.candidates), 0).label("discovered"),
+                        func.row_number()
+                        .over(
+                            partition_by=r.schedule_id,
+                            order_by=(
+                                r.planned_at.desc(),
+                                literal_column("schedule_runs.rowid").desc(),
+                            ),
+                        )
+                        .label("rn"),
+                    )
+                    .where(r.schedule_id.in_(part))
+                    .subquery()
+                )
+                for row in db.many(conn, select(ranked).where(ranked.c.rn == 1)):
+                    latest_by_schedule[row["schedule_id"]] = row
+            run_ids = [row["id"] for row in latest_by_schedule.values()]
+            work_counts = {}
+            task_counts = {}
+            dir_counts = {}
+            if run_ids:
+                rw = db.run_works.c
+                rt = db.run_tasks.c
+                rd = db.run_directory_operations.c
+                for part in db.chunks(run_ids):
+                    for row in db.many(
+                        conn,
+                        select(
+                            rw.run_id,
+                            func.coalesce(
+                                func.sum(case((rw.status.like("SKIPPED%"), 1), else_=0)), 0
+                            ).label("skipped"),
+                            func.coalesce(
+                                func.sum(case((rw.status == "ERROR", 1), else_=0)), 0
+                            ).label("failed"),
+                        )
+                        .where(rw.run_id.in_(part))
+                        .group_by(rw.run_id),
+                    ):
+                        work_counts[row["run_id"]] = row
+                    for row in db.many(
+                        conn,
+                        select(
+                            rt.run_id,
+                            func.coalesce(
+                                func.sum(case((rt.created.is_(True), 1), else_=0)), 0
+                            ).label("created_tasks"),
+                            func.coalesce(
+                                func.sum(case((rt.created.is_(False), 1), else_=0)), 0
+                            ).label("reused_tasks"),
+                        )
+                        .where(rt.run_id.in_(part))
+                        .group_by(rt.run_id),
+                    ):
+                        task_counts[row["run_id"]] = row
+                    for row in db.many(
+                        conn,
+                        select(
+                            rd.run_id,
+                            func.count().label("total"),
+                            func.coalesce(
+                                func.sum(case((rd.created.is_(True), 1), else_=0)), 0
+                            ).label("created_directory_operations"),
+                            func.coalesce(
+                                func.sum(case((rd.created.is_(False), 1), else_=0)), 0
+                            ).label("reused_directory_operations"),
+                        )
+                        .where(rd.run_id.in_(part))
+                        .group_by(rd.run_id),
+                    ):
+                        dir_counts[row["run_id"]] = row
+        results = []
+        for schedule in schedules:
+            run = latest_by_schedule.get(schedule["id"])
+            if not run:
+                results.append({**schedule, "recent_run": None})
+                continue
+            rid = run["id"]
+            wc = work_counts.get(rid) or {}
+            tc = task_counts.get(rid) or {}
+            dc = dir_counts.get(rid)
+            recent = {
+                "id": rid,
+                "planned_at": run["planned_at"],
+                "status": run["status"],
+                "discovered": run["discovered"],
+                "created_tasks": tc.get("created_tasks", 0),
+                "reused_tasks": tc.get("reused_tasks", 0),
+                "skipped": wc.get("skipped", 0),
+                "failed": wc.get("failed", 0),
+                "error": run["error"],
+            }
+            if dc and dc["total"] > 0:
+                recent["created_directory_operations"] = dc["created_directory_operations"]
+                recent["reused_directory_operations"] = dc["reused_directory_operations"]
+            results.append({**schedule, "recent_run": recent})
+        return results
+
+    def with_recent_run(self, schedule):
+        return self.with_recent_runs([schedule])[0]
 
 
 class Scheduler:
@@ -255,7 +351,26 @@ class Scheduler:
                 )
                 self.service.fault("schedule_before_commit")
 
+    def _has_claimable_run(self):
+        at = self.clock()
+        with self.database.read() as conn:
+            return (
+                conn.scalar(
+                    select(db.runs.c.id)
+                    .where(
+                        or_(
+                            db.runs.c.status == "PENDING",
+                            (db.runs.c.status == "DISPATCHING") & (db.runs.c.expires_at <= at),
+                        )
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     def claim_run(self):
+        if not self._has_claimable_run():
+            return None
         with self.database.transaction() as conn:
             at = self.clock()
             run = db.one(
@@ -320,11 +435,12 @@ class Scheduler:
             thread.join(timeout=self.lease_seconds)
 
     def _dispatch(self, run):
+        parent_root = None
         if run["candidates"] is None:
             try:
-                parent = root_path(run["config"]["parent_directory"])
+                parent_root = root_path(run["config"]["parent_directory"])
                 candidates = sorted(
-                    [str(p) for p in parent.iterdir() if p.is_dir()],
+                    [str(p) for p in parent_root.iterdir() if p.is_dir()],
                     key=lambda s: (s.casefold(), s),
                 )
             except (OSError, Problem) as exc:
@@ -352,19 +468,19 @@ class Scheduler:
         else:
             candidates = run["candidates"]
         self.service.fault("candidates_saved")
-        for directory in candidates:
-            with self.database.read() as conn:
-                done = db.one(
-                    conn,
-                    select(db.run_works).where(
-                        db.run_works.c.run_id == run["id"], db.run_works.c.directory == directory
-                    ),
+        with self.database.read() as conn:
+            done_dirs = set(
+                conn.scalars(
+                    select(db.run_works.c.directory).where(db.run_works.c.run_id == run["id"])
                 )
-            if done:
+            )
+        for directory in candidates:
+            if directory in done_dirs:
                 continue
             try:
+                if parent_root is None:
+                    parent_root = root_path(run["config"]["parent_directory"])
                 candidate_root = root_path(directory)
-                parent_root = root_path(run["config"]["parent_directory"])
                 if candidate_root.parent != parent_root:
                     raise Problem("invalid_path", "周期候选目录经重解析后不是父目录的直接子目录")
                 raw = read_manifest(directory)
@@ -374,6 +490,7 @@ class Scheduler:
                 manifest = Manifest.model_validate(raw)
                 if not manifest.work.ready:
                     self.record_error(run, directory, "SKIPPED_NOT_READY", None)
+                    done_dirs.add(directory)
                     continue
                 prepared = self.service.prepare_work(directory, manifest)
                 execution = Submission(retry_policy=run["config"]["retry_policy"])
@@ -392,27 +509,37 @@ class Scheduler:
                             status="DISPATCHED",
                         )
                     )
-                    for task in response["tasks"]:
+                    if response["tasks"]:
                         conn.execute(
-                            insert(db.run_tasks).values(
-                                id=uid(),
-                                run_id=run["id"],
-                                run_work_id=result_id,
-                                task_id=task["task_id"],
-                                created=task["created"],
-                            )
+                            insert(db.run_tasks),
+                            [
+                                dict(
+                                    id=uid(),
+                                    run_id=run["id"],
+                                    run_work_id=result_id,
+                                    task_id=task["task_id"],
+                                    created=task["created"],
+                                )
+                                for task in response["tasks"]
+                            ],
                         )
-                    for dir_op in response.get("directory_operations", []):
+                    dir_ops = response.get("directory_operations", [])
+                    if dir_ops:
                         conn.execute(
-                            insert(db.run_directory_operations).values(
-                                id=uid(),
-                                run_id=run["id"],
-                                run_work_id=result_id,
-                                directory_operation_id=dir_op["directory_operation_id"],
-                                created=dir_op["created"],
-                            )
+                            insert(db.run_directory_operations),
+                            [
+                                dict(
+                                    id=uid(),
+                                    run_id=run["id"],
+                                    run_work_id=result_id,
+                                    directory_operation_id=dir_op["directory_operation_id"],
+                                    created=dir_op["created"],
+                                )
+                                for dir_op in dir_ops
+                            ],
                         )
                     self.service.fault("dispatch_before_commit")
+                done_dirs.add(directory)
             except SQLAlchemyError:
                 # Shared persistence failure: stop, preserve unprocessed candidates for takeover.
                 raise

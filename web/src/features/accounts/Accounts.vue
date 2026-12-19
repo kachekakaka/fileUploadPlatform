@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { get, manage } from '../../api/client'
-import type { Account, Page, Platform } from '../../api/types'
+import type { Account, Login, Page, Platform } from '../../api/types'
 import { notify } from '../../embed/protocol'
 import { platformIdLabel, platformName, platformReason, registry } from '../../platforms/registry'
 import { message } from '../../shared/display'
@@ -20,11 +20,30 @@ const loginOpen = ref(false)
 const selected = ref<string | null>(null)
 const editingPrefId = ref<string | null>(null)
 const editingRemoteDir = ref('/')
+const activeSessions = ref<Login[]>([])
+const sessionError = ref('')
 
 const highlighted = computed(() => selected.value || route.query.account)
 const realPlatforms = computed(() => platforms.value.filter(item => item.id !== 'fake'))
 const platformMap = computed(() => new Map(platforms.value.map(item => [item.id, item])))
+const sessionsByPlatform = computed<Record<string, Login[]>>(() => {
+  const grouped: Record<string, Login[]> = {}
+  for (const item of activeSessions.value) {
+    const plat = item.platform ?? 'bilibili'
+    ;(grouped[plat] ??= []).push(item)
+  }
+  return grouped
+})
 const availability: Record<string, string> = { ready: '可用', disabled: '已停用', blocked: '受阻' }
+
+async function loadActiveSessions() {
+  sessionError.value = ''
+  try {
+    activeSessions.value = (await get<Page<Login>>('/account-login-sessions?active=true')).items
+  } catch (failure) {
+    sessionError.value = message(failure)
+  }
+}
 
 async function load() {
   error.value = ''
@@ -95,7 +114,10 @@ async function savePref(account: Account) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  void loadActiveSessions()
+})
 </script>
 <template>
   <header class="page-head">
@@ -186,6 +208,8 @@ onMounted(load)
       :account-id="activePlatform === plat.id ? selected : null"
       :available="canLogin(plat.id)"
       :open="loginOpen && activePlatform === plat.id"
+      :initial-sessions="sessionsByPlatform[plat.id] ?? []"
+      :initial-error="activePlatform === plat.id ? sessionError : ''"
       @changed="load"
     />
   </template>

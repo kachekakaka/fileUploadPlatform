@@ -1,6 +1,6 @@
 import os
 
-from sqlalchemy import Float, bindparam, case, insert, select, tuple_, update
+from sqlalchemy import Float, bindparam, case, insert, select, text, tuple_, update
 
 from upload_platform.application.service import directory_state, task_state
 from upload_platform.domain.core import Problem, uid, now, transition, ACTIVE_ATTEMPTS
@@ -9,6 +9,11 @@ from upload_platform.infrastructure.windows import boot_id
 
 
 _CLAIM_PAGE_SIZE = 64
+# 使用与局部唯一索引 one_active_*attempt 完全一致的字面量谓词，确保 SQLite 走索引而非全表扫描。
+_ACTIVE_ATTEMPTS_PREDICATE = text("attempts.status IN ('CREATED', 'STARTING', 'RUNNING')")
+_ACTIVE_DIR_ATTEMPTS_PREDICATE = text(
+    "directory_attempts.status IN ('CREATED', 'STARTING', 'RUNNING')"
+)
 
 
 def _candidate_query(table):
@@ -161,7 +166,79 @@ class ExecutionStore:
             (slot for slot in range(account["concurrency_limit"]) if slot not in occupied), None
         )
 
+    def _has_due_queue_item(self, table):
+        """先经轻量只读探查确认存在到期候选，空队列时避免争抢 SQLite 全局写锁。
+        此处不预读账号与租约表，确保锁边界复查与受阻账号读取次数约定不变。
+        """
+        c = table.c
+        at = self.clock()
+        with self.database.read() as conn:
+            return (
+                conn.scalar(
+                    select(c.id)
+                    .where(
+                        c.status.in_(["QUEUED", "RETRY_WAIT"]),
+                        c.next_attempt_at <= at,
+                        c.scheduled_at <= at,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
+    def _has_active_attempt(self, table, predicate):
+        """经活跃尝试局部索引只读确认是否存在未结束尝试；不预判租期过期以保留锁后时钟边界。"""
+        with self.database.read() as conn:
+            return conn.scalar(select(table.c.id).where(predicate).limit(1)) is not None
+
+    def has_due_recovery(self, *, directory=False):
+        """供 Worker 主循环在进入恢复写事务前只读判断是否真有已过期尝试。"""
+        table = db.directory_attempts if directory else db.attempts
+        predicate = _ACTIVE_DIR_ATTEMPTS_PREDICATE if directory else _ACTIVE_ATTEMPTS_PREDICATE
+        lease_fk = db.leases.c.directory_attempt_id if directory else db.leases.c.attempt_id
+        at = self.clock()
+        with self.database.read() as conn:
+            active = db.many(
+                conn,
+                select(
+                    table.c.id,
+                    table.c.recovery_owner,
+                    table.c.recovery_expires,
+                    table.c.error,
+                    table.c.exit_confirmed,
+                    table.c.execution,
+                ).where(predicate),
+            )
+            lease_check_ids = []
+            for attempt in active:
+                if self._inspection_paused(attempt):
+                    continue
+                if attempt["recovery_owner"]:
+                    if attempt["recovery_expires"] <= at:
+                        return True
+                else:
+                    lease_check_ids.append(attempt["id"])
+            if not lease_check_ids:
+                return False
+            for part in db.chunks(lease_check_ids):
+                if (
+                    conn.scalar(
+                        select(db.leases.c.id)
+                        .where(
+                            lease_fk.in_(part),
+                            db.leases.c.released_at.is_(None),
+                            db.leases.c.expires_at <= at,
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    return True
+        return False
+
     def claim(self):
+        if not self._has_due_queue_item(db.tasks):
+            return None
         with self.database.transaction() as conn:
             at = self.clock()
             for task, slot in self._claim_candidates(conn, _TASK_CANDIDATES, at):
@@ -191,11 +268,18 @@ class ExecutionStore:
                     execution_id=uid(),
                     fence=fence,
                     execution={},
+                    permission_at=None,
+                    handed_off_at=None,
                     exit_confirmed=False,
                     host_sequence=0,
+                    result=None,
+                    error=None,
+                    recovery_owner=None,
                     recovery_generation=0,
+                    recovery_expires=None,
                     started_at=at,
                     heartbeat_at=at,
+                    ended_at=None,
                 )
                 conn.execute(insert(db.attempts).values(**attempt))
                 for scope, index, generation in [
@@ -221,7 +305,7 @@ class ExecutionStore:
                     current_attempt_id=attempt["id"],
                     fence=fence,
                 )
-                return db.get(conn, db.attempts, attempt["id"])
+                return attempt
         return None
 
     def owned(self, conn, original, recovery=False):
@@ -593,13 +677,15 @@ class ExecutionStore:
             and self.config.engine_reason("baidu") == "engine_unavailable"
         )
 
-    def recovery_claim(self):
+    def recovery_claim(self, *, prechecked=False):
+        if not prechecked and not self._has_active_attempt(db.attempts, _ACTIVE_ATTEMPTS_PREDICATE):
+            return None
         with self.database.transaction() as conn:
             at = self.clock()
             candidates = db.many(
                 conn,
                 select(db.attempts)
-                .where(db.attempts.c.status.in_(ACTIVE_ATTEMPTS))
+                .where(_ACTIVE_ATTEMPTS_PREDICATE)
                 .order_by(db.attempts.c.started_at),
             )
             for attempt in candidates:
@@ -943,6 +1029,8 @@ class ExecutionStore:
             task_state(conn, child_task, "QUEUED", at, payload={"parent_succeeded": True})
 
     def claim_directory(self):
+        if not self._has_due_queue_item(db.directory_operations):
+            return None
         with self.database.transaction() as conn:
             at = self.clock()
             for op, slot in self._claim_candidates(conn, _DIRECTORY_CANDIDATES, at):
@@ -975,11 +1063,17 @@ class ExecutionStore:
                     execution_id=uid(),
                     fence=fence,
                     execution={},
+                    permission_at=None,
                     exit_confirmed=False,
                     host_sequence=0,
+                    result=None,
+                    error=None,
+                    recovery_owner=None,
                     recovery_generation=0,
+                    recovery_expires=None,
                     started_at=at,
                     heartbeat_at=at,
+                    ended_at=None,
                 )
                 conn.execute(insert(db.directory_attempts).values(**attempt))
                 for scope, index, generation in [
@@ -1007,7 +1101,7 @@ class ExecutionStore:
                     current_attempt_id=attempt["id"],
                     fence=fence,
                 )
-                return db.get(conn, db.directory_attempts, attempt["id"])
+                return attempt
         return None
 
     def owned_directory(self, conn, original, recovery=False):
@@ -1233,13 +1327,17 @@ class ExecutionStore:
                 at=at,
             )
 
-    def recovery_claim_directory(self):
+    def recovery_claim_directory(self, *, prechecked=False):
+        if not prechecked and not self._has_active_attempt(
+            db.directory_attempts, _ACTIVE_DIR_ATTEMPTS_PREDICATE
+        ):
+            return None
         with self.database.transaction() as conn:
             at = self.clock()
             candidates = db.many(
                 conn,
                 select(db.directory_attempts)
-                .where(db.directory_attempts.c.status.in_(ACTIVE_ATTEMPTS))
+                .where(_ACTIVE_DIR_ATTEMPTS_PREDICATE)
                 .order_by(db.directory_attempts.c.started_at),
             )
             for attempt in candidates:

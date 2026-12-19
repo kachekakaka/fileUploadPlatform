@@ -243,20 +243,27 @@ class Dashboard:
         self.config = self.database.config
         self.login = login
 
-    def platforms(self):
-        from upload_platform.adapters.registry import list_platform_descriptors
+    def platforms(self, *, accounts_rows=None, block_ids=None):
+        from upload_platform.adapters.registry import (
+            list_platform_descriptors,
+            probe_engine_capabilities,
+        )
 
-        login = self.login.capabilities()
-        with self.database.read() as conn:
-            accounts = db.many(conn, select(db.accounts))
-            blocks = set(conn.execute(select(db.account_blocks.c.account_id)).scalars())
+        prefetched = probe_engine_capabilities(self.config)
+        login = self.login.capabilities(prefetched=prefetched)
+        if accounts_rows is None or block_ids is None:
+            with self.database.read() as conn:
+                accounts_rows = db.many(
+                    conn, select(db.accounts.c.id, db.accounts.c.platform, db.accounts.c.enabled)
+                )
+                block_ids = set(conn.execute(select(db.account_blocks.c.account_id)).scalars())
 
         available = {}
-        for account in accounts:
-            if account["enabled"] and account["id"] not in blocks:
+        for account in accounts_rows:
+            if account["enabled"] and account["id"] not in block_ids:
                 available[account["platform"]] = available.get(account["platform"], 0) + 1
 
-        return list_platform_descriptors(self.config, login, available)
+        return list_platform_descriptors(self.config, login, available, prefetched_caps=prefetched)
 
     def workers(self, conn):
         at = self.service.clock()
@@ -384,7 +391,10 @@ class Dashboard:
                     select(db.tasks.c.status, func.count()).group_by(db.tasks.c.status)
                 ).all()
             )
-            accounts = conn.execute(select(func.count()).select_from(db.accounts)).scalar_one()
+            account_rows = db.many(
+                conn, select(db.accounts.c.id, db.accounts.c.platform, db.accounts.c.enabled)
+            )
+            block_ids = set(conn.execute(select(db.account_blocks.c.account_id)).scalars())
             recent = db.many(conn, select(db.tasks).order_by(db.tasks.c.created_at.desc()).limit(8))
             attach(conn, recent)
             incidents = db.many(
@@ -403,12 +413,12 @@ class Dashboard:
             "data_directory": str(self.config.data_dir),
             "workers": workers,
             "worker_active": any(worker["active"] for worker in workers),
-            "accounts": accounts,
+            "accounts": len(account_rows),
             "task_counts": counts,
             "terminal_tasks": sum(counts.get(state, 0) for state in DEFINITE),
             "recent_tasks": recent,
             "incidents": incidents,
-            "platforms": self.platforms(),
+            "platforms": self.platforms(accounts_rows=account_rows, block_ids=block_ids),
         }
 
     def tasks(self, limit, cursor, order, work_id, status, account_id, platform, since, until):

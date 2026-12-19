@@ -541,10 +541,18 @@ def test_thousand_files_progress_before_result_in_both_pages(tmp_path, clock, mo
             page.clock.fast_forward(9_000)
             expect(stop).to_be_visible()
             second.set()
-            expect(page.get_by_text("/备份/千文件/f0999", exact=True)).to_be_visible(timeout=30000)
+            expect(page.get_by_text("待上传文件（1000）")).to_be_visible(timeout=30000)
+            expect(page.get_by_text("/备份/千文件/f0000", exact=True)).to_be_visible()
             expect(stop).to_have_count(0)
             expect(confirm).to_be_enabled()
-            expect(page.locator("details tbody tr")).to_have_count(1001)
+            # 预览表按 100 条分页：第 1 页挂载 1 条目录 + 100 条文件，共 10 页，翻至末页可见 f0999
+            expect(page.locator("details tbody tr")).to_have_count(101)
+            file_nav = page.get_by_role("navigation", name="预览文件分页")
+            expect(file_nav).to_contain_text("第 1 / 10 页（共 1000 项")
+            next_btn = file_nav.get_by_role("button", name="下一页")
+            for _ in range(9):
+                next_btn.click()
+            expect(page.get_by_text("/备份/千文件/f0999", exact=True)).to_be_visible()
             assert reads == 1000
             (path,) = (cfg.data_dir / "drafts").glob("*/upload.yaml")
             page.goto(origin + "/works")

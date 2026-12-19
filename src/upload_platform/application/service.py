@@ -105,18 +105,19 @@ def directory_state(conn, operation, state, at, *, payload=None, **changes):
 
 
 def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: float) -> None:
-    """父目录终态失败/取消/过期/不确定/阻塞时，级联将全部下级 WAITING_DEPENDENCY 目录与文件标记为 BLOCKED。"""
-    queue_ids = [parent_operation_id]
+    """父目录终态失败/取消/过期/不确定/阻塞时，按层批量级联将下级 WAITING_DEPENDENCY 目录与文件标记为 BLOCKED。"""
+    frontier = [parent_operation_id]
     visited = {parent_operation_id}
-    while queue_ids:
-        current_parent = queue_ids.pop(0)
-        child_dirs = db.many(
+    while frontier:
+        child_dirs = db.many_in(
             conn,
             select(db.directory_operations).where(
-                db.directory_operations.c.parent_operation_id == current_parent,
-                db.directory_operations.c.status == "WAITING_DEPENDENCY",
+                db.directory_operations.c.status == "WAITING_DEPENDENCY"
             ),
+            db.directory_operations.c.parent_operation_id,
+            frontier,
         )
+        next_frontier = []
         for child_dir in child_dirs:
             directory_state(
                 conn,
@@ -128,13 +129,12 @@ def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: fl
             )
             if child_dir["id"] not in visited:
                 visited.add(child_dir["id"])
-                queue_ids.append(child_dir["id"])
-        child_tasks = db.many(
+                next_frontier.append(child_dir["id"])
+        child_tasks = db.many_in(
             conn,
-            select(db.tasks).where(
-                db.tasks.c.parent_directory_operation_id == current_parent,
-                db.tasks.c.status == "WAITING_DEPENDENCY",
-            ),
+            select(db.tasks).where(db.tasks.c.status == "WAITING_DEPENDENCY"),
+            db.tasks.c.parent_directory_operation_id,
+            frontier,
         )
         for child_task in child_tasks:
             snap = {**child_task["snapshot"], "blocked_reason": reason}
@@ -146,6 +146,7 @@ def cascade_block_dependents(conn, parent_operation_id: str, reason: str, at: fl
                 payload={"blocked_reason": reason},
                 snapshot=snap,
             )
+        frontier = next_frontier
 
 
 def _dependency_initial_state(parent_status: str | None) -> tuple[str, str | None]:
@@ -352,16 +353,31 @@ class Service:
             conn.execute(insert(db.works).values(id=work_id, created_at=at, **values))
         elif not keep_registration:
             conn.execute(update(db.works).where(db.works.c.id == work_id).values(**values))
+        account_ids = [
+            target["account_id"] for unit in manifest["upload_units"] for target in unit["targets"]
+        ]
+        accounts_by_id = {
+            a["id"]: a for a in db.many_in(conn, select(db.accounts), db.accounts.c.id, account_ids)
+        }
         for unit in manifest["upload_units"]:
             for target in unit["targets"]:
-                account = db.get(conn, db.accounts, target["account_id"])
+                account = accounts_by_id.get(target["account_id"])
+                if account is None:
+                    raise Problem("not_found", "资源不存在", 404)
                 spec = get_platform(target["platform"])
                 id_changed = not spec.check_account_unchanged(account, target)
                 unavailable = not account["enabled"]
                 if id_changed or (target["enabled"] and unavailable):
                     raise Problem("invalid_account", "目标账号已停用", 409)
         if not keep_registration:
-            db.add_event(conn, work_id, "work.registered", {"root_id": root["id"]}, at=at)
+            db.add_event(
+                conn,
+                work_id,
+                "work.registered",
+                {"root_id": root["id"]},
+                at=at,
+                sequence=1 if existing is None else None,
+            )
         if not save_details:
             return {"root_id": root["id"]}
         asset_ids = {logical: uid() for logical in prepared["assets"]}
@@ -552,18 +568,25 @@ class Service:
         missing = refs.keys() - owners.keys()
         if missing:
             owners.update(
-                (r["id"], r)
-                for r in db.many(conn, select(db.submission_batches).where(b.id.in_(missing)))
+                (r["id"], r) for r in db.many_in(conn, select(db.submission_batches), b.id, missing)
             )
-            identifiers = [r.get("id") or r["task_id"] for owner in missing for r in refs[owner]]
             member_id = func.coalesce(m.task_id, m.directory_operation_id)
-            membership.update(
-                conn.execute(
-                    select(m.batch_id, member_id).where(
-                        m.batch_id.in_(missing), m.ownership == "owned", member_id.in_(identifiers)
+            for b_part in db.chunks(missing, 450):
+                b_identifiers = list(
+                    dict.fromkeys(
+                        r.get("id") or r["task_id"] for owner in b_part for r in refs[owner]
                     )
                 )
-            )
+                for id_part in db.chunks(b_identifiers, 450):
+                    membership.update(
+                        conn.execute(
+                            select(m.batch_id, member_id).where(
+                                m.batch_id.in_(b_part),
+                                m.ownership == "owned",
+                                member_id.in_(id_part),
+                            )
+                        )
+                    )
         for bid, group in refs.items():
             batch = owners.get(bid)
             for row in group:
@@ -677,6 +700,7 @@ class Service:
             },
             directory_operation_id=op_id,
             at=at,
+            sequence=1,
         )
         return {
             "directory_operation_id": op_id,
@@ -743,17 +767,20 @@ class Service:
             completed_at=at if initial_status in TERMINAL else None,
         )
         conn.execute(insert(db.tasks), values)
-        for position, ref in enumerate(item["assets"]):
+        if item["assets"]:
             conn.execute(
                 insert(db.task_assets),
-                dict(
-                    id=uid(),
-                    task_id=task_id,
-                    asset_id=saved["asset_ids"][ref["asset_id"]],
-                    position=position,
-                    role=ref["role"],
-                    video_id=ref["video_id"],
-                ),
+                [
+                    dict(
+                        id=uid(),
+                        task_id=task_id,
+                        asset_id=saved["asset_ids"][ref["asset_id"]],
+                        position=position,
+                        role=ref["role"],
+                        video_id=ref["video_id"],
+                    )
+                    for position, ref in enumerate(item["assets"])
+                ],
             )
         conn.execute(
             update(db.ledgers).where(db.ledgers.c.id == ledger["id"]),
@@ -802,6 +829,7 @@ class Service:
             },
             task_id=task_id,
             at=at,
+            sequence=1,
         )
         self.fault("after_task")
         return {
@@ -969,19 +997,54 @@ class Service:
                 )
         else:
             ledgers = [self.ledger(conn, identity) for identity in identities]
+        existing_dir_ids = [
+            d_ledger["current_operation_id"]
+            for d_ledger in dir_ledgers
+            if d_ledger and d_ledger["current_operation_id"]
+        ]
+        existing_dirs = (
+            {
+                row["id"]: row
+                for row in db.many_in(
+                    conn,
+                    select(db.directory_operations),
+                    db.directory_operations.c.id,
+                    existing_dir_ids,
+                )
+            }
+            if existing_dir_ids
+            else {}
+        )
+        need_task_rows = (has_file_set and not previous and reusable_batch is None) or (
+            not previous and not compact
+        )
+        existing_task_ids = (
+            [
+                t_ledger["current_task_id"]
+                for t_ledger in ledgers
+                if t_ledger and t_ledger["current_task_id"]
+            ]
+            if need_task_rows
+            else []
+        )
+        existing_tasks = (
+            {
+                row["id"]: row
+                for row in db.many_in(conn, select(db.tasks), db.tasks.c.id, existing_task_ids)
+            }
+            if existing_task_ids
+            else {}
+        )
         if has_file_set and not previous and reusable_batch is None:
             # 受理前先整体检查是否需要复用仍在途或待核验的旧项（零半批次！）
-            blocked_dirs, blocked_tasks = [], []
-            for d_ledger in dir_ledgers:
-                if d_ledger and d_ledger["current_operation_id"]:
-                    op = db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
-                    if op["status"] not in DEFINITE:
-                        blocked_dirs.append(op["id"])
-            for t_ledger in ledgers:
-                if t_ledger and t_ledger["current_task_id"]:
-                    t = db.get(conn, db.tasks, t_ledger["current_task_id"])
-                    if t["status"] not in DEFINITE:
-                        blocked_tasks.append(t["id"])
+            blocked_dirs = [
+                op_id
+                for op_id in existing_dir_ids
+                if existing_dirs[op_id]["status"] not in DEFINITE
+            ]
+            blocked_tasks = [
+                tid for tid in existing_task_ids if existing_tasks[tid]["status"] not in DEFINITE
+            ]
             if blocked_dirs or blocked_tasks:
                 raise Problem(
                     "batch_reuse_inflight_blocked",
@@ -1019,7 +1082,7 @@ class Service:
                 dir_item["target"]["account_id"],
             )
             if d_ledger and d_ledger["current_operation_id"]:
-                op = db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
+                op = existing_dirs[d_ledger["current_operation_id"]]
                 dir_lookup[key] = op
                 dir_response.append(
                     {
@@ -1050,9 +1113,10 @@ class Service:
                 parent_status=parent_op["status"] if parent_op else None,
                 batch_id=batch_id,
             )
-            dir_lookup[key] = db.get(
-                conn, db.directory_operations, created_dir["directory_operation_id"]
-            )
+            dir_lookup[key] = {
+                "id": created_dir["directory_operation_id"],
+                "status": created_dir["status"],
+            }
             dir_response.append(created_dir)
             batch_member_rows.append(
                 ("directory_operation", created_dir["directory_operation_id"], "owned")
@@ -1066,7 +1130,7 @@ class Service:
                     response.append({"task_id": task_id, "created": False})
                     batch_member_rows.append(("task", task_id, "referenced_terminal"))
                     continue
-                task = db.get(conn, db.tasks, task_id)
+                task = existing_tasks[task_id]
                 response.append(
                     {
                         "task_id": task["id"],
@@ -1311,52 +1375,96 @@ class Service:
 
     def preview(self, work_id):
         prepared = self.current_description(work_id)
+        fields = ("work_id", "unit_logical_id", "mode", "item_key", "platform", "account_id")
+        dir_fields = (
+            "work_id",
+            "unit_logical_id",
+            "directory_logical_id",
+            "platform",
+            "account_id",
+        )
         with self.database.read() as conn:
+            prior = db.many(conn, select(db.ledgers).where(db.ledgers.c.work_id == work_id))
+            prior_by_key = {tuple(ledger[k] for k in fields): ledger for ledger in prior}
+            matched_task_ids = []
             identities = set()
+            item_matches = []
             for item in prepared["expanded"]:
                 identity = self.identity(work_id, item)
-                identities.add(canonical(identity))
-                ledger = self.ledger(conn, identity)
+                key = tuple(identity[k] for k in fields)
+                identities.add(key)
+                ledger = prior_by_key.get(key)
+                if ledger and ledger["current_task_id"]:
+                    matched_task_ids.append(ledger["current_task_id"])
+                item_matches.append((item, identity, ledger))
+            tasks_by_id = (
+                {
+                    row["id"]: row
+                    for row in db.many_in(conn, select(db.tasks), db.tasks.c.id, matched_task_ids)
+                }
+                if matched_task_ids
+                else {}
+            )
+            for item, identity, ledger in item_matches:
                 item["existing_task"] = (
-                    db.get(conn, db.tasks, ledger["current_task_id"]) if ledger else None
+                    tasks_by_id[ledger["current_task_id"]]
+                    if ledger and ledger["current_task_id"] in tasks_by_id
+                    else None
                 )
                 item["submission_identity"] = identity
                 item["submission_action"] = "reuse_current" if ledger else "create_new_submission"
-            prior = db.many(conn, select(db.ledgers).where(db.ledgers.c.work_id == work_id))
-            fields = ("work_id", "unit_logical_id", "mode", "item_key", "platform", "account_id")
             prepared["previously_submitted_not_in_preview"] = [
                 {
                     **{key: ledger[key] for key in fields},
                     "current_task_id": ledger["current_task_id"],
                 }
                 for ledger in prior
-                if canonical({key: ledger[key] for key in fields}) not in identities
+                if tuple(ledger[key] for key in fields) not in identities
             ]
+
+            prior_dirs = db.many(
+                conn,
+                select(db.directory_ledgers).where(db.directory_ledgers.c.work_id == work_id),
+            )
+            prior_dirs_by_key = {
+                tuple(ledger[k] for k in dir_fields): ledger for ledger in prior_dirs
+            }
+            matched_dir_ids = []
             dir_identities = set()
+            dir_matches = []
             for dir_item in prepared.get("expanded_directories", []):
                 d_identity = self.directory_identity(work_id, dir_item)
-                dir_identities.add(canonical(d_identity))
-                d_ledger = self.directory_ledger(conn, d_identity)
+                d_key = tuple(d_identity[k] for k in dir_fields)
+                dir_identities.add(d_key)
+                d_ledger = prior_dirs_by_key.get(d_key)
+                if d_ledger and d_ledger["current_operation_id"]:
+                    matched_dir_ids.append(d_ledger["current_operation_id"])
+                dir_matches.append((dir_item, d_identity, d_ledger))
+            dirs_by_id = (
+                {
+                    row["id"]: row
+                    for row in db.many_in(
+                        conn,
+                        select(db.directory_operations),
+                        db.directory_operations.c.id,
+                        matched_dir_ids,
+                    )
+                }
+                if matched_dir_ids
+                else {}
+            )
+            for dir_item, d_identity, d_ledger in dir_matches:
                 dir_item["existing_directory_operation"] = (
-                    db.get(conn, db.directory_operations, d_ledger["current_operation_id"])
-                    if d_ledger and d_ledger["current_operation_id"]
+                    dirs_by_id[d_ledger["current_operation_id"]]
+                    if d_ledger
+                    and d_ledger["current_operation_id"]
+                    and d_ledger["current_operation_id"] in dirs_by_id
                     else None
                 )
                 dir_item["directory_identity"] = d_identity
                 dir_item["submission_action"] = (
                     "reuse_current" if d_ledger else "create_new_submission"
                 )
-            prior_dirs = db.many(
-                conn,
-                select(db.directory_ledgers).where(db.directory_ledgers.c.work_id == work_id),
-            )
-            dir_fields = (
-                "work_id",
-                "unit_logical_id",
-                "directory_logical_id",
-                "platform",
-                "account_id",
-            )
             if prior_dirs or prepared.get("expanded_directories"):
                 prepared["previously_submitted_directories_not_in_preview"] = [
                     {
@@ -1364,7 +1472,7 @@ class Service:
                         "current_operation_id": ledger["current_operation_id"],
                     }
                     for ledger in prior_dirs
-                    if canonical({key: ledger[key] for key in dir_fields}) not in dir_identities
+                    if tuple(ledger[key] for key in dir_fields) not in dir_identities
                 ]
             self.restore_manifests(
                 conn,
@@ -1395,32 +1503,35 @@ class Service:
         )
 
     @staticmethod
-    def cancel_barrier(conn, task):
+    def cancel_barrier(conn, task, *, attempt=None):
         if (
             task["snapshot"]["target"]["platform"] != "bilibili"
             or task["status"] in TERMINAL
             or not task["current_attempt_id"]
         ):
             return False
-        attempt = db.get(conn, db.attempts, task["current_attempt_id"])
-        if attempt["handed_off_at"] is None:
+        att = (
+            attempt
+            if attempt is not None
+            else db.get(conn, db.attempts, task["current_attempt_id"])
+        )
+        if att["handed_off_at"] is None:
             return False
         return (
             task["status"] != "RETRY_WAIT"
-            or not attempt["exit_confirmed"]
+            or not att["exit_confirmed"]
             or db.one(
                 conn,
                 select(db.leases).where(
-                    db.leases.c.attempt_id == attempt["id"], db.leases.c.released_at.is_(None)
+                    db.leases.c.attempt_id == att["id"], db.leases.c.released_at.is_(None)
                 ),
             )
             is not None
         )
 
-    def available_actions(self, task):
-        with self.database.read() as conn:
-            handed_off = self.cancel_barrier(conn, task)
-            ledger = db.get(conn, db.ledgers, task["ledger_id"])
+    def _available_actions_in_conn(self, conn, task, *, attempt=None):
+        handed_off = self.cancel_barrier(conn, task, attempt=attempt)
+        ledger = db.get(conn, db.ledgers, task["ledger_id"])
         resubmit_reason = None
         if task["status"] not in DEFINITE or ledger["current_task_id"] != task["id"]:
             resubmit_reason = "只可重提结果明确的当前任务"
@@ -1440,8 +1551,12 @@ class Service:
             }.items()
         }
 
-    def _cancel_task_in_tx(self, conn, task_id, at, *, allow_barrier_skip=False):
-        task = db.get(conn, db.tasks, task_id)
+    def available_actions(self, task):
+        with self.database.read() as conn:
+            return self._available_actions_in_conn(conn, task, attempt=task.get("attempt"))
+
+    def _cancel_task_in_tx(self, conn, task_id, at, *, allow_barrier_skip=False, task=None):
+        task = task if task is not None else db.get(conn, db.tasks, task_id)
         if task["status"] in TERMINAL:
             return task, False
         if self.cancel_barrier(conn, task):
@@ -1454,7 +1569,7 @@ class Service:
             )
         acted = False
         if task["status"] in ("WAITING_DEPENDENCY", "QUEUED", "RETRY_WAIT"):
-            task_state(conn, task, "CANCELLED", at, cancel_requested_at=at)
+            task = task_state(conn, task, "CANCELLED", at, cancel_requested_at=at)
             acted = True
         elif task["cancel_requested_at"] is None:
             conn.execute(
@@ -1470,8 +1585,14 @@ class Service:
                 attempt_id=task["current_attempt_id"],
                 at=at,
             )
+            task = {
+                **task,
+                "cancel_requested_at": at,
+                "updated_at": at,
+                "version": task["version"] + 1,
+            }
             acted = True
-        return db.get(conn, db.tasks, task_id), acted
+        return task, acted
 
     def cancel(self, task_id, key, request):
         def action(conn, _):
@@ -1600,6 +1721,33 @@ class Service:
             f"POST:/tasks/{{task_id}}/resolve:{task_id}", key, request, prepare, action
         )
 
+    @staticmethod
+    def _format_work(work, directory, current, current_dirs):
+        counts = {}
+        for item in current:
+            if "collection" in item:
+                state = item["collection"]["state"]
+                counts[state] = counts.get(state, 0) + 1
+        progress = aggregate(
+            [item["status"] for item in current] + [item["status"] for item in current_dirs]
+        )
+        if progress["status"] == "SUCCEEDED" and set(counts) - {"joined"}:
+            progress["status"] = (
+                "NEEDS_ATTENTION"
+                if set(counts) & {"failed", "uncertain", "needs_id"}
+                else "IN_PROGRESS"
+            )
+        return {
+            **{
+                key: value
+                for key, value in work.items()
+                if value is not None or key not in ("config_version", "manifest_path", "source")
+            },
+            **progress,
+            **({"collection_counts": counts} if counts else {}),
+            "directory": directory,
+        }
+
     def work(self, work_id):
         with self.database.read() as conn:
             work = db.get(conn, db.works, work_id)
@@ -1619,47 +1767,115 @@ class Service:
                 .where(db.directory_ledgers.c.work_id == work_id),
             )
             collections.attach(conn, current)
-            counts = {}
-            for item in current:
-                if "collection" in item:
-                    state = item["collection"]["state"]
-                    counts[state] = counts.get(state, 0) + 1
-            progress = aggregate(
-                [item["status"] for item in current] + [item["status"] for item in current_dirs]
-            )
-            if progress["status"] == "SUCCEEDED" and set(counts) - {"joined"}:
-                progress["status"] = (
-                    "NEEDS_ATTENTION"
-                    if set(counts) & {"failed", "uncertain", "needs_id"}
-                    else "IN_PROGRESS"
-                )
-            return {
-                **{
-                    key: value
-                    for key, value in work.items()
-                    if value is not None or key not in ("config_version", "manifest_path", "source")
-                },
-                **progress,
-                **({"collection_counts": counts} if counts else {}),
-                "directory": db.get(conn, db.roots, work["root_id"])["directory"],
+            root = db.get(conn, db.roots, work["root_id"])
+            return self._format_work(work, root["directory"], current, current_dirs)
+
+    def work_page(self, limit=50, cursor=None):
+        if not 1 <= limit <= 200:
+            raise Problem("invalid_page", "limit 范围为 1—200")
+        statement = select(db.works)
+        if cursor:
+            statement = statement.where(db.works.c.id > cursor)
+        with self.database.read() as conn:
+            rows = db.many(conn, statement.order_by(db.works.c.id).limit(limit + 1))
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            if not page_rows:
+                return {"items": [], "next_cursor": None}
+            work_ids = [w["id"] for w in page_rows]
+            root_ids = [w["root_id"] for w in page_rows]
+            roots = {
+                r["id"]: r["directory"]
+                for r in db.many_in(conn, select(db.roots), db.roots.c.id, root_ids)
             }
+            all_tasks = db.many_in(
+                conn,
+                select(
+                    db.ledgers.c.work_id,
+                    db.tasks.c.id,
+                    db.tasks.c.status,
+                    db.tasks.c.snapshot,
+                ).join(db.tasks, db.ledgers.c.current_task_id == db.tasks.c.id),
+                db.ledgers.c.work_id,
+                work_ids,
+            )
+            collections.attach(conn, all_tasks)
+            tasks_by_work: dict[str, list[dict]] = {wid: [] for wid in work_ids}
+            for task in all_tasks:
+                tasks_by_work[task["work_id"]].append(task)
+            all_dirs = db.many_in(
+                conn,
+                select(
+                    db.directory_ledgers.c.work_id,
+                    db.directory_operations.c.id,
+                    db.directory_operations.c.status,
+                ).join(
+                    db.directory_operations,
+                    db.directory_ledgers.c.current_operation_id == db.directory_operations.c.id,
+                ),
+                db.directory_ledgers.c.work_id,
+                work_ids,
+            )
+            dirs_by_work: dict[str, list[dict]] = {wid: [] for wid in work_ids}
+            for op in all_dirs:
+                dirs_by_work[op["work_id"]].append(op)
+            items = [
+                self._format_work(
+                    w, roots[w["root_id"]], tasks_by_work[w["id"]], dirs_by_work[w["id"]]
+                )
+                for w in page_rows
+            ]
+        return {
+            "items": items,
+            "next_cursor": page_rows[-1]["id"] if has_more else None,
+        }
+
+    def _task_in_conn(self, conn, task_id):
+        task = db.get(conn, db.tasks, task_id)
+        task["attempt"] = (
+            db.get(conn, db.attempts, task["current_attempt_id"])
+            if task["current_attempt_id"]
+            else None
+        )
+        task["receipt"] = db.one(conn, select(db.receipts).where(db.receipts.c.task_id == task_id))
+        if task["attempt"] and task["snapshot"]["target"]["platform"] == "fake":
+            task["evidence_ref"] = f"fake://{task['attempt']['execution_id']}/observation"
+        collections.attach(conn, [task])
+        self.restore_manifests(conn, [task])
+        return task
 
     def task(self, task_id):
         with self.database.read() as conn:
-            task = db.get(conn, db.tasks, task_id)
-            task["attempt"] = (
-                db.get(conn, db.attempts, task["current_attempt_id"])
-                if task["current_attempt_id"]
-                else None
-            )
-            task["receipt"] = db.one(
-                conn, select(db.receipts).where(db.receipts.c.task_id == task_id)
-            )
-            if task["attempt"] and task["snapshot"]["target"]["platform"] == "fake":
-                task["evidence_ref"] = f"fake://{task['attempt']['execution_id']}/observation"
-            collections.attach(conn, [task])
-            self.restore_manifests(conn, [task])
-            return task
+            return self._task_in_conn(conn, task_id)
+
+    def task_detail(self, task_id, remote_queries):
+        """单只读事务内装配任务详情与可执行动作，直接复用已加载对象。"""
+        with self.database.read() as conn:
+            data = self._task_in_conn(conn, task_id)
+            actions = self._available_actions_in_conn(conn, data, attempt=data["attempt"])
+            if data.get("collection"):
+                retryable = data["collection"]["state"] in ("failed", "uncertain")
+                actions["collection/retry"] = {
+                    "allowed": retryable,
+                    "reason": None if retryable else "当前无需重试归集",
+                }
+                if retryable:
+                    sequence = collections.confirmation_sequence(conn, task_id)
+                    if sequence is not None:
+                        actions["collection/retry"]["confirmation_sequence"] = sequence
+            query_reason = None
+            try:
+                remote_queries.prepare(
+                    task_id,
+                    conn=conn,
+                    task=data,
+                    attempt=data["attempt"],
+                    receipt=data["receipt"],
+                )
+            except Problem as exc:
+                query_reason = exc.message
+            actions["query"] = {"allowed": query_reason is None, "reason": query_reason}
+            return {**data, "available_actions": actions}
 
     def _directory_actions(self, conn, op):
         ledger = db.get(conn, db.directory_ledgers, op["ledger_id"])
@@ -1680,31 +1896,49 @@ class Service:
             }.items()
         }
 
+    def _directory_operation_in_conn(self, conn, operation_id):
+        op = db.get(conn, db.directory_operations, operation_id)
+        op["attempt"] = (
+            db.get(conn, db.directory_attempts, op["current_attempt_id"])
+            if op["current_attempt_id"]
+            else None
+        )
+        op["engine_operation"] = db.one(
+            conn,
+            select(db.engine_operations).where(
+                db.engine_operations.c.directory_operation_id == operation_id,
+                db.engine_operations.c.submission_round == op["submission_round"],
+            ),
+        )
+        op["available_actions"] = self._directory_actions(conn, op)
+        self.restore_manifests(conn, [op])
+        return op
+
     def directory_operation(self, operation_id):
         with self.database.read() as conn:
-            op = db.get(conn, db.directory_operations, operation_id)
-            op["attempt"] = (
-                db.get(conn, db.directory_attempts, op["current_attempt_id"])
-                if op["current_attempt_id"]
-                else None
-            )
-            op["engine_operation"] = db.one(
-                conn,
-                select(db.engine_operations).where(
-                    db.engine_operations.c.directory_operation_id == operation_id,
-                    db.engine_operations.c.submission_round == op["submission_round"],
-                ),
-            )
-            op["available_actions"] = self._directory_actions(conn, op)
-            self.restore_manifests(conn, [op])
-            return op
+            return self._directory_operation_in_conn(conn, operation_id)
 
-    def _cancel_directory_in_tx(self, conn, operation_id, at):
-        op = db.get(conn, db.directory_operations, operation_id)
+    def directory_operation_detail(self, operation_id, remote_queries):
+        """单只读事务内装配目录操作详情与远端查询资格。"""
+        with self.database.read() as conn:
+            data = self._directory_operation_in_conn(conn, operation_id)
+            actions = dict(data["available_actions"])
+            query_reason = None
+            try:
+                remote_queries.prepare_directory(
+                    operation_id, conn=conn, op=data, attempt=data["attempt"]
+                )
+            except Problem as exc:
+                query_reason = exc.message
+            actions["query"] = {"allowed": query_reason is None, "reason": query_reason}
+            return {**data, "available_actions": actions}
+
+    def _cancel_directory_in_tx(self, conn, operation_id, at, *, op=None):
+        op = op if op is not None else db.get(conn, db.directory_operations, operation_id)
         acted = False
         if op["status"] not in TERMINAL:
             if op["status"] in ("WAITING_DEPENDENCY", "QUEUED", "RETRY_WAIT"):
-                directory_state(conn, op, "CANCELLED", at, cancel_requested_at=at)
+                op = directory_state(conn, op, "CANCELLED", at, cancel_requested_at=at)
                 cascade_block_dependents(conn, operation_id, "parent_directory_cancelled", at)
                 acted = True
             elif op["cancel_requested_at"] is None:
@@ -1721,8 +1955,14 @@ class Service:
                     directory_attempt_id=op["current_attempt_id"],
                     at=at,
                 )
+                op = {
+                    **op,
+                    "cancel_requested_at": at,
+                    "updated_at": at,
+                    "version": op["version"] + 1,
+                }
                 acted = True
-        return db.get(conn, db.directory_operations, operation_id), acted
+        return op, acted
 
     def cancel_directory_operation(self, operation_id, key, request):
         def action(conn, _):
@@ -1943,6 +2183,7 @@ class Service:
                 conn,
                 select(db.events)
                 .where(
+                    db.events.c.aggregate_id == operation_id,
                     db.events.c.directory_operation_id == operation_id,
                     db.events.c.sequence > after,
                 )
@@ -1964,8 +2205,19 @@ class Service:
             except ValueError as exc:
                 raise Problem("invalid_cursor", "批次分页游标无效") from exc
         b = db.submission_batches.c
+        title_expr = func.coalesce(
+            b.manifest_snapshot[("manifest", "work", "title")].as_string(),
+            b.manifest_snapshot[("work", "title")].as_string(),
+        ).label("title")
         with self.database.read() as conn:
-            query = select(b)
+            query = select(
+                b.id,
+                b.work_id,
+                title_expr,
+                b.kind,
+                b.execution_type,
+                b.created_at,
+            )
             if work_id:
                 query = query.where(b.work_id == work_id)
             if cursor_pair is not None:
@@ -1981,14 +2233,16 @@ class Service:
             task_ids: set[str] = set()
             dir_ids: set[str] = set()
             if batch_ids:
-                for member in db.many(
+                for member in db.many_in(
                     conn,
                     select(
                         db.batch_members.c.batch_id,
                         db.batch_members.c.member_kind,
                         db.batch_members.c.task_id,
                         db.batch_members.c.directory_operation_id,
-                    ).where(db.batch_members.c.batch_id.in_(batch_ids)),
+                    ),
+                    db.batch_members.c.batch_id,
+                    batch_ids,
                 ):
                     members_by_batch[member["batch_id"]].append(member)
                     if member["task_id"]:
@@ -1998,11 +2252,11 @@ class Service:
             task_status = (
                 {
                     r["id"]: r["status"]
-                    for r in db.many(
+                    for r in db.many_in(
                         conn,
-                        select(db.tasks.c.id, db.tasks.c.status).where(
-                            db.tasks.c.id.in_(list(task_ids))
-                        ),
+                        select(db.tasks.c.id, db.tasks.c.status),
+                        db.tasks.c.id,
+                        task_ids,
                     )
                 }
                 if task_ids
@@ -2011,11 +2265,11 @@ class Service:
             dir_status = (
                 {
                     r["id"]: r["status"]
-                    for r in db.many(
+                    for r in db.many_in(
                         conn,
-                        select(
-                            db.directory_operations.c.id, db.directory_operations.c.status
-                        ).where(db.directory_operations.c.id.in_(list(dir_ids))),
+                        select(db.directory_operations.c.id, db.directory_operations.c.status),
+                        db.directory_operations.c.id,
+                        dir_ids,
                     )
                 }
                 if dir_ids
@@ -2036,19 +2290,11 @@ class Service:
                 and m["directory_operation_id"] in dir_status
             ]
             progress = aggregate(t_statuses + d_statuses)
-            snap = row.get("manifest_snapshot") or {}
-            manifest = (
-                snap.get("manifest")
-                if isinstance(snap, dict) and isinstance(snap.get("manifest"), dict)
-                else snap
-            )
-            work_meta = manifest.get("work") if isinstance(manifest, dict) else None
-            title = work_meta.get("title") if isinstance(work_meta, dict) else None
             items.append(
                 {
                     "id": row["id"],
                     "work_id": row["work_id"],
-                    "title": title,
+                    "title": row["title"],
                     "kind": row["kind"],
                     "execution_type": row["execution_type"],
                     "created_at": row["created_at"],
@@ -2079,7 +2325,7 @@ class Service:
             task_map = (
                 {
                     row["id"]: row
-                    for row in db.many(conn, select(db.tasks).where(db.tasks.c.id.in_(task_ids)))
+                    for row in db.many_in(conn, select(db.tasks), db.tasks.c.id, task_ids)
                 }
                 if task_ids
                 else {}
@@ -2087,11 +2333,11 @@ class Service:
             dir_map = (
                 {
                     row["id"]: row
-                    for row in db.many(
+                    for row in db.many_in(
                         conn,
-                        select(db.directory_operations).where(
-                            db.directory_operations.c.id.in_(dir_ids)
-                        ),
+                        select(db.directory_operations),
+                        db.directory_operations.c.id,
+                        dir_ids,
                     )
                 }
                 if dir_ids
@@ -2131,14 +2377,34 @@ class Service:
             # 确保同一批次内自有子项落为 CANCELLED，同时仍对其余外部依赖级联 BLOCKED。
             task_members = [m for m in members if m["member_kind"] == "task"]
             dir_members = [m for m in members if m["member_kind"] == "directory_operation"]
+            task_map = {
+                row["id"]: row
+                for row in db.many_in(
+                    conn,
+                    select(db.tasks),
+                    db.tasks.c.id,
+                    [m["task_id"] for m in task_members],
+                )
+            }
+            dir_map = {
+                row["id"]: row
+                for row in db.many_in(
+                    conn,
+                    select(db.directory_operations),
+                    db.directory_operations.c.id,
+                    [m["directory_operation_id"] for m in dir_members],
+                )
+            }
             for member in task_members:
+                tid = member["task_id"]
                 task, acted = self._cancel_task_in_tx(
-                    conn, member["task_id"], at, allow_barrier_skip=True
+                    conn, tid, at, allow_barrier_skip=True, task=task_map.get(tid)
                 )
                 if acted:
                     cancelled_tasks.append(task["id"])
             for member in reversed(dir_members):
-                op, acted = self._cancel_directory_in_tx(conn, member["directory_operation_id"], at)
+                did = member["directory_operation_id"]
+                op, acted = self._cancel_directory_in_tx(conn, did, at, op=dir_map.get(did))
                 if acted:
                     cancelled_dirs.append(op["id"])
             cancelled_dirs.reverse()
@@ -2182,7 +2448,11 @@ class Service:
             items = db.many(
                 conn,
                 select(db.events)
-                .where(db.events.c.task_id == task_id, db.events.c.sequence > after)
+                .where(
+                    db.events.c.aggregate_id == task_id,
+                    db.events.c.task_id == task_id,
+                    db.events.c.sequence > after,
+                )
                 .order_by(db.events.c.sequence)
                 .limit(limit),
             )

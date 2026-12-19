@@ -13,6 +13,9 @@ import ManifestView from '../works/ManifestView.vue'
 const route = useRoute()
 const id = String(route.params.id)
 const path = '/tasks/' + id
+const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
+const AUTO_ADVANCING_COLLECTION_STATES = new Set(['pending', 'uncertain'])
+const PROGRESS_EVENTS = new Set(['engine.progress', 'host.progress'])
 const task = ref<Task>()
 const error = ref('')
 const actionError = ref('')
@@ -25,7 +28,7 @@ const rationale = ref('')
 const evidence = ref('')
 const candidateAid = ref<number>()
 const confirmable = computed(() => task.value?.available_actions?.['collection/retry']?.confirmation_sequence)
-const records = ref<Record<string, unknown>[][]>([])
+const records = ref<Record<string, unknown>[][]>([[], [], []])
 const events = ref<TaskEvent[]>([])
 const disconnected = ref(false)
 const categories = [{ path: 'attempts', label: '执行尝试' }, { path: 'queries', label: '远端查询' },
@@ -39,12 +42,49 @@ const needsBilibiliVerification = computed(() => {
   const history = attempt?.result?.history ?? Object.values(attempt?.execution?.observed_events ?? {})
   return history.some(event => event.phase === 'submit_response' && event.details?.code === 601)
 })
+type RefreshScope = {
+  events: boolean
+  attempts: boolean
+  queries: boolean
+  resolutions: boolean
+}
+const FULL_SCOPE: RefreshScope = { events: true, attempts: true, queries: true, resolutions: true }
 let stream: EventSource | undefined
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
+let pendingRefresh: RefreshScope | undefined
 let after = 0
 let alive = true
-let issued = 0
+let detailIssued = 0
+const categoryIssued = [0, 0, 0]
 let intent: { signature: string; key: string } | undefined
+
+function needsStream(detail?: Task) {
+  if (!detail) return false
+  if (!TERMINAL_TASK_STATES.has(detail.status)) return true
+  // 仅当任务已成功且 B 站归集待办仍处于后台自动推进态（pending / uncertain）时继续维持 SSE；
+  // 失败/取消/过期/阻塞/待核验任务的 awaiting_upload 不会自动推进，不维持空转连接。
+  return (
+    detail.status === 'SUCCEEDED' &&
+    !!detail.collection &&
+    AUTO_ADVANCING_COLLECTION_STATES.has(detail.collection.state)
+  )
+}
+
+function closeStream() {
+  if (stream) {
+    stream.close()
+    stream = undefined
+  }
+  disconnected.value = false
+}
+
+function cancelScheduledRefresh() {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer)
+    refreshTimer = undefined
+  }
+  pendingRefresh = undefined
+}
 
 function merge(incoming: TaskEvent[]) {
   const known = new Map(events.value.map(event => [event.sequence, event]))
@@ -64,13 +104,40 @@ async function catchUp() {
     cursor = value.next_sequence
   }
 }
-function refresh(withEvents = false) {
+
+function scopeForEvent(eventType: string): RefreshScope | null {
+  if (PROGRESS_EVENTS.has(eventType)) return null
+  return {
+    events: false,
+    attempts:
+      eventType.startsWith('attempt.') ||
+      eventType.startsWith('recovery.') ||
+      eventType.startsWith('host.') ||
+      eventType.startsWith('engine.') ||
+      (eventType.startsWith('task.') &&
+        eventType !== 'task.remote_queried' &&
+        eventType !== 'task.resolved'),
+    queries: eventType === 'task.remote_queried',
+    resolutions: eventType === 'task.resolved',
+  }
+}
+
+function refresh(scope: Partial<RefreshScope> = {}) {
+  pendingRefresh = {
+    events: (pendingRefresh?.events ?? false) || !!scope.events,
+    attempts: (pendingRefresh?.attempts ?? false) || !!scope.attempts,
+    queries: (pendingRefresh?.queries ?? false) || !!scope.queries,
+    resolutions: (pendingRefresh?.resolutions ?? false) || !!scope.resolutions,
+  }
   if (refreshTimer) clearTimeout(refreshTimer)
   refreshTimer = setTimeout(() => {
+    const nextScope = pendingRefresh ?? FULL_SCOPE
+    pendingRefresh = undefined
     refreshTimer = undefined
-    void load(withEvents)
+    void load(nextScope.events, nextScope)
   }, 300)
 }
+
 function watchStream() {
   if (!alive || stream) return
   stream = eventStream(id, after)
@@ -78,30 +145,64 @@ function watchStream() {
     const item = JSON.parse((event as MessageEvent).data) as TaskEvent
     merge([item])
     after = Math.max(after, item.sequence)
-    refresh()
+    const scope = scopeForEvent(item.type)
+    if (scope) refresh(scope)
   })
   stream.onopen = () => { disconnected.value = false }
-  stream.onerror = () => { disconnected.value = true; refresh(true) }
+  stream.onerror = () => {
+    if (!alive || !needsStream(task.value)) {
+      closeStream()
+      return
+    }
+    disconnected.value = true
+    refresh(FULL_SCOPE)
+  }
 }
-async function load(withEvents = false) {
-  const query = ++issued
+
+function syncStream(detail?: Task) {
+  if (needsStream(detail)) watchStream()
+  else closeStream()
+}
+
+async function load(withEvents = false, scope?: Partial<RefreshScope>) {
+  const isFullReload = !scope
+  if (isFullReload) cancelScheduledRefresh()
+  const detailSeq = ++detailIssued
+  const wanted = [
+    scope?.attempts ?? true,
+    scope?.queries ?? true,
+    scope?.resolutions ?? true,
+  ]
+  const catSeqs = wanted.map((flag, idx) => (flag ? ++categoryIssued[idx] : 0))
   try {
     if (withEvents) await catchUp()
-    const [detail, ...pages] = await Promise.all([
-      get<Task>(path), ...categories.map(item => get<Page<Record<string, unknown>>>(path + '/' + item.path)),
-    ])
-    if (!alive || query !== issued) return
+    const detailPromise = get<Task>(path)
+    const categoryPromises = categories.map((item, idx) =>
+      wanted[idx]
+        ? get<Page<Record<string, unknown>>>(path + '/' + item.path).then(page => page.items)
+        : Promise.resolve(null),
+    )
+    const [detail, ...pages] = await Promise.all([detailPromise, ...categoryPromises])
+    if (!alive) return
+    pages.forEach((items, idx) => {
+      if (items !== null && catSeqs[idx] === categoryIssued[idx]) {
+        const next = records.value.slice()
+        next[idx] = items
+        records.value = next
+      }
+    })
+    if (detailSeq !== detailIssued) return
     const before = task.value?.status
     task.value = detail
-    records.value = pages.map(page => page.items)
     error.value = ''
     if (before && before !== detail.status) notify('task-updated', id, detail.status)
-    watchStream()
-  } catch (failure) { if (alive && query === issued) error.value = message(failure) }
-  finally { if (alive && query === issued) loading.value = false }
+    syncStream(detail)
+  } catch (failure) { if (alive && detailSeq === detailIssued) error.value = message(failure) }
+  finally { if (alive && detailSeq === detailIssued) loading.value = false }
 }
 async function execute() {
   if (!task.value || !operation.value || busy.value) return
+  cancelScheduledRefresh()
   const name = operation.value
   const body = name === 'resolve' ? {
     expected_task_version: task.value.version,
@@ -128,8 +229,8 @@ async function execute() {
 onMounted(() => load(true))
 onUnmounted(() => {
   alive = false
-  stream?.close()
-  if (refreshTimer) clearTimeout(refreshTimer)
+  closeStream()
+  cancelScheduledRefresh()
 })
 </script>
 <template>

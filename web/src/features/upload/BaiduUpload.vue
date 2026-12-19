@@ -16,6 +16,7 @@ import { usePreview } from '../../shared/usePreview'
 import type { Account, BatchSummary, DraftPreviewResponse, Page, Platform, RemoteDirectoryItem, RemoteDirectoryListing } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
 import { date, formatBytes, message, shortId } from '../../shared/display'
+import Pager from '../../shared/Pager.vue'
 import Status from '../../shared/Status.vue'
 import { waitingReason } from '../accounts/accountState'
 import { useSubmissions, type SubmissionEntry } from '../works/pendingSubmission'
@@ -54,8 +55,21 @@ const browserBusy = ref(false)
 const browserError = ref('')
 
 // 草稿、预览与持久化原请求状态（私有目录保存，不向原文件夹写入 upload.yaml）
+const PREVIEW_PAGE_SIZE = 100
 const draftId = ref<string | null>(null)
 const preview = ref<DraftPreviewResponse | null>(null)
+const previewDirPage = ref(1)
+const previewFilePage = ref(1)
+const pagedPreviewDirs = computed(() => {
+  const list = preview.value?.directories ?? []
+  const start = (previewDirPage.value - 1) * PREVIEW_PAGE_SIZE
+  return list.slice(start, start + PREVIEW_PAGE_SIZE)
+})
+const pagedPreviewFiles = computed(() => {
+  const list = preview.value?.files ?? []
+  const start = (previewFilePage.value - 1) * PREVIEW_PAGE_SIZE
+  return list.slice(start, start + PREVIEW_PAGE_SIZE)
+})
 const { previewBusy, progressText, stalled, runPreview, cancelPreview } = usePreview(true)
 const pickerBusy = ref(false)
 const submitBusy = ref(false)
@@ -95,6 +109,11 @@ function closeBrowser() {
   browserItems.value = []
   browserError.value = ''
 }
+
+watch(preview, () => {
+  previewDirPage.value = 1
+  previewFilePage.value = 1
+})
 
 watch(canBrowse, allowed => { if (!allowed) closeBrowser() })
 
@@ -602,7 +621,7 @@ onBeforeUnmount(() => {
         <table>
           <thead><tr><th>本地相对路径</th><th>目标网盘路径</th><th>类型</th></tr></thead>
           <tbody>
-            <tr v-for="d in preview.directories" :key="d.directory_id">
+            <tr v-for="d in pagedPreviewDirs" :key="d.directory_id">
               <td><code>{{ d.relative_path }}</code></td>
               <td><code>{{ d.remote_path }}</code></td>
               <td>{{ d.is_empty ? '空目录（保留）' : '目录' }}</td>
@@ -610,6 +629,12 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+      <Pager
+        v-model:page="previewDirPage"
+        :total="preview.directories.length"
+        :page-size="PREVIEW_PAGE_SIZE"
+        label="预览目录分页"
+      />
     </details>
 
     <details v-if="preview.files.length" open style="margin-top: 10px">
@@ -618,7 +643,7 @@ onBeforeUnmount(() => {
         <table>
           <thead><tr><th>本地相对路径</th><th>目标网盘路径</th><th>大小</th></tr></thead>
           <tbody>
-            <tr v-for="f in preview.files" :key="f.asset_id">
+            <tr v-for="f in pagedPreviewFiles" :key="f.asset_id">
               <td><code>{{ f.relative_path }}</code></td>
               <td><code>{{ f.remote_path }}</code></td>
               <td>{{ f.is_zero_byte ? '0 B（空文件）' : formatBytes(f.size) }}</td>
@@ -626,6 +651,12 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+      <Pager
+        v-model:page="previewFilePage"
+        :total="preview.files.length"
+        :page-size="PREVIEW_PAGE_SIZE"
+        label="预览文件分页"
+      />
     </details>
 
     <div class="row" style="margin-top: 16px">

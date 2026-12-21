@@ -1260,6 +1260,101 @@ def read_migration_state(data_dir: Path) -> dict | None:
     return value
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def is_relocated_portable_state_root(configured_root: Path, default_sibling: Path) -> bool:
+    """判断便携版配置中的 state_root 是否指向整目录复制前的旧便携默认私有目录。
+
+    仅当满足以下全部条件时返回 True（其余场景保留为显式外部 state_root）：
+    1. 配置路径与当前目标工作区的默认同级私有目录互不包含且不是同一路径；
+    2. 末级目录名与默认同级私有目录名一致（bilibili-private / baidu-private）；
+    3. 当前目标工作区已存在本地默认同级私有目录，或原配置父目录本身是另一个便携工作区
+       （含 core/、engine.json 或 baidu-engine.json）。
+    """
+    try:
+        norm_configured = Path(lexical_root(str(configured_root)))
+        norm_default = Path(lexical_root(str(default_sibling)))
+    except Problem:
+        return False
+    if norm_configured.is_relative_to(norm_default) or norm_default.is_relative_to(norm_configured):
+        return False
+    if norm_configured.name.lower() != norm_default.name.lower():
+        return False
+    if _safe_is_dir(default_sibling):
+        return True
+    old_parent = norm_configured.parent
+    if old_parent == norm_configured:
+        return False
+    return (
+        _safe_is_dir(old_parent / "core")
+        or _safe_is_file(old_parent / "engine.json")
+        or _safe_is_file(old_parent / "baidu-engine.json")
+    )
+
+
+def _is_regular_file_under(root: Path, candidate: Path) -> bool:
+    """校验候选文件为普通文件且从 root 到文件本身不存在符号链接或重解析点。"""
+    if not candidate.is_file():
+        return False
+    current = candidate
+    while True:
+        if is_reparse_point(current):
+            return False
+        if current == root:
+            break
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+    return True
+
+
+def _resolve_credential_file(root: Path, cred_ref: str) -> tuple[Path | None, Path]:
+    """按 B 站与百度两引擎真实存储规则解析凭据文件路径。
+
+    真实引擎均将相对文件名存放在 <state_root>/credentials/<credential_reference>；
+    同时兼容绝对路径、已带 credentials/ 前缀的相对路径及旧测试直放根目录格式，
+    拒绝路径穿越（..）、盘符相对路径、NTFS ADS（:）与符号链接。
+    """
+    if "\x00" in cred_ref:
+        return None, root / "credentials"
+    ref_path = Path(cred_ref)
+    if ref_path.is_absolute():
+        if ref_path.is_file() and not is_reparse_point(ref_path):
+            return ref_path, ref_path
+        return None, ref_path
+    if (
+        ":" in cred_ref
+        or ".." in ref_path.parts
+        or any(part in ("", ".") for part in ref_path.parts)
+    ):
+        return None, root / "credentials" / cred_ref
+    if len(ref_path.parts) == 1:
+        canonical_path = root / "credentials" / ref_path
+        if _is_regular_file_under(root, canonical_path):
+            return canonical_path, canonical_path
+        legacy_path = root / ref_path
+        if _is_regular_file_under(root, legacy_path):
+            return legacy_path, canonical_path
+        return None, canonical_path
+    direct_path = root / ref_path
+    if _is_regular_file_under(root, direct_path):
+        return direct_path, direct_path
+    return None, direct_path
+
+
 def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
     """备份同部署配套引擎配置、Core 请求与证据子目录及各平台私有目录（支持失败时完整还原）。"""
     companions = []
@@ -1373,14 +1468,19 @@ def _snapshot_companions(config, backup_dir: Path) -> list[dict]:
                     ) from exc
                 platform_for_prefix = "bilibili" if prefix == "engine" else "baidu"
                 default_sibling = sibling_bili if prefix == "engine" else sibling_baidu
+                effective_root = normalized_root
+                if is_portable_layout and is_relocated_portable_state_root(
+                    normalized_root, default_sibling
+                ):
+                    effective_root = default_sibling
                 is_unused_default_sibling = (
                     is_portable_layout
-                    and os.path.normcase(str(normalized_root))
+                    and os.path.normcase(str(Path(lexical_root(str(effective_root)))))
                     == os.path.normcase(str(Path(lexical_root(str(default_sibling)))))
                     and platform_for_prefix not in platforms_with_accounts
                 )
                 discovered_state_roots.append(
-                    (f"{prefix}-ext", normalized_root, not is_unused_default_sibling)
+                    (f"{prefix}-ext", effective_root, not is_unused_default_sibling)
                 )
         elif is_portable_layout and engine_file.parent == config.data_dir.parent:
             # 便携布局下记录升级前原本不存在的同级引擎配置，回退时清理本次升级新建的配置
@@ -1923,31 +2023,49 @@ def _verify_post_upgrade_references(config) -> None:
     bili_root = config.bilibili.state_root if config.bilibili is not None else None
     baidu_root = config.baidu.state_root if config.baidu is not None else None
     if config.data_dir.name.lower() == "core":
+        sibling_bili = config.data_dir.parent / "bilibili-private"
+        sibling_baidu = config.data_dir.parent / "baidu-private"
         bili_cfg_file = config.data_dir.parent / "engine.json"
         if bili_cfg_file.is_file():
             from upload_platform.adapters.bilibili.config import EngineConfig
 
             loaded_bili = EngineConfig.load(bili_cfg_file)
-            bili_root = loaded_bili.state_root
+            bili_root = (
+                sibling_bili
+                if is_relocated_portable_state_root(loaded_bili.state_root, sibling_bili)
+                else loaded_bili.state_root
+            )
+        elif bili_root is None and _safe_is_dir(sibling_bili):
+            bili_root = sibling_bili
         baidu_cfg_file = config.data_dir.parent / "baidu-engine.json"
         if baidu_cfg_file.is_file():
             from upload_platform.adapters.baidu.config import BaiduEngineConfig
 
             loaded_baidu = BaiduEngineConfig.load(baidu_cfg_file)
-            baidu_root = loaded_baidu.state_root
+            baidu_root = (
+                sibling_baidu
+                if is_relocated_portable_state_root(loaded_baidu.state_root, sibling_baidu)
+                else loaded_baidu.state_root
+            )
+        elif baidu_root is None and _safe_is_dir(sibling_baidu):
+            baidu_root = sibling_baidu
 
     for _acct_id, platform, cred_ref in platform_accounts:
         if not isinstance(cred_ref, str) or not cred_ref.strip():
             raise Problem("migration_failed", f"升级后 {platform} 账号缺少有效凭据引用", 503)
         root = bili_root if platform == "bilibili" else baidu_root
-        if root is not None and root.is_dir():
-            ref_path = Path(cred_ref)
-            if not ref_path.is_absolute():
-                ref_path = root / cred_ref
-            if not ref_path.is_file():
+        if root is not None:
+            if not root.is_dir():
                 raise Problem(
                     "migration_failed",
-                    f"升级后找不到 {platform} 账号引用的凭据文件，请核对私有目录\n{ref_path}",
+                    f"升级后找不到 {platform} 账号对应的私有目录，请核对配置\n{root}",
+                    503,
+                )
+            found_path, expected_path = _resolve_credential_file(root, cred_ref)
+            if found_path is None:
+                raise Problem(
+                    "migration_failed",
+                    f"升级后找不到 {platform} 账号引用的凭据文件，请核对私有目录\n{expected_path}",
                     503,
                 )
 

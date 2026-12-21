@@ -28,6 +28,7 @@ from upload_platform.infrastructure.migration import (
     V5_SCHEMA_VERSION,
     V6_SCHEMA_VERSION,
     inspect_database,
+    is_relocated_portable_state_root,
     read_migration_state,
     rollback_upgrade,
     upgrade_database,
@@ -523,8 +524,10 @@ class Portable:
         if isinstance(raw_root, str) and raw_root.strip():
             try:
                 candidate = stable_directory(raw_root, exists=True)
-                if candidate.parent != candidate and not any(
-                    within_either(candidate, other) for other in forbidden
+                if (
+                    candidate.parent != candidate
+                    and not is_relocated_portable_state_root(candidate, default_root)
+                    and not any(within_either(candidate, other) for other in forbidden)
                 ):
                     return candidate, existing
             except Problem:

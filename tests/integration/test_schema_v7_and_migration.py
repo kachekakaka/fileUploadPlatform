@@ -1611,3 +1611,226 @@ def test_v5_database_direct_upgrade_to_v7_and_rollback_to_v5(tmp_path):
     with closing(sqlite3.connect(cfg.database)) as conn:
         assert conn.execute("SELECT id FROM leases").fetchone()[0] == lease_uuid
         assert conn.execute("SELECT count(*) FROM outbox_events").fetchone()[0] == 1
+
+
+def test_v6_real_credentials_subdir_and_relocated_copy_drill(tmp_path, monkeypatch):
+    """回归：真实两引擎 <state_root>/credentials/<ref> 布局 + 整目录复制演练时旧 engine.json/baidu-engine.json 仍指向原目录。"""
+    import shutil
+    import socket
+
+    from upload_platform.infrastructure.migration import (
+        inspect_database,
+        rollback_upgrade,
+        upgrade_database,
+    )
+    from upload_platform.portable import Portable
+
+    prod_dir = tmp_path / "prod-upload-platform"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    seeded = _seed_v6_database(prod_dir / "core" / "core.sqlite3", work_dir)
+    dep = seeded["deployment_id"]
+
+    bili_ref = "290742778-d24ad7b9-82ad-4a0d-a8a3-89c3ad722011.json"
+    baidu_ref = "1516492853-e61a0c3f-5edb-48b7-b8ef-5cc0b374b91e.json"
+    with closing(sqlite3.connect(prod_dir / "core" / "core.sqlite3")) as conn:
+        conn.execute(
+            "UPDATE accounts SET remote_user_id='290742778', reference='bilibili:290742778', credential_reference=? WHERE platform='bilibili'",
+            (bili_ref,),
+        )
+        conn.execute(
+            "UPDATE accounts SET remote_user_id='1516492853', reference='baidu:1516492853', credential_reference=? WHERE platform='baidu'",
+            (baidu_ref,),
+        )
+        conn.commit()
+
+    # 仅在真实引擎的 credentials 子目录放置凭据（不在 state_root 根直放）
+    prod_bili_priv = prod_dir / "bilibili-private"
+    prod_baidu_priv = prod_dir / "baidu-private"
+    (prod_bili_priv / "credentials").mkdir(parents=True)
+    (prod_baidu_priv / "credentials").mkdir(parents=True)
+    (prod_bili_priv / "credentials" / bili_ref).write_text('{"bili":"real-v6"}', encoding="utf-8")
+    (prod_baidu_priv / "credentials" / baidu_ref).write_text(
+        '{"baidu":"real-v6"}', encoding="utf-8"
+    )
+
+    # 准备便携包目录与引擎占位文件，让 Portable._write_engine_configs 走真实代码路径（不打桩）
+    bundle = tmp_path / "bundle"
+    bili_eng_dir = bundle / "engines" / "bue-0.2.0-dev7"
+    baidu_eng_dir = bundle / "engines" / "bdu-0.2.0"
+    bili_eng_dir.mkdir(parents=True)
+    baidu_eng_dir.mkdir(parents=True)
+    (bili_eng_dir / "bilibili-upload-engine.exe").write_bytes(b"MZ")
+    (bili_eng_dir / "capabilities.json").write_text(
+        json.dumps(
+            {"protocol_version": 1, "engine_build_id": "bue-0.2.0-dev7", "submit_api": "web"}
+        ),
+        encoding="utf-8",
+    )
+    (baidu_eng_dir / "baidu-upload-engine.exe").write_bytes(b"MZ")
+    (baidu_eng_dir / "capabilities.json").write_text(
+        json.dumps(
+            {
+                "protocol_version": 1,
+                "engine_build_id": "bdu-0.2.0",
+                "chunk_concurrency": 1,
+                "implemented_conflict_fail": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 生产目录的旧配置指向 prod_dir 自身
+    (prod_dir / "engine.json").write_text(
+        json.dumps(
+            {
+                "executable": str(bili_eng_dir / "bilibili-upload-engine.exe"),
+                "build_id": "bue-0.2.0-dev7",
+                "state_root": str(prod_bili_priv),
+                "capabilities_file": str(bili_eng_dir / "capabilities.json"),
+                "allow_self_only": True,
+                "allow_hide_in_space": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (prod_dir / "baidu-engine.json").write_text(
+        json.dumps(
+            {
+                "executable": str(baidu_eng_dir / "baidu-upload-engine.exe"),
+                "build_id": "bdu-0.2.0",
+                "state_root": str(prod_baidu_priv),
+                "capabilities_file": str(baidu_eng_dir / "capabilities.json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 完整复制生产目录到独立演练目录，不改副本内旧 engine.json / baidu-engine.json（仍指 prod_dir）
+    drill_dir = tmp_path / "v6-drill" / "upload-platform"
+    shutil.copytree(prod_dir, drill_dir)
+
+    # 复制后故意删掉生产目录的百度凭据并改动生产 B 站凭据：若副本串看或回写生产目录必暴露
+    (prod_baidu_priv / "credentials" / baidu_ref).unlink()
+    (prod_bili_priv / "credentials" / bili_ref).write_text(
+        '{"bili":"prod-mutated"}', encoding="utf-8"
+    )
+    prod_bili_before = (prod_bili_priv / "credentials" / bili_ref).read_bytes()
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+    manager = Portable(bundle, tmp_path / "home", api_url=f"http://127.0.0.1:{free_port}")
+    monkeypatch.setattr(
+        manager,
+        "bundle_engines",
+        lambda: {
+            "release": "0.2.0-test",
+            "bilibili": ("bue-0.2.0-dev7", bili_eng_dir),
+            "baidu": ("bdu-0.2.0", baidu_eng_dir),
+        },
+    )
+
+    # 2. 经 Portable.upgrade 升级副本：必须自动重绑 state_root 到副本自身并通过 credentials 子目录校验
+    up = manager.upgrade(data_dir=drill_dir, expected_deployment=dep)
+    assert up["status"] == "upgraded"
+    assert up["deployment_id"] == dep
+    assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v7_current"
+
+    drill_bili_cfg = json.loads((drill_dir / "engine.json").read_text(encoding="utf-8"))
+    drill_baidu_cfg = json.loads((drill_dir / "baidu-engine.json").read_text(encoding="utf-8"))
+    assert (
+        Path(drill_bili_cfg["state_root"]).resolve() == (drill_dir / "bilibili-private").resolve()
+    )
+    assert Path(drill_baidu_cfg["state_root"]).resolve() == (drill_dir / "baidu-private").resolve()
+    assert drill_bili_cfg["allow_hide_in_space"] is True
+
+    # 核验 companion_backups 绝未把生产目录纳入备份（防止回退时覆盖生产目录）
+    mig_state = json.loads(
+        (drill_dir / "core" / "migration-state.json").read_text(encoding="utf-8")
+    )
+    for item in mig_state["companion_backups"]:
+        assert prod_dir.resolve() not in Path(item["source"]).resolve().parents
+        assert Path(item["source"]).resolve() != prod_dir.resolve()
+
+    # 3. 篡改副本凭据后执行 rollback：仅复原副本，生产目录零改动
+    (drill_dir / "baidu-private" / "credentials" / baidu_ref).write_text(
+        '{"mutated":true}', encoding="utf-8"
+    )
+    rb = manager.rollback(data_dir=drill_dir, expected_deployment=dep)
+    assert rb["status"] == "rolled_back"
+    assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v6_upgradeable"
+    assert json.loads(
+        (drill_dir / "baidu-private" / "credentials" / baidu_ref).read_text(encoding="utf-8")
+    ) == {"baidu": "real-v6"}
+    assert not (prod_baidu_priv / "credentials" / baidu_ref).exists()
+    assert (prod_bili_priv / "credentials" / bili_ref).read_bytes() == prod_bili_before
+
+    # 4. 不经 companion_finalizer 直接调用 upgrade_database 也应按副本本地目录校验并成功
+    direct_drill = tmp_path / "direct-drill" / "upload-platform"
+    shutil.copytree(drill_dir, direct_drill)
+    # 清理上轮回退状态文件以模拟干净副本
+    (direct_drill / "core" / "migration-state.json").unlink()
+    shutil.rmtree(direct_drill / "core" / "backups")
+    up_direct = upgrade_database(Config(direct_drill / "core"))
+    assert up_direct["status"] == "upgraded"
+    rb_direct = rollback_upgrade(Config(direct_drill / "core"), expected_deployment=dep)
+    assert rb_direct["status"] == "rolled_back"
+
+    # 5. 副本缺少百度凭据文件时应报 migration_failed 且指向副本 credentials 子目录（而非生产目录）
+    missing_cred_drill = tmp_path / "missing-cred-drill" / "upload-platform"
+    shutil.copytree(direct_drill, missing_cred_drill)
+    (missing_cred_drill / "core" / "migration-state.json").unlink()
+    shutil.rmtree(missing_cred_drill / "core" / "backups")
+    (missing_cred_drill / "baidu-private" / "credentials" / baidu_ref).unlink()
+    with pytest.raises(Problem) as missing_exc:
+        manager.upgrade(data_dir=missing_cred_drill, expected_deployment=dep)
+    assert missing_exc.value.code == "migration_failed"
+    assert "credentials" in missing_exc.value.message
+    assert str(missing_cred_drill / "baidu-private").lower() in missing_exc.value.message.lower()
+    assert str(prod_dir).lower() not in missing_exc.value.message.lower()
+
+    # 6. 副本漏拷贝 baidu-private（即便生产目录存在）也必须阻断升级，绝不串读生产目录
+    missing_dir_drill = tmp_path / "missing-dir-drill" / "upload-platform"
+    shutil.copytree(direct_drill, missing_dir_drill)
+    (missing_dir_drill / "core" / "migration-state.json").unlink()
+    shutil.rmtree(missing_dir_drill / "core" / "backups")
+    shutil.rmtree(missing_dir_drill / "baidu-private")
+    with pytest.raises(Problem) as missing_dir_exc:
+        manager.upgrade(data_dir=missing_dir_drill, expected_deployment=dep)
+    assert missing_dir_exc.value.code == "migration_failed"
+    assert str(missing_dir_drill / "baidu-private").lower() in missing_dir_exc.value.message.lower()
+    assert str(prod_dir).lower() not in missing_dir_exc.value.message.lower()
+
+    # 7. 兼容显式相对路径 credentials/<ref> 与绝对路径；拒绝路径穿越 ../
+    compat_drill = tmp_path / "compat-drill" / "upload-platform"
+    shutil.copytree(direct_drill, compat_drill)
+    (compat_drill / "core" / "migration-state.json").unlink()
+    shutil.rmtree(compat_drill / "core" / "backups")
+    abs_bili_cred = compat_drill / "bilibili-private" / "credentials" / bili_ref
+    with closing(sqlite3.connect(compat_drill / "core" / "core.sqlite3")) as conn:
+        conn.execute(
+            "UPDATE accounts SET credential_reference=? WHERE platform='bilibili'",
+            (str(abs_bili_cred),),
+        )
+        conn.execute(
+            "UPDATE accounts SET credential_reference=? WHERE platform='baidu'",
+            (f"credentials/{baidu_ref}",),
+        )
+        conn.commit()
+    assert manager.upgrade(data_dir=compat_drill, expected_deployment=dep)["status"] == "upgraded"
+
+    traversal_drill = tmp_path / "traversal-drill" / "upload-platform"
+    shutil.copytree(direct_drill, traversal_drill)
+    (traversal_drill / "core" / "migration-state.json").unlink()
+    shutil.rmtree(traversal_drill / "core" / "backups")
+    with closing(sqlite3.connect(traversal_drill / "core" / "core.sqlite3")) as conn:
+        conn.execute(
+            "UPDATE accounts SET credential_reference=? WHERE platform='baidu'",
+            ("../baidu-engine.json",),
+        )
+        conn.commit()
+    with pytest.raises(Problem) as trav_exc:
+        manager.upgrade(data_dir=traversal_drill, expected_deployment=dep)
+    assert trav_exc.value.code == "migration_failed"

@@ -1691,3 +1691,232 @@ def test_build_windows_zip_rejects_fixture_and_incomplete_baidu_inputs(tmp_path)
     assert "Missing Baidu engine notice: dependency-licenses.json" in (
         res_dep.stdout + res_dep.stderr
     )
+
+
+@pytest.mark.skipif(
+    not (BAIDU_RELEASE_DIR and BUE_RELEASE_DIR), reason="requires both release engines"
+)
+def test_p5_v6_real_copy_drill_upgrade_start_verify_stop_rollback(tmp_path):
+    """端到端回归：真实 credentials 子目录布局 + 整目录复制到新目录演练 upgrade → start --no-worker → stop → rollback。"""
+    schema_v6_sql = Path(__file__).resolve().parents[1] / "fixtures" / "schema-v6.sql"
+    bundle = _stage_local_portable_bundle(
+        tmp_path / "bundle",
+        release_name="dual-v6-copy-drill",
+        baidu_engine_dir=Path(BAIDU_RELEASE_DIR),
+    )
+    release = bundle / "release.json"
+    manifest = json.loads(release.read_text(encoding="utf-8"))
+    bili_src = Path(BUE_RELEASE_DIR)
+    manifest["engine_build_id"] = json.loads(
+        (bili_src / "capabilities.json").read_text(encoding="utf-8")
+    )["engine_build_id"]
+    release.write_text(json.dumps(manifest), encoding="utf-8")
+    bili_dest = bundle / "engines" / manifest["engine_build_id"]
+    bili_dest.mkdir(parents=True, exist_ok=True)
+    for name in ("capabilities.json", "bilibili-upload-engine.exe"):
+        shutil.copy2(bili_src / name, bili_dest / name)
+
+    # 1. 构造含真实双平台账号与 credentials 子目录的“生产” v6 工作区
+    prod_dir = tmp_path / "prod" / "upload-platform"
+    prod_core = prod_dir / "core"
+    prod_core.mkdir(parents=True)
+    dep = uid()
+    bili_ref = "290742778-d24ad7b9-82ad-4a0d-a8a3-89c3ad722011.json"
+    baidu_ref = "1516492853-e61a0c3f-5edb-48b7-b8ef-5cc0b374b91e.json"
+    with closing(sqlite3.connect(prod_core / "core.sqlite3")) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(schema_v6_sql.read_text(encoding="utf-8"))
+        conn.execute(
+            "INSERT INTO schema_version(id, version, deployment_id) VALUES ('core', 6, ?)",
+            (dep,),
+        )
+        conn.execute(
+            "INSERT INTO accounts(id, platform, reference, display_name, concurrency_limit, remote_user_id, credential_reference, enabled, version, preferences) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (uid(), "fake", "fake-default", "Fake Account", 1, None, None, 1, 1, "{}"),
+        )
+        conn.execute(
+            "INSERT INTO accounts(id, platform, reference, display_name, concurrency_limit, remote_user_id, credential_reference, enabled, version, preferences) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                uid(),
+                "bilibili",
+                "bilibili:290742778",
+                "真实B站号",
+                3,
+                "290742778",
+                bili_ref,
+                1,
+                1,
+                "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO accounts(id, platform, reference, display_name, concurrency_limit, remote_user_id, credential_reference, enabled, version, preferences) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                uid(),
+                "baidu",
+                "baidu:1516492853",
+                "真实百度号",
+                1,
+                "1516492853",
+                baidu_ref,
+                1,
+                1,
+                '{"default_remote_directory":"/"}',
+            ),
+        )
+        conn.commit()
+
+    prod_bili_priv = prod_dir / "bilibili-private"
+    prod_baidu_priv = prod_dir / "baidu-private"
+    (prod_bili_priv / "credentials").mkdir(parents=True)
+    (prod_baidu_priv / "credentials").mkdir(parents=True)
+    (prod_bili_priv / "credentials" / bili_ref).write_text('{"bili":"prod-v6"}', encoding="utf-8")
+    (prod_baidu_priv / "credentials" / baidu_ref).write_text(
+        '{"baidu":"prod-v6"}', encoding="utf-8"
+    )
+    (prod_dir / "engine.json").write_text(
+        json.dumps(
+            {
+                "executable": str(bili_dest / "bilibili-upload-engine.exe"),
+                "build_id": manifest["engine_build_id"],
+                "capabilities_file": str(bili_dest / "capabilities.json"),
+                "state_root": str(prod_bili_priv),
+                "allow_self_only": True,
+                "allow_hide_in_space": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (prod_dir / "baidu-engine.json").write_text(
+        json.dumps(
+            {
+                "executable": str(
+                    bundle
+                    / "engines"
+                    / manifest["baidu_engine_build_id"]
+                    / "baidu-upload-engine.exe"
+                ),
+                "build_id": manifest["baidu_engine_build_id"],
+                "capabilities_file": str(
+                    bundle / "engines" / manifest["baidu_engine_build_id"] / "capabilities.json"
+                ),
+                "state_root": str(prod_baidu_priv),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. 完整复制到独立演练目录（保留指向 prod_dir 的旧 engine.json / baidu-engine.json），随后破坏生产百度凭据防串读
+    drill_dir = tmp_path / "v6_drill" / "upload-platform"
+    shutil.copytree(prod_dir, drill_dir)
+    (prod_baidu_priv / "credentials" / baidu_ref).unlink()
+    prod_bili_bytes = (prod_bili_priv / "credentials" / bili_ref).read_bytes()
+
+    local_appdata = tmp_path / "local"
+    profile = "v6-drill-e2e"
+    url = f"http://127.0.0.1:{_free_port()}"
+    try:
+        # 3. portable_control upgrade
+        up = _run_control(
+            bundle,
+            "upgrade",
+            drill_dir,
+            local_appdata=local_appdata,
+            profile=profile,
+            api_url=url,
+            expected=dep,
+        )
+        assert up["status"] == "upgraded" and up["deployment_id"] == dep
+        assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v7_current"
+
+        # 确认 state_root 已刷新到演练目录且保留 allow_hide_in_space
+        drill_bili_cfg = json.loads((drill_dir / "engine.json").read_text(encoding="utf-8"))
+        drill_baidu_cfg = json.loads((drill_dir / "baidu-engine.json").read_text(encoding="utf-8"))
+        assert (
+            Path(drill_bili_cfg["state_root"]).resolve()
+            == (drill_dir / "bilibili-private").resolve()
+        )
+        assert (
+            Path(drill_baidu_cfg["state_root"]).resolve() == (drill_dir / "baidu-private").resolve()
+        )
+        assert drill_bili_cfg["allow_hide_in_space"] is True
+
+        # 确认 v7 25 个自定义索引完整
+        with closing(sqlite3.connect(drill_dir / "core" / "core.sqlite3")) as conn:
+            custom_indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            assert len(custom_indexes) == 25
+
+        # 4. portable_control start --no-worker 并核验账号与接口
+        started = _run_control(
+            bundle,
+            "start",
+            drill_dir,
+            local_appdata=local_appdata,
+            profile=profile,
+            api_url=url,
+            expected=dep,
+            no_worker=True,
+        )
+        assert started["status"] == "started" and started["worker_enabled"] is False
+        with httpx.Client(
+            base_url=url + "/api/v1",
+            headers={"X-Upload-Platform-Client": "cli-v1", "X-Upload-Platform-Deployment": dep},
+            trust_env=False,
+            timeout=10,
+        ) as client:
+            health = client.get("/system/health")
+            assert health.status_code == 200 and health.json()["deployment_id"] == dep
+
+            accounts_resp = client.get("/accounts")
+            assert accounts_resp.status_code == 200
+            accounts_body = accounts_resp.json()
+            refs = {item["reference"]: item for item in accounts_body["items"]}
+            assert refs["bilibili:290742778"]["credential_reference"] == bili_ref
+            assert refs["baidu:1516492853"]["credential_reference"] == baidu_ref
+            assert "state_root" not in accounts_resp.text
+
+            overview = client.get("/system/overview")
+            assert overview.status_code == 200
+            platforms_resp = client.get("/platforms")
+            assert platforms_resp.status_code == 200
+            platforms_map = {item["id"]: item for item in platforms_resp.json()["items"]}
+            assert platforms_map["bilibili"]["enabled"] is True
+            assert platforms_map["baidu"]["enabled"] is True
+            assert "items" in client.get("/tasks").json()
+            assert "items" in client.get("/batches").json()
+
+        # 5. portable_control stop
+        stopped = _run_control(
+            bundle,
+            "stop",
+            drill_dir,
+            local_appdata=local_appdata,
+            profile=profile,
+            api_url=url,
+            expected=dep,
+        )
+        assert stopped["status"] == "stopped"
+
+        # 6. portable_control rollback：演练目录回退至 v6，生产目录零改动
+        rolled = _run_control(
+            bundle,
+            "rollback",
+            drill_dir,
+            local_appdata=local_appdata,
+            profile=profile,
+            api_url=url,
+            expected=dep,
+        )
+        assert rolled["status"] == "rolled_back" and rolled["deployment_id"] == dep
+        assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v6_upgradeable"
+        assert (drill_dir / "baidu-private" / "credentials" / baidu_ref).is_file()
+        assert (drill_dir / "bilibili-private" / "credentials" / bili_ref).is_file()
+        assert not (prod_baidu_priv / "credentials" / baidu_ref).exists()
+        assert (prod_bili_priv / "credentials" / bili_ref).read_bytes() == prod_bili_bytes
+    finally:
+        _cleanup_isolated_profiles(local_appdata)

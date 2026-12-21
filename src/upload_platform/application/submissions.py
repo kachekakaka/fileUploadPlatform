@@ -16,11 +16,16 @@ from upload_platform.application.contracts import (
     Version,
 )
 from upload_platform.domain.core import Problem, uid, utc
-from upload_platform.infrastructure.files import lexical_root, open_asset, parse_yaml, root_path
+from upload_platform.infrastructure.files import (
+    decode_manifest_text,
+    lexical_root,
+    parse_yaml,
+    read_bounded_bytes,
+    root_path,
+)
 
 
 SCOPE = "POST:/submissions"
-YAML_LIMIT = 1024 * 1024
 PREVIEW_TTL = 600
 PREVIEW_LIMIT = 256
 SourceLabel = Annotated[str, Field(min_length=1, max_length=80)]
@@ -138,27 +143,23 @@ def local_root(value):
     return directory
 
 
-def _read_submission_bytes(paths):
+def _read_submission_bytes(paths, *, max_bytes=None):
     path = Path(paths.manifest_path)
     if path.name != "upload.yaml":
         raise Problem("invalid_path", "配置文件名必须是 upload.yaml")
     manifest_directory = local_root(path.parent)
     asset_root = local_root(paths.asset_root)
-    with open_asset(manifest_directory, path.name, fixed_root=True) as handle:
-        content = handle.read(YAML_LIMIT + 1)
-    if len(content) > YAML_LIMIT:
-        raise Problem("invalid_manifest", "配置超过 1 MiB")
+    content = read_bounded_bytes(
+        manifest_directory, path.name, fixed_root=True, max_bytes=max_bytes
+    )
     return content, str(asset_root), version(content)
 
 
-def read_submission_manifest(paths, expected=None):
-    content, root, revision = _read_submission_bytes(paths)
+def read_submission_manifest(paths, expected=None, *, max_bytes=None):
+    content, root, revision = _read_submission_bytes(paths, max_bytes=max_bytes)
     if expected is not None and revision != expected:
         raise Problem("version_conflict", "配置版本已变化，请重新预览或更新预期版本", 409)
-    try:
-        manifest = parse_yaml(content.decode("utf-8-sig"))
-    except UnicodeDecodeError as exc:
-        raise Problem("invalid_manifest", "配置必须使用 UTF-8 编码") from exc
+    manifest = parse_yaml(decode_manifest_text(content))
     return manifest, root, revision
 
 
@@ -204,7 +205,8 @@ class UnifiedSubmissions:
     ):
         if progress:
             progress("manifest")
-        manifest, root, revision = read_submission_manifest(paths, expected)
+        max_bytes = self.service.database.config.max_manifest_bytes
+        manifest, root, revision = read_submission_manifest(paths, expected, max_bytes=max_bytes)
         should_verify = (
             (not getattr(paths, "assets_verified", False))
             if verify_assets is None
@@ -251,7 +253,8 @@ class UnifiedSubmissions:
         progress=None,
     ):
         """仅供生成私有草稿的本次调用使用：复用同轮已核验素材元数据，避免重复扫盘。"""
-        content, root, revision = _read_submission_bytes(paths)
+        max_bytes = self.service.database.config.max_manifest_bytes
+        content, root, revision = _read_submission_bytes(paths, max_bytes=max_bytes)
         if content != written_bytes:
             raise Problem("version_conflict", "草稿已变化，请重新预览", 409)
         prepared = self._prepare_work(

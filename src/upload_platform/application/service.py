@@ -25,6 +25,7 @@ from upload_platform.domain.core import (
     canonical,
     timestamp,
     aggregate,
+    aggregate_counts,
     TERMINAL,
     DEFINITE,
     transition,
@@ -1270,10 +1271,10 @@ class Service:
         )
 
     @staticmethod
-    def matching_inline_source(paths, inline):
+    def matching_inline_source(paths, inline, *, max_bytes=None):
         # An inline caller can supply its own description even when the registered file is gone.
         try:
-            contents = read_submission_manifest(paths)
+            contents = read_submission_manifest(paths, max_bytes=max_bytes)
             if Manifest.model_validate(contents[0]).normalized() == inline.normalized():
                 return contents
         except (Problem, ValueError, OSError):
@@ -1306,12 +1307,13 @@ class Service:
         ):
             raise Problem("version_conflict", "作品登记位置已变化，请重新预览", 409)
         contents = None
+        max_bytes = self.database.config.max_manifest_bytes
         if work["manifest_path"] and lexical_root(directory) == lexical_root(root["directory"]):
             paths = SubmissionPaths(manifest_path=work["manifest_path"], asset_root=directory)
             contents = (
-                read_submission_manifest(paths, expected)
+                read_submission_manifest(paths, expected, max_bytes=max_bytes)
                 if inline is None
-                else self.matching_inline_source(paths, inline)
+                else self.matching_inline_source(paths, inline, max_bytes=max_bytes)
             )
         if contents is not None:
             manifest, directory, revision = contents
@@ -1330,7 +1332,7 @@ class Service:
         else:
             prepared = self.prepare_work(
                 directory,
-                inline if inline is not None else read_manifest(directory),
+                inline if inline is not None else read_manifest(directory, max_bytes=max_bytes),
                 selection=selection,
             )
         if prepared["manifest"]["work"]["id"] != work_id:
@@ -1686,19 +1688,58 @@ class Service:
         )
 
     @staticmethod
-    def _format_work(work, directory, current, current_dirs):
-        counts = {}
-        for item in current:
-            if "collection" in item:
-                state = item["collection"]["state"]
-                counts[state] = counts.get(state, 0) + 1
-        progress = aggregate(
-            [item["status"] for item in current] + [item["status"] for item in current_dirs]
-        )
-        if progress["status"] == "SUCCEEDED" and set(counts) - {"joined"}:
+    def _work_summaries(conn, work_ids):
+        status_by_work: dict[str, dict[str, int]] = {wid: {} for wid in work_ids}
+        col_by_work: dict[str, dict[str, int]] = {wid: {} for wid in work_ids}
+        if not work_ids:
+            return status_by_work, col_by_work
+        lg, t = db.ledgers.c, db.tasks.c
+        dl, d = db.directory_ledgers.c, db.directory_operations.c
+        cj = db.collection_jobs.c
+        col_name = t.snapshot["collection_name"].as_string()
+        col_state = func.coalesce(cj.state, "awaiting_upload").label("collection_state")
+        for part in db.chunks(work_ids):
+            for row in conn.execute(
+                select(lg.work_id, t.status, func.count().label("cnt"))
+                .select_from(db.ledgers.join(db.tasks, lg.current_task_id == t.id))
+                .where(lg.work_id.in_(part))
+                .group_by(lg.work_id, t.status)
+            ):
+                bucket = status_by_work[row.work_id]
+                bucket[row.status] = bucket.get(row.status, 0) + row.cnt
+            for row in conn.execute(
+                select(dl.work_id, d.status, func.count().label("cnt"))
+                .select_from(
+                    db.directory_ledgers.join(
+                        db.directory_operations, dl.current_operation_id == d.id
+                    )
+                )
+                .where(dl.work_id.in_(part))
+                .group_by(dl.work_id, d.status)
+            ):
+                bucket = status_by_work[row.work_id]
+                bucket[row.status] = bucket.get(row.status, 0) + row.cnt
+            for row in conn.execute(
+                select(lg.work_id, col_state, func.count().label("cnt"))
+                .select_from(
+                    db.ledgers.join(db.tasks, lg.current_task_id == t.id).outerjoin(
+                        db.collection_jobs, cj.task_id == t.id
+                    )
+                )
+                .where(lg.work_id.in_(part), col_name.is_not(None), col_name != "")
+                .group_by(lg.work_id, col_state)
+            ):
+                bucket = col_by_work[row.work_id]
+                bucket[row.collection_state] = bucket.get(row.collection_state, 0) + row.cnt
+        return status_by_work, col_by_work
+
+    @staticmethod
+    def _format_work(work, directory, status_counts, collection_counts):
+        progress = aggregate_counts(status_counts)
+        if progress["status"] == "SUCCEEDED" and set(collection_counts) - {"joined"}:
             progress["status"] = (
                 "NEEDS_ATTENTION"
-                if set(counts) & {"failed", "uncertain", "needs_id"}
+                if set(collection_counts) & {"failed", "uncertain", "needs_id"}
                 else "IN_PROGRESS"
             )
         return {
@@ -1708,31 +1749,18 @@ class Service:
                 if value is not None or key not in ("config_version", "manifest_path", "source")
             },
             **progress,
-            **({"collection_counts": counts} if counts else {}),
+            **({"collection_counts": collection_counts} if collection_counts else {}),
             "directory": directory,
         }
 
     def work(self, work_id):
         with self.database.read() as conn:
             work = db.get(conn, db.works, work_id)
-            current = db.many(
-                conn,
-                select(db.tasks.c.id, db.tasks.c.status, db.tasks.c.snapshot)
-                .join(db.ledgers, db.ledgers.c.current_task_id == db.tasks.c.id)
-                .where(db.ledgers.c.work_id == work_id),
-            )
-            current_dirs = db.many(
-                conn,
-                select(db.directory_operations.c.id, db.directory_operations.c.status)
-                .join(
-                    db.directory_ledgers,
-                    db.directory_ledgers.c.current_operation_id == db.directory_operations.c.id,
-                )
-                .where(db.directory_ledgers.c.work_id == work_id),
-            )
-            collections.attach(conn, current)
+            status_by_work, col_by_work = self._work_summaries(conn, [work_id])
             root = db.get(conn, db.roots, work["root_id"])
-            return self._format_work(work, root["directory"], current, current_dirs)
+            return self._format_work(
+                work, root["directory"], status_by_work[work_id], col_by_work[work_id]
+            )
 
     def work_page(self, limit=50, cursor=None):
         if not 1 <= limit <= 200:
@@ -1752,40 +1780,10 @@ class Service:
                 r["id"]: r["directory"]
                 for r in db.many_in(conn, select(db.roots), db.roots.c.id, root_ids)
             }
-            all_tasks = db.many_in(
-                conn,
-                select(
-                    db.ledgers.c.work_id,
-                    db.tasks.c.id,
-                    db.tasks.c.status,
-                    db.tasks.c.snapshot,
-                ).join(db.tasks, db.ledgers.c.current_task_id == db.tasks.c.id),
-                db.ledgers.c.work_id,
-                work_ids,
-            )
-            collections.attach(conn, all_tasks)
-            tasks_by_work: dict[str, list[dict]] = {wid: [] for wid in work_ids}
-            for task in all_tasks:
-                tasks_by_work[task["work_id"]].append(task)
-            all_dirs = db.many_in(
-                conn,
-                select(
-                    db.directory_ledgers.c.work_id,
-                    db.directory_operations.c.id,
-                    db.directory_operations.c.status,
-                ).join(
-                    db.directory_operations,
-                    db.directory_ledgers.c.current_operation_id == db.directory_operations.c.id,
-                ),
-                db.directory_ledgers.c.work_id,
-                work_ids,
-            )
-            dirs_by_work: dict[str, list[dict]] = {wid: [] for wid in work_ids}
-            for op in all_dirs:
-                dirs_by_work[op["work_id"]].append(op)
+            status_by_work, col_by_work = self._work_summaries(conn, work_ids)
             items = [
                 self._format_work(
-                    w, roots[w["root_id"]], tasks_by_work[w["id"]], dirs_by_work[w["id"]]
+                    w, roots[w["root_id"]], status_by_work[w["id"]], col_by_work[w["id"]]
                 )
                 for w in page_rows
             ]
@@ -2138,23 +2136,58 @@ class Service:
             action,
         )
 
-    def directory_event_page(self, operation_id, after=0, limit=50):
-        if after < 0 or not 1 <= limit <= 200:
+    @staticmethod
+    def _event_page(conn, *, aggregate_id, owner_col, after=None, before=None, limit=50):
+        if not 1 <= limit <= 200:
             raise Problem("invalid_cursor", "事件游标或 limit 无效")
+        if after is not None and before is not None:
+            raise Problem("invalid_cursor", "after_sequence 与 before_sequence 不能同时使用")
+        if after is not None and after < 0:
+            raise Problem("invalid_cursor", "事件游标或 limit 无效")
+        if before is not None and before <= 0:
+            raise Problem("invalid_cursor", "事件游标或 limit 无效")
+        base = select(db.events).where(
+            db.events.c.aggregate_id == aggregate_id,
+            owner_col == aggregate_id,
+        )
+        if after is not None:
+            rows = db.many(
+                conn,
+                base.where(db.events.c.sequence > after)
+                .order_by(db.events.c.sequence.asc())
+                .limit(limit + 1),
+            )
+            has_more = len(rows) > limit
+            items = rows[:limit]
+            next_sequence = items[-1]["sequence"] if items else after
+        else:
+            if before is not None:
+                base = base.where(db.events.c.sequence < before)
+            rows = db.many(
+                conn,
+                base.order_by(db.events.c.sequence.desc()).limit(limit + 1),
+            )
+            has_more = len(rows) > limit
+            items = list(reversed(rows[:limit]))
+            next_sequence = items[-1]["sequence"] if items else 0
+        return {
+            "items": items,
+            "next_sequence": next_sequence,
+            "earliest_sequence": items[0]["sequence"] if items else None,
+            "has_more": has_more,
+        }
+
+    def directory_event_page(self, operation_id, after=None, limit=50, *, before=None):
         with self.database.read() as conn:
             db.get(conn, db.directory_operations, operation_id)
-            items = db.many(
+            return self._event_page(
                 conn,
-                select(db.events)
-                .where(
-                    db.events.c.aggregate_id == operation_id,
-                    db.events.c.directory_operation_id == operation_id,
-                    db.events.c.sequence > after,
-                )
-                .order_by(db.events.c.sequence)
-                .limit(limit),
+                aggregate_id=operation_id,
+                owner_col=db.events.c.directory_operation_id,
+                after=after,
+                before=before,
+                limit=limit,
             )
-        return {"items": items, "next_sequence": items[-1]["sequence"] if items else after}
 
     def batch_list(self, *, limit: int = 20, cursor: str | None = None, work_id: str | None = None):
         from sqlalchemy import tuple_
@@ -2404,20 +2437,14 @@ class Service:
             "next_cursor": items[limit - 1]["id"] if len(items) > limit else None,
         }
 
-    def event_page(self, task_id, after=0, limit=50):
-        if after < 0 or not 1 <= limit <= 200:
-            raise Problem("invalid_cursor", "事件游标或 limit 无效")
+    def event_page(self, task_id, after=None, limit=50, *, before=None):
         with self.database.read() as conn:
             db.get(conn, db.tasks, task_id)
-            items = db.many(
+            return self._event_page(
                 conn,
-                select(db.events)
-                .where(
-                    db.events.c.aggregate_id == task_id,
-                    db.events.c.task_id == task_id,
-                    db.events.c.sequence > after,
-                )
-                .order_by(db.events.c.sequence)
-                .limit(limit),
+                aggregate_id=task_id,
+                owner_col=db.events.c.task_id,
+                after=after,
+                before=before,
+                limit=limit,
             )
-        return {"items": items, "next_sequence": items[-1]["sequence"] if items else after}

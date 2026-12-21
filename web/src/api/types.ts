@@ -229,6 +229,9 @@ export interface Task {
 export interface TaskEvent {
   id: string; sequence: number; type: string; created_at: number; payload: Record<string, unknown>
 }
+export interface TaskEventPage {
+  items: TaskEvent[]; next_sequence: number; earliest_sequence?: number | null; has_more: boolean
+}
 export interface Overview {
   version: string; api: string; database: string; data_directory: string
   workers: { id: string; pid: number; heartbeat_at: number; active: boolean }[]

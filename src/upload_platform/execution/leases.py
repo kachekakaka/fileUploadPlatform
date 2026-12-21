@@ -95,6 +95,117 @@ _CLAIM_PAGE_SIZE = 64
 # Worker 注册后顺手清理 7 天以上且无历史执行尝试引用的旧心跳记录（有界分批，不新增后台线程）。
 WORKER_STALE_PRUNE_SECONDS = 7 * 86400
 _WORKER_PRUNE_BATCH_LIMIT = 50
+# 高频重复分片进度阶段：observed_events 只保留当前阶段最新一条，events 表按阶段首尾与里程碑节流。
+_BAIDU_REPETITIVE_PHASES = frozenset({"hashing", "uploading_chunks"})
+_BILIBILI_REPETITIVE_PHASES = frozenset({"uploading"})
+_PROGRESS_EVENT_MIN_PCT_STEP = 5.0
+_PROGRESS_EVENT_MIN_SECONDS = 10.0
+
+
+def _chunk_progress(details: dict | None) -> tuple[int, int] | None:
+    if not isinstance(details, dict):
+        return None
+    completed = details.get("completed_chunks")
+    total = details.get("total_chunks")
+    if type(completed) is int and type(total) is int and total > 0:
+        return completed, total
+    return None
+
+
+def _compact_observed_events(
+    observed: dict,
+    *,
+    prev_phase: str,
+    prev_sequence: int,
+    phase: str,
+    sequence: int,
+    value: dict,
+    repetitive_phases: frozenset[str],
+) -> dict:
+    updated = dict(observed)
+    if phase in repetitive_phases and prev_phase == phase:
+        updated.pop(str(prev_sequence), None)
+    updated[str(sequence)] = value
+    return updated
+
+
+def _should_emit_progress_event(
+    execution: dict,
+    *,
+    prev_phase: str,
+    phase: str,
+    details: dict | None,
+    at: float,
+    repetitive_phases: frozenset[str],
+) -> tuple[bool, dict | None]:
+    if phase not in repetitive_phases:
+        return True, None
+    chunk = _chunk_progress(details)
+    pct = (chunk[0] * 100.0) / chunk[1] if chunk is not None else None
+    final_chunk = chunk is not None and chunk[0] >= chunk[1]
+    mark = execution.get("progress_event_mark")
+    emit = (
+        prev_phase != phase
+        or final_chunk
+        or not isinstance(mark, dict)
+        or mark.get("phase") != phase
+        or (
+            pct is not None
+            and isinstance(mark.get("pct"), (int, float))
+            and pct - mark["pct"] >= _PROGRESS_EVENT_MIN_PCT_STEP
+        )
+        or (
+            isinstance(mark.get("at"), (int, float))
+            and at - mark["at"] >= _PROGRESS_EVENT_MIN_SECONDS
+        )
+    )
+    if not emit:
+        return False, None
+    return True, {"phase": phase, "at": at, "pct": pct}
+
+
+def _record_observed_progress(
+    attempt: dict,
+    *,
+    sequence: int,
+    phase: str,
+    value: dict,
+    details: dict | None,
+    at: float,
+    repetitive_phases: frozenset[str],
+) -> tuple[bool, dict | None, bool]:
+    """校验阶段消息序号、折叠高频 observed_events 并计算是否需要写入 events 表。"""
+    observed = attempt["execution"].get("observed_events", {})
+    key = str(sequence)
+    if key in observed:
+        if observed[key] != value:
+            raise Problem("host_sequence", "同序号事件内容冲突", 409)
+        return True, None, False
+    if sequence <= attempt["host_sequence"]:
+        raise Problem("host_sequence", "阶段事件序号倒退", 409)
+    next_observed = _compact_observed_events(
+        observed,
+        prev_phase=attempt["phase"],
+        prev_sequence=attempt["host_sequence"],
+        phase=phase,
+        sequence=sequence,
+        value=value,
+        repetitive_phases=repetitive_phases,
+    )
+    emit_event, next_mark = _should_emit_progress_event(
+        attempt["execution"],
+        prev_phase=attempt["phase"],
+        phase=phase,
+        details=details,
+        at=at,
+        repetitive_phases=repetitive_phases,
+    )
+    next_execution = {**attempt["execution"], "observed_events": next_observed}
+    if next_mark is not None:
+        next_execution["progress_event_mark"] = next_mark
+    elif phase not in repetitive_phases:
+        next_execution.pop("progress_event_mark", None)
+    return False, next_execution, emit_event
 
 
 def _candidate_query(table, due_predicate, index_name):
@@ -607,24 +718,25 @@ class ExecutionStore:
                 raise Problem("host_phase", target.event_type_error, 409)
             if attempt["permission_at"] is None and message.phase != "finished":
                 raise Problem("host_phase", target.event_perm_error, 409)
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            key = str(message.sequence)
-            value = message.model_dump()
-            if key in observed:
-                if observed[key] != value:
-                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
-                return
-            if message.sequence <= attempt["host_sequence"]:
-                raise Problem("host_sequence", "阶段事件序号倒退", 409)
             at = self.clock()
-            observed[key] = value
+            replayed, next_execution, emit_event = _record_observed_progress(
+                attempt,
+                sequence=message.sequence,
+                phase=message.phase,
+                value=message.model_dump(),
+                details=message.details,
+                at=at,
+                repetitive_phases=_BAIDU_REPETITIVE_PHASES,
+            )
+            if replayed:
+                return
             conn.execute(
                 update(target.attempt_table)
                 .where(target.attempt_table.c.id == attempt["id"])
                 .values(
                     host_sequence=message.sequence,
                     phase=message.phase,
-                    execution={**attempt["execution"], "observed_events": observed},
+                    execution=next_execution,
                 )
             )
             eo_updates = {"updated_at": at}
@@ -637,18 +749,19 @@ class ExecutionStore:
                 .where(db.engine_operations.c.id == operation_id)
                 .values(**eo_updates)
             )
-            target.add_event(
-                conn,
-                owner["id"],
-                attempt["id"],
-                f"{target.engine_event_prefix}.progress",
-                {
-                    "sequence": message.sequence,
-                    "phase": message.phase,
-                    "details": message.details or {},
-                },
-                at=at,
-            )
+            if emit_event:
+                target.add_event(
+                    conn,
+                    owner["id"],
+                    attempt["id"],
+                    f"{target.engine_event_prefix}.progress",
+                    {
+                        "sequence": message.sequence,
+                        "phase": message.phase,
+                        "details": message.details or {},
+                    },
+                    at=at,
+                )
 
     def _recovery_note(self, target: _OwnerTarget, original, reason):
         with self.database.transaction() as conn:
@@ -800,34 +913,37 @@ class ExecutionStore:
             verify_identity(message, attempt)
             if attempt["handed_off_at"] is None or message.type != "progress":
                 raise Problem("host_phase", "未交接执行不能报告进度", 409)
-            observed = dict(attempt["execution"].get("observed_events", {}))
-            key = str(message.sequence)
-            value = message.model_dump()
-            if key in observed:
-                if observed[key] != value:
-                    raise Problem("host_sequence", "同序号事件内容冲突", 409)
+            at = self.clock()
+            replayed, next_execution, emit_event = _record_observed_progress(
+                attempt,
+                sequence=message.sequence,
+                phase=message.phase,
+                value=message.model_dump(),
+                details=message.details,
+                at=at,
+                repetitive_phases=_BILIBILI_REPETITIVE_PHASES,
+            )
+            if replayed:
                 return
-            if message.sequence <= attempt["host_sequence"]:
-                raise Problem("host_sequence", "阶段事件序号倒退", 409)
-            observed[key] = value
             conn.execute(
                 update(db.attempts)
                 .where(db.attempts.c.id == attempt["id"])
                 .values(
                     host_sequence=message.sequence,
                     phase=message.phase,
-                    execution={**attempt["execution"], "observed_events": observed},
+                    execution=next_execution,
                 )
             )
-            db.add_event(
-                conn,
-                task["id"],
-                "engine.progress",
-                {"sequence": message.sequence, "phase": message.phase},
-                task_id=task["id"],
-                attempt_id=attempt["id"],
-                at=self.clock(),
-            )
+            if emit_event:
+                db.add_event(
+                    conn,
+                    task["id"],
+                    "engine.progress",
+                    {"sequence": message.sequence, "phase": message.phase},
+                    task_id=task["id"],
+                    attempt_id=attempt["id"],
+                    at=at,
+                )
 
     def baidu_accepted(self, original, message):
         self._baidu_accepted(_TASK_TARGET, original, message)

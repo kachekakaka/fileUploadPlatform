@@ -38,6 +38,7 @@ from upload_platform.application.dashboard import (
     DirectoryOperationDetail,
     DirectoryOperationResubmitResponse,
     DirectoryResolutionResponse,
+    EventPage,
     RemoteDirectoryListing,
     RemoteQueryList,
     RemoteQueryRow,
@@ -479,11 +480,16 @@ def create_app(config=None, database=None, service=None):
         member_work_id(db.tasks, task_id)
         return service.listing(db.resolutions, limit, cursor, task_id=task_id)
 
-    @app.get(prefix + "/tasks/{task_id}/events")
+    @app.get(prefix + "/tasks/{task_id}/events", response_model=EventPage)
     def events(
-        task_id: str, after_sequence: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)
+        task_id: str,
+        after_sequence: int | None = Query(None, ge=0),
+        before_sequence: int | None = Query(None, ge=1),
+        limit: int = Query(50, ge=1, le=200),
     ):
-        return service.event_page(task_id, after_sequence, limit)
+        return service.event_page(
+            task_id, after=after_sequence, before=before_sequence, limit=limit
+        )
 
     @app.get(prefix + "/tasks/{task_id}/events/stream")
     async def stream(task_id: str, request: Request, after_sequence: int = Query(0, ge=0)):
@@ -636,10 +642,13 @@ def create_app(config=None, database=None, service=None):
     )
     def directory_operation_events(
         operation_id: str,
-        after_sequence: int = Query(0, ge=0),
+        after_sequence: int | None = Query(None, ge=0),
+        before_sequence: int | None = Query(None, ge=1),
         limit: int = Query(50, ge=1, le=200),
     ):
-        return service.directory_event_page(operation_id, after_sequence, limit)
+        return service.directory_event_page(
+            operation_id, after=after_sequence, before=before_sequence, limit=limit
+        )
 
     @app.get(prefix + "/platforms")
     def platforms():

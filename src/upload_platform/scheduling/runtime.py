@@ -485,7 +485,7 @@ class Scheduler:
                 candidate_root = root_path(directory)
                 if candidate_root.parent != parent_root:
                     raise Problem("invalid_path", "周期候选目录经重解析后不是父目录的直接子目录")
-                raw = read_manifest(directory)
+                raw = read_manifest(directory, max_bytes=self.database.config.max_manifest_bytes)
                 # Validate schema even when not ready, but no media reads or submission marks.
                 from upload_platform.application.contracts import Manifest
 

@@ -35,7 +35,7 @@ $LASTEXITCODE
 | --- | --- | --- |
 | 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
 | 契约 | `& $pythonExe -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
-| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、纯只读 SSE 并发响应与断线续接、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`）、Schema v7 17 个索引真实查询计划/5 张无读表清理/纯只读 SSE/`leases` 整数主键/`workers` 惰性清理与近 24 小时窗口及 `v6→v7`/`v5→v7` 升级中断回退（`test_schema_v7_and_migration.py`） |
+| 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、纯只读 SSE 并发响应与断线续接、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`）、Schema v7 17 个索引真实查询计划/5 张无读表清理/纯只读 SSE/`leases` 整数主键/`workers` 惰性清理与近 24 小时窗口及 `v6→v7`/`v5→v7` 升级中断回退（`test_schema_v7_and_migration.py`）、作品查询 SQL 聚合去大快照/统一可配置清单上限与定时隔离/受监督百度与 B 站子进程长时分片进度收敛与事件节流及默认最新一页翻页（`test_memory_bounds_governance.py`） |
 | 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
 | 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 
@@ -71,7 +71,7 @@ $env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $testRun 'contract-export'
 
 ## Dashboard 与统一投稿
 
-浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入及面板连接收敛与千级分页/筛选（[test_dashboard_perf_ux.py](e2e/test_dashboard_perf_ux.py)）六组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度扫码到批次详情的用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`。按实际缺失条件记录跳过的用例。
+浏览器用例分为独立面板与跨源投稿、作品草稿与回执恢复、B 站扫码与 601 提示、百度手动上传、MuMu 嵌入及面板连接收敛、千级分页筛选与任务详情事件窗口翻页裁剪（[test_dashboard_perf_ux.py](e2e/test_dashboard_perf_ux.py)）六组。需要 Playwright 和 `UPLOAD_PLATFORM_TEST_CHROME`。百度扫码到批次详情的用例还需要下节的 `BAIDU_FIXTURE_ENGINE_EXE`。按实际缺失条件记录跳过的用例。
 
 [预览进度](e2e/test_dashboard_baidu.py)用合成账号、千文件选区和回环 HTTP 核对两个页面的中途计数与停顿恢复，并验证列表读取失败时查回原单、保留新草稿。[作品页](e2e/test_dashboard_works.py)覆盖停止等待、改选、断流、旧版 JSON、明确拒绝、多笔丢回执后独立查回或重试及纯目录批次。[统一提交](integration/test_unified_submissions.py)核对两种响应的一致性、权限、脱敏和预览期间执行已受理的模拟任务。
 

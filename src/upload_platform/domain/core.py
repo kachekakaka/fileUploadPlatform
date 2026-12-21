@@ -99,18 +99,22 @@ def transition(old, new, *, attempt=False, directory=False):
         raise Problem("invalid_transition", f"不允许状态转换 {old} → {new}", 409)
 
 
-def aggregate(states):
-    counts = dict(Counter(states))
-    if not counts:
+def aggregate_counts(counts):
+    clean = {state: count for state, count in counts.items() if count > 0}
+    if not clean:
         status = "NOT_SUBMITTED"
-    elif "UNCERTAIN" in counts:
+    elif "UNCERTAIN" in clean:
         status = "NEEDS_ATTENTION"
-    elif any(s not in TERMINAL for s in counts):
+    elif any(s not in TERMINAL for s in clean):
         status = "IN_PROGRESS"
-    elif set(counts) == {"SUCCEEDED"}:
+    elif set(clean) == {"SUCCEEDED"}:
         status = "SUCCEEDED"
-    elif "SUCCEEDED" in counts:
+    elif "SUCCEEDED" in clean:
         status = "PARTIAL_SUCCESS"
     else:
         status = "FINISHED_WITHOUT_SUCCESS"
-    return {"status": status, "counts": counts}
+    return {"status": status, "counts": clean}
+
+
+def aggregate(states):
+    return aggregate_counts(Counter(states))

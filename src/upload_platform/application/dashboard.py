@@ -184,9 +184,15 @@ class EventRow(StrictModel):
     created_at: float
 
 
-class DirectoryEventPage(StrictModel):
+class EventPage(StrictModel):
     items: list[EventRow]
     next_sequence: int
+    earliest_sequence: int | None = None
+    has_more: bool
+
+
+class DirectoryEventPage(EventPage):
+    pass
 
 
 class BatchMemberRow(StrictModel):

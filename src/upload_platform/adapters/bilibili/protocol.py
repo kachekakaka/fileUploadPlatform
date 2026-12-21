@@ -139,7 +139,7 @@ class Result(StrictModel):
         transitions = {
             None: {"request_accepted"},
             "request_accepted": {"uploading", "finished"},
-            "uploading": {"waiting_submit", "finished"},
+            "uploading": {"uploading", "waiting_submit", "finished"},
             "waiting_submit": {"submit_intent", "finished"},
             "submit_intent": {"submit_response", "finished"},
             "submit_response": {"finished"},

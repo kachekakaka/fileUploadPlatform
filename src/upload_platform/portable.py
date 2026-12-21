@@ -19,7 +19,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 from uuid import UUID, uuid4
 
-from upload_platform.config import Config
+from upload_platform.config import Config, validate_max_manifest_bytes
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.database import SCHEMA_VERSION, Database
 from upload_platform.infrastructure.engine_isolation import EngineBusy, EngineIsolation
@@ -478,7 +478,10 @@ class Portable:
                 and bili_build_id.lower() == baidu_build_id.lower()
             ):
                 raise ValueError("Duplicate engine build IDs")
-        except (OSError, ValueError, KeyError) as exc:
+            max_manifest_bytes = None
+            if "max_manifest_bytes" in manifest:
+                max_manifest_bytes = validate_max_manifest_bytes(manifest["max_manifest_bytes"])
+        except (OSError, ValueError, KeyError, Problem) as exc:
             raise Problem("portable_release", "便携包版本清单缺失或损坏，请完整解压") from exc
         bilibili = None
         if bili_build_id is not None:
@@ -488,7 +491,12 @@ class Portable:
         if baidu_build_id is not None:
             engine = self.bundle / "engines" / baidu_build_id
             baidu = (baidu_build_id, engine)
-        return {"release": release, "bilibili": bilibili, "baidu": baidu}
+        return {
+            "release": release,
+            "bilibili": bilibili,
+            "baidu": baidu,
+            "max_manifest_bytes": max_manifest_bytes,
+        }
 
     @staticmethod
     def check_engine(info, platform):
@@ -809,6 +817,7 @@ class Portable:
                 api_url=self.api_url,
                 has_bilibili=bundle_info["bilibili"] is not None,
                 has_baidu=bundle_info["baidu"] is not None,
+                max_manifest_bytes=bundle_info["max_manifest_bytes"],
             )
             if isolation:
                 env["UPLOAD_PLATFORM_ENGINE_INSTANCE"] = isolation.instance
@@ -1048,7 +1057,9 @@ def activity_count(file):
         )
 
 
-def process_env(bundle, data, *, api_url=ADDRESS, has_bilibili=True, has_baidu=False):
+def process_env(
+    bundle, data, *, api_url=ADDRESS, has_bilibili=True, has_baidu=False, max_manifest_bytes=None
+):
     env = {
         **{
             key: value
@@ -1063,6 +1074,8 @@ def process_env(bundle, data, *, api_url=ADDRESS, has_bilibili=True, has_baidu=F
         env["UPLOAD_PLATFORM_BILIBILI_CONFIG"] = str(data / "engine.json")
     if has_baidu:
         env["UPLOAD_PLATFORM_BAIDU_CONFIG"] = str(data / "baidu-engine.json")
+    if max_manifest_bytes is not None:
+        env["UPLOAD_PLATFORM_MAX_MANIFEST_BYTES"] = str(max_manifest_bytes)
     return env
 
 

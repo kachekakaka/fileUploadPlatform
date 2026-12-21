@@ -1,5 +1,6 @@
 """P4 集成测试：无原目录污染的百度手动上传草稿、重解析点拦截、统一提交、批次列表、面板鉴权与页面路由。"""
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -491,7 +492,7 @@ def test_replaced_and_oversized_draft_cannot_issue_preview(tmp_path, clock, monk
         with pytest.raises(Problem) as stale:
             unified.submit(uid(), submissions.ManualSubmission(preview_id=first.preview_id))
         assert stale.value.code == "version_conflict"
-        monkeypatch.setattr(submissions, "YAML_LIMIT", 32)
+        monkeypatch.setattr(database, "config", replace(database.config, max_manifest_bytes=32))
         with pytest.raises(Problem) as oversized:
             manual.build_and_preview(request)
         assert oversized.value.code == "invalid_manifest"

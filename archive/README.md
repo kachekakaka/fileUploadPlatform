@@ -6,6 +6,7 @@
 
 | 类型 | 文档 | 归档含义 |
 | --- | --- | --- |
+| 方案 | [内存峰值与事件上限治理](方案/20261221-内存峰值与事件上限治理实施方案.md#归档结论) | 保持 Schema v7 不变完成三项内存峰值与容量上限治理：作品查询下推 SQL 聚合零读取 `tasks.snapshot`（峰值内存降 99%）、全平台统一可配置清单上限（默认 5 MiB、硬上限 16 MiB，支持环境变量与便携包 `release.json` 透传）、长时分片 `observed_events` 常数级收敛与 `events` 里程碑节流（1,000 片落盘减 97%）、事件接口升级默认最新一页 + `before_sequence` 翻页（同步 OpenAPI 与 CLI）及任务详情页 200/1,000 条事件窗口与 SSE 自动裁剪，关闭待办 `MEM-WORK-LIST-SNAPSHOT`、`MEM-SCHEDULE-YAML-LIMIT`、`MEM-PROGRESS-EVENT-BOUND` |
 | 方案 | [Schema v7 索引与冗余表治理](方案/20261219-Schema-v7索引与冗余表治理实施方案.md#归档结论) | 公开契约零差异完成 Schema v6 → v7 升版：补齐 17 个热点二级/局部索引、清理 5 张无读表并改纯只读 SSE、`leases` 主键改紧凑整数、`workers` 写锁外惰性清理与近 24 小时窗口、支持 `v6 → v7` / `v5 → v7` 一致备份升级与 fail-closed 回退，并克制抽离 `leases.py` 9 对对称方法，关闭待办 `DESIGN-B3-SCHEMA-V7` |
 | 方案 | [受理校验去重与响应瘦身](方案/20261219-受理校验去重与响应瘦身实施方案.md#归档结论) | 不改 Schema v6 完成统一投稿 `assets_verified` 显式已验声明、有效 `preview_id` 提交复用、网盘草稿单遍扫描及列表/批次成员去重 `snapshot.manifest` 瘦身，同步 OpenAPI 与 ADR 0001，关闭待办 `DESIGN-B2-CONTRACT-VERIFY` |
 | 方案 | [前后端内部提速与去空转](方案/20261219-前后端内部提速与去空转实施方案.md#归档结论) | 零迁移、零契约变更完成热点索引命中、Worker 与调度空闲降载、监督标量取消、接口批量去重、单请求能力复用及面板 SSE 收敛、合并扫码与千级分页筛选，关闭待办 `DESIGN-B1-INTERNAL-PERF` |

@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { eventStream, get, manage } from '../../api/client'
-import type { Page, Task, TaskEvent } from '../../api/types'
+import type { Page, Task, TaskEvent, TaskEventPage } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
 import { notify } from '../../embed/protocol'
 import { platformName, registry } from '../../platforms/registry'
@@ -16,6 +16,8 @@ const path = '/tasks/' + id
 const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED', 'BLOCKED', 'UNCERTAIN'])
 const AUTO_ADVANCING_COLLECTION_STATES = new Set(['pending', 'uncertain'])
 const PROGRESS_EVENTS = new Set(['engine.progress', 'host.progress'])
+const EVENT_WINDOW_SIZE = 200
+const MAX_EVENT_WINDOW = 1000
 const task = ref<Task>()
 const error = ref('')
 const actionError = ref('')
@@ -30,6 +32,10 @@ const candidateAid = ref<number>()
 const confirmable = computed(() => task.value?.available_actions?.['collection/retry']?.confirmation_sequence)
 const records = ref<Record<string, unknown>[][]>([[], [], []])
 const events = ref<TaskEvent[]>([])
+const hasEarlierEvents = ref(false)
+const loadingEarlier = ref(false)
+const eventWindowReached = computed(() => hasEarlierEvents.value && events.value.length >= MAX_EVENT_WINDOW)
+const canLoadEarlier = computed(() => hasEarlierEvents.value && events.value.length < MAX_EVENT_WINDOW)
 const disconnected = ref(false)
 const categories = [{ path: 'attempts', label: '执行尝试' }, { path: 'queries', label: '远端查询' },
   { path: 'resolutions', label: '人工核验' }]
@@ -53,6 +59,9 @@ let stream: EventSource | undefined
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
 let pendingRefresh: RefreshScope | undefined
 let after = 0
+let earliestSequence: number | null = null
+let windowCap = EVENT_WINDOW_SIZE
+let initializedEvents = false
 let alive = true
 let detailIssued = 0
 const categoryIssued = [0, 0, 0]
@@ -86,23 +95,90 @@ function cancelScheduledRefresh() {
   pendingRefresh = undefined
 }
 
-function merge(incoming: TaskEvent[]) {
-  const known = new Map(events.value.map(event => [event.sequence, event]))
+function sortDedupe(base: TaskEvent[], incoming: TaskEvent[]) {
+  const known = new Map(base.map(event => [event.sequence, event]))
   for (const event of incoming) known.set(event.sequence, event)
-  events.value = [...known.values()].sort((a, b) => a.sequence - b.sequence)
+  return [...known.values()].sort((a, b) => a.sequence - b.sequence)
 }
-async function catchUp() {
-  let cursor = after
-  while (alive) {
-    const value = await get<Page<TaskEvent> & { next_sequence: number }>(
-      path + '/events?limit=200&after_sequence=' + cursor,
+
+function applyTrim(sorted: TaskEvent[], cap: number) {
+  if (sorted.length > cap) {
+    const trimmed = sorted.slice(sorted.length - cap)
+    events.value = trimmed
+    hasEarlierEvents.value = true
+    earliestSequence = trimmed[0]?.sequence ?? earliestSequence
+    return
+  }
+  events.value = sorted
+  if (sorted.length) {
+    earliestSequence = sorted[0].sequence
+  }
+}
+
+function mergeLive(incoming: TaskEvent[]) {
+  if (!incoming.length) return
+  const sorted = sortDedupe(events.value, incoming)
+  // 正在向前翻页时不从旧端裁剪，避免与在途 before_sequence 回包拼接产生缺口
+  if (loadingEarlier.value) {
+    events.value = sorted
+    return
+  }
+  applyTrim(sorted, windowCap)
+}
+
+async function loadLatestEvents() {
+  const value = await get<TaskEventPage>(`${path}/events?limit=${EVENT_WINDOW_SIZE}`)
+  if (!alive) return
+  events.value = value.items
+  hasEarlierEvents.value = value.has_more
+  earliestSequence = value.earliest_sequence ?? (value.items[0]?.sequence ?? null)
+  windowCap = EVENT_WINDOW_SIZE
+  after = Math.max(after, value.next_sequence)
+  initializedEvents = true
+}
+
+async function loadEarlier() {
+  if (loadingEarlier.value || !canLoadEarlier.value || earliestSequence === null) return
+  const remaining = MAX_EVENT_WINDOW - events.value.length
+  if (remaining <= 0) return
+  const requestLimit = Math.min(EVENT_WINDOW_SIZE, remaining)
+  loadingEarlier.value = true
+  try {
+    const value = await get<TaskEventPage>(
+      `${path}/events?before_sequence=${earliestSequence}&limit=${requestLimit}`,
     )
     if (!alive) return
-    merge(value.items)
-    after = Math.max(after, value.next_sequence)
-    if (value.items.length < 200 || value.next_sequence <= cursor) return
-    cursor = value.next_sequence
+    let trimmed = false
+    if (value.items.length) {
+      const sorted = sortDedupe(events.value, value.items)
+      windowCap = Math.min(MAX_EVENT_WINDOW, Math.max(windowCap, sorted.length))
+      trimmed = sorted.length > MAX_EVENT_WINDOW
+      applyTrim(sorted, MAX_EVENT_WINDOW)
+      after = Math.max(after, value.next_sequence)
+    }
+    hasEarlierEvents.value = trimmed || (value.has_more && value.items.length > 0)
+  } catch (failure) {
+    if (alive) error.value = message(failure)
+  } finally {
+    if (alive) loadingEarlier.value = false
   }
+}
+
+async function catchUp() {
+  if (!initializedEvents) {
+    await loadLatestEvents()
+    return
+  }
+  const value = await get<TaskEventPage>(
+    `${path}/events?limit=${EVENT_WINDOW_SIZE}&after_sequence=${after}`,
+  )
+  if (!alive) return
+  if (value.has_more) {
+    await loadLatestEvents()
+    return
+  }
+  mergeLive(value.items)
+  after = Math.max(after, value.next_sequence)
 }
 
 function scopeForEvent(eventType: string): RefreshScope | null {
@@ -143,7 +219,7 @@ function watchStream() {
   stream = eventStream(id, after)
   stream.addEventListener('task', event => {
     const item = JSON.parse((event as MessageEvent).data) as TaskEvent
-    merge([item])
+    mergeLive([item])
     after = Math.max(after, item.sequence)
     const scope = scopeForEvent(item.type)
     if (scope) refresh(scope)
@@ -302,6 +378,12 @@ onUnmounted(() => {
       <details v-if="task.snapshot.manifest"><summary>任务使用的配置</summary><ManifestView :manifest="task.snapshot.manifest" /></details>
     </section>
     <section class="panel"><h2>事件时间线</h2>
+      <div v-if="canLoadEarlier" class="row" style="margin-bottom: 10px">
+        <ElButton size="small" :loading="loadingEarlier" @click="loadEarlier">加载更早事件</ElButton>
+      </div>
+      <p v-else-if="eventWindowReached" class="muted" style="margin-bottom: 10px">
+        已达页面展示上限（{{ MAX_EVENT_WINDOW }} 条），更早记录可通过 CLI 使用 <code>--before-sequence</code> 查阅。
+      </p>
       <ol v-if="events.length" class="timeline"><li v-for="event in events" :key="event.sequence">
         <details><summary>{{ date(event.created_at) }} · {{ event.type.startsWith('task.') ?
           state(event.type.slice(5).toUpperCase()) : event.type }}</summary><pre>{{ JSON.stringify(event.payload, null, 2) }}</pre></details>

@@ -91,7 +91,8 @@ def parser():
             command.add_argument("--evidence", action="append", default=[])
         if name == "events":
             command.add_argument("--follow", action="store_true")
-            command.add_argument("--after-sequence", type=int, default=0)
+            command.add_argument("--after-sequence", type=int)
+            command.add_argument("--before-sequence", type=int)
             command.add_argument("--limit", type=int, default=50)
         if name in ("attempts", "resolutions"):
             page_args(command)
@@ -205,7 +206,7 @@ def show_preview(client, work_id, args):
 
 
 def follow_events(client, args):
-    after = args.after_sequence
+    after = 0 if args.after_sequence is None else args.after_sequence
     while True:
         try:
             with client.http.stream(
@@ -325,11 +326,16 @@ def dispatch(args, client):
             )
         if action == "events":
             if args.follow:
+                if args.before_sequence is not None:
+                    raise Problem("invalid_cursor", "--follow 不能与 --before-sequence 同时使用")
                 follow_events(client, args)
                 return None
-            return client.read(
-                f"/tasks/{args.id}/events?after_sequence={args.after_sequence}&limit={args.limit}"
-            )
+            params = {"limit": args.limit}
+            if args.after_sequence is not None:
+                params["after_sequence"] = args.after_sequence
+            if args.before_sequence is not None:
+                params["before_sequence"] = args.before_sequence
+            return client.read(f"/tasks/{args.id}/events?" + str(httpx.QueryParams(params)))
     if group == "schedule":
         if action == "create":
             return client.mutate("POST", "/schedules", schedule_values(args))

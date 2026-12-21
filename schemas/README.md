@@ -10,4 +10,4 @@
 - [login-event-v1.json](login-event-v1.json)：引擎机器扫码交互；PNG 只经敏感内存通道传递，禁止进入普通日志或持久事件。GUI 桥接标识仅在[运行说明](../docs/operations/bilibili.md)列出的入口生效，其他入口仍使用原客户端规则。
 - [host-request-v1.json](host-request-v1.json)、[host-command-v1.json](host-command-v1.json)、[host-event-v1.json](host-event-v1.json)、[host-result-v1.json](host-result-v1.json)：版本化 NDJSON，任务、Attempt、随机执行标识与 generation 必须匹配。Result 含连续事件链及模拟回执，恢复核验同一证据，不凭文件存在或退出码认定成功。
 
-REST 错误为 `{code,message,request_id,details}`。CLI 的 operation_result 是原操作确认，重放后的 current_tasks 是重新查询的状态；REST 本身返回业务对象，由 CLI 包装请求标识。时间请求为带偏移 RFC3339，查询中的数据库时间为 UTC Unix 秒。列表 `{items,next_cursor}` 默认 50、最大 200；事件 `{items,next_sequence}`，SSE Last-Event-ID 为同一持久序号。JSON Schema 无法表达的状态、文件及事务不变量由行为测试验证。
+REST 错误为 `{code,message,request_id,details}`。CLI 的 operation_result 是原操作确认，重放后的 current_tasks 是重新查询的状态；REST 本身返回业务对象，由 CLI 包装请求标识。时间请求为带偏移 RFC3339，查询中的数据库时间为 UTC Unix 秒。列表 `{items,next_cursor}` 默认 50、最大 200；事件分页返回 `{items,next_sequence,earliest_sequence,has_more}`（默认返回最新一页并按 `sequence` 升序排列，支持 `before_sequence` 向前翻页或互斥的 `after_sequence` 正向增量拉取），SSE Last-Event-ID 为同一持久序号。JSON Schema 无法表达的状态、文件及事务不变量由行为测试验证。

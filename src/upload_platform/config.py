@@ -5,6 +5,12 @@ from urllib.parse import urlsplit
 
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.engine_isolation import EngineIsolation
+from upload_platform.infrastructure.files import (
+    DEFAULT_MAX_MANIFEST_BYTES as DEFAULT_MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_BYTES_CEILING as MAX_MANIFEST_BYTES_CEILING,
+    manifest_limit_from_env as manifest_limit_from_env,
+    validate_max_manifest_bytes as validate_max_manifest_bytes,
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +24,7 @@ class Config:
     execution_timeout: float = 300
     poll_seconds: float = 0.25
     busy_timeout_ms: int = 5000
+    max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES
     requests_dir: Path | None = None
     bilibili: object | None = None
     baidu: object | None = None
@@ -98,6 +105,7 @@ class Config:
             <= 0
         ):
             raise Problem("configuration", "等待超时和轮询周期必须大于零")
+        validate_max_manifest_bytes(self.max_manifest_bytes)
 
     @property
     def database(self):
@@ -131,6 +139,8 @@ class Config:
             value = os.getenv("UPLOAD_PLATFORM_" + field.upper())
             if value is not None:
                 values[field] = float(value)
+        if os.getenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES") is not None:
+            values["max_manifest_bytes"] = manifest_limit_from_env()
         if os.getenv("UPLOAD_PLATFORM_REQUESTS_DIR"):
             values["requests_dir"] = Path(os.environ["UPLOAD_PLATFORM_REQUESTS_DIR"])
         if os.getenv("UPLOAD_PLATFORM_DASHBOARD_DIR"):

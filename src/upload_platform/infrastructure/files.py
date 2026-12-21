@@ -10,6 +10,31 @@ import yaml
 
 from upload_platform.domain.core import Problem, uid
 
+DEFAULT_MAX_MANIFEST_BYTES = 5 * 1024 * 1024
+MAX_MANIFEST_BYTES_CEILING = 16 * 1024 * 1024
+
+
+def validate_max_manifest_bytes(value) -> int:
+    if type(value) is not int or not (0 < value <= MAX_MANIFEST_BYTES_CEILING):
+        raise Problem(
+            "configuration",
+            f"清单大小上限必须为不超过 {MAX_MANIFEST_BYTES_CEILING} 字节的正整数",
+        )
+    return value
+
+
+def manifest_limit_from_env() -> int:
+    raw = os.getenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES")
+    if raw is None:
+        return DEFAULT_MAX_MANIFEST_BYTES
+    stripped = raw.strip()
+    if not stripped or not stripped.isdigit():
+        raise Problem(
+            "configuration",
+            f"UPLOAD_PLATFORM_MAX_MANIFEST_BYTES 必须为不超过 {MAX_MANIFEST_BYTES_CEILING} 字节的正整数",
+        )
+    return validate_max_manifest_bytes(int(stripped))
+
 
 class UniqueSafeLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
@@ -279,9 +304,30 @@ def asset_info(directory, relative, *, fixed_root=False, reject_reparse=False):
     return asset_info_at(root, relative, reject_reparse=reject_reparse)
 
 
-def read_manifest(directory):
-    with open_asset(directory, "upload.yaml", text=True) as handle:
-        return parse_yaml(handle.read())
+def read_bounded_bytes(directory, relative, *, fixed_root=False, max_bytes=None) -> bytes:
+    limit = (
+        validate_max_manifest_bytes(max_bytes)
+        if max_bytes is not None
+        else manifest_limit_from_env()
+    )
+    with open_asset(directory, relative, fixed_root=fixed_root) as handle:
+        content = handle.read(limit + 1)
+    if len(content) > limit:
+        raise Problem("invalid_manifest", f"配置超过上限（{limit} 字节）")
+    return content
+
+
+def decode_manifest_text(content: bytes) -> str:
+    try:
+        return content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise Problem("invalid_manifest", "配置必须使用 UTF-8 编码") from exc
+
+
+def read_manifest(directory, *, max_bytes=None):
+    return parse_yaml(
+        decode_manifest_text(read_bounded_bytes(directory, "upload.yaml", max_bytes=max_bytes))
+    )
 
 
 def atomic_write(path, text):
@@ -314,7 +360,7 @@ def write_json(path, data):
     atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
 
 
-def prepare(directory, *, ready=False):
+def prepare(directory, *, ready=False, max_bytes=None):
     directory = root_path(directory)
     path = directory / "upload.yaml"
     lock = directory / ".upload-platform-manifest.lock"
@@ -326,7 +372,7 @@ def prepare(directory, *, ready=False):
         ) from exc
     try:
         if path.exists():
-            value = read_manifest(str(directory))
+            value = read_manifest(str(directory), max_bytes=max_bytes)
         else:
             value = {
                 "version": 1,

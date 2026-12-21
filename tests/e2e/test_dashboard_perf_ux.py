@@ -387,3 +387,81 @@ def test_task_detail_collection_sse_lifecycle(database, service, work_factory):
                 )
             expect(page.get_by_text("已投稿，已加入")).to_be_visible(timeout=5000)
             assert not errors
+
+
+def test_task_detail_event_window_load_earlier_and_sse_trim(database, service, work_factory):
+    """接缝 2（真实 Chrome）：上千条历史事件任务详情首屏仅 1 次请求拉取最新 200 条、支持按需加载更早与窗口封顶。"""
+    playwright = require_browser_prerequisites()
+    expect = playwright.expect
+
+    directory, manifest = work_factory()
+    service.registration(uid(), Registration(directory=str(directory), manifest=manifest))
+    _, res = service.submit(manifest["work"]["id"], uid(), Submission())
+    task_id = res["tasks"][0]["task_id"]
+
+    # 将任务置为 RUNNING 并预置 1,050 条历史事件（含初始 1 条总计 1,051 条）
+    at = now()
+    with database.transaction() as conn:
+        conn.execute(update(db.tasks).where(db.tasks.c.id == task_id).values(status="RUNNING"))
+        for idx in range(2, 1052):
+            db.add_event(
+                conn,
+                task_id,
+                "engine.progress",
+                {"sequence": idx, "phase": "uploading_chunks", "marker": f"ev-{idx}"},
+                task_id=task_id,
+                at=at + idx,
+                sequence=idx,
+            )
+
+    with live_api(service) as origin:
+        with launch_chrome(playwright) as browser:
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            page = context.new_page()
+            errors = []
+            event_reqs = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.on(
+                "request",
+                lambda req: (
+                    event_reqs.append(req.url)
+                    if f"/tasks/{task_id}/events" in req.url and "/events/stream" not in req.url
+                    else None
+                ),
+            )
+
+            # 1. 首屏打开：仅发 1 次 /events 请求，DOM 恰好渲染最新 200 条（seq 852..1051）并出现“加载更早事件”按钮
+            page.goto(f"{origin}/tasks/{task_id}")
+            expect(page.locator("header .status")).to_have_text("执行中", timeout=5000)
+            expect(page.locator(".timeline li")).to_have_count(200, timeout=5000)
+            load_more = page.get_by_role("button", name="加载更早事件")
+            expect(load_more).to_be_visible()
+            assert len(event_reqs) == 1, event_reqs
+            assert "after_sequence=" not in event_reqs[0], event_reqs
+
+            # 2. SSE 实时推入 5 条新事件（seq 1052..1056）：仍在 200 条窗口内自动裁掉最旧 5 条，总数保持 200
+            time.sleep(0.4)
+            with database.transaction() as conn:
+                for idx in range(1052, 1057):
+                    db.add_event(
+                        conn,
+                        task_id,
+                        "engine.progress",
+                        {"sequence": idx, "phase": "uploading_chunks", "marker": f"ev-{idx}"},
+                        task_id=task_id,
+                        at=at + idx,
+                        sequence=idx,
+                    )
+            expect(page.locator(".timeline li").last).to_contain_text("ev-1056", timeout=5000)
+            expect(page.locator(".timeline li")).to_have_count(200)
+            expect(page.locator(".timeline li").first).to_contain_text("ev-857")
+
+            # 3. 连续点击“加载更早事件”4 次（200 -> 400 -> 600 -> 800 -> 1000）：触发 1,000 条硬上限封顶并显示提示
+            for expected_count in (400, 600, 800, 1000):
+                load_more.click()
+                expect(page.locator(".timeline li")).to_have_count(expected_count, timeout=5000)
+            assert any("before_sequence=857" in u for u in event_reqs), event_reqs
+            expect(page.locator(".timeline li").first).to_contain_text("ev-57")
+            expect(load_more).to_be_hidden(timeout=5000)
+            expect(page.get_by_text("已达页面展示上限（1000 条）")).to_be_visible()
+            assert not errors

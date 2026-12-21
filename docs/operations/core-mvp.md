@@ -39,6 +39,7 @@ API 与 Worker 使用相同数据目录和平台配置。按需配置一个或�
 | `UPLOAD_PLATFORM_CANCEL_TIMEOUT` | 10 | 取消及退出等待秒数 |
 | `UPLOAD_PLATFORM_EXECUTION_TIMEOUT` | 300 | Fake 单次执行总时限秒数 |
 | `UPLOAD_PLATFORM_POLL_SECONDS` | 0.25 | Worker 轮询周期秒数 |
+| `UPLOAD_PLATFORM_MAX_MANIFEST_BYTES` | `5242880`（5 MiB），正整数且 `<= 16777216`（16 MiB） | 全平台读取 `upload.yaml` 的统一字节上限（便携包亦可通过 `release.json` 可选字段 `max_manifest_bytes` 透传） |
 
 数据库文件为 `core.sqlite3`（WAL、外键、`synchronous=FULL`、5 秒 busy timeout）。首次空库初始化会创建当前结构并登记 `fake-default` 账号；重启时核验版本与结构，不兼容时拒绝启动并保留原库。
 
@@ -93,11 +94,12 @@ upload-platform work upload $workId --at $scheduledAt
 upload-platform task list --limit 50
 upload-platform task attempts <task-id>
 upload-platform task events <task-id>
+upload-platform task events <task-id> --before-sequence <earliest-sequence> --limit 50
 upload-platform task events <task-id> --follow --after-sequence 0
 upload-platform task cancel <task-id>
 ```
 
-列表凭 `next_cursor` 与 `--cursor` 翻页；事件流凭 `Last-Event-ID` 续接，消费方按事件 `id` 去重。取消返回实际状态（已取消、取消请求已记录、取消未生效或结果待核验）。
+列表凭 `next_cursor` 与 `--cursor` 翻页；`task events` 默认返回最新一页（按 `sequence` 升序展示，并给出 `earliest_sequence`、`next_sequence` 与 `has_more`），可用 `--before-sequence` 往前翻页或 `--after-sequence` 正向增量查询（两者互斥，`--follow` 不允许搭配 `--before-sequence`）；事件流凭 `Last-Event-ID` 续接，消费方按事件 `id` 去重。取消返回实际状态（已取消、取消请求已记录、取消未生效或结果待核验）。
 
 只有当前轮次任务已结束且结果明确时，才可显式重新上传（`upload-platform task reupload <当前任务编号>`）或重新安排：
 

@@ -66,7 +66,7 @@ def test_full_embed(tmp_path, work_factory, mumu_parent):
     )
     env = Environment(tmp_path)
     fixture = configure_bilibili_login_fixture(tmp_path)
-    env.env["UPLOAD_PLATFORM_BILIBILI_CONFIG"] = str(fixture["config"])
+    env.config["bilibili_config"] = str(fixture["config"])
     env.env["BUE_FIXTURE_CONTROL"] = str(fixture["control"])
     directory, manifest = work_factory()
     work = manifest["work"]["id"]
@@ -230,7 +230,7 @@ def test_embed_keeps_deployment_after_port_takeover(tmp_path, work_factory, acti
     )
     directory, _ = work_factory()
     environment = Environment(tmp_path)
-    environment.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    environment.config.pop("bilibili_config", None)
 
     def health(previous=None):
         response = environment.http.get("/system/health")

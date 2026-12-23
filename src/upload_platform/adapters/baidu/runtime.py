@@ -18,6 +18,10 @@ from upload_platform.adapters.baidu.protocol import (
 )
 from upload_platform.domain.core import Problem, now, uid
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    log_deferred_exception,
+)
 from upload_platform.infrastructure.files import asset_info
 from upload_platform.infrastructure.windows import (
     BadExecutableFormat,
@@ -29,6 +33,25 @@ from upload_platform.infrastructure.windows import (
 logger = logging.getLogger(__name__)
 FINALIZE_PHASES = {"precreate_intent", "create_intent", "mkdir_intent"}
 MAX_RESULT_BYTES = 4 * 1024 * 1024
+
+
+class BaiduInspectTimeout(Exception):
+    """百度引擎只读查回子进程超过本地超时阈值。"""
+
+
+def _log_short_host_failure(
+    action: str, host: JobHost | None, *, detail: str, extra: str = ""
+) -> None:
+    exit_code = host.exit_code() if host is not None else None
+    tail = host.stderr_tail(max_chars=512) if host is not None else ""
+    logger.warning(
+        "%s失败: %s%s exit_code=%s stderr_tail=%s",
+        action,
+        detail,
+        f" {extra}" if extra else "",
+        exit_code,
+        tail or "<empty>",
+    )
 
 
 def _read_bounded_json(result_file: Path, *, error_code: str = "invalid_result") -> dict:
@@ -87,7 +110,7 @@ def read_baidu_result(attempt: dict, owner_kind: str) -> dict | None:
         raise Problem("invalid_result", "百度引擎结果文件结构无效", 409) from exc
 
 
-def inspect_operation(config, operation_id: str) -> dict | None:
+def inspect_operation(config, operation_id: str, *, heartbeat=None) -> dict | None:
     """只读查回百度引擎持久化操作与断点记录（受 JobHost 约束，不修改状态、不发网络请求）。"""
     deployment = getattr(config, "baidu", None)
     if deployment is None:
@@ -118,13 +141,31 @@ def inspect_operation(config, operation_id: str) -> dict | None:
         host = JobHost(
             execution, lambda _: None, command=cmd, kill_on_close=True, isolation=config.isolation
         )
-        deadline = time.monotonic() + 15
+        timeout = getattr(config, "baidu_inspect_timeout", 45)
+        hb_interval = getattr(config, "heartbeat_seconds", 10)
+        last_hb = time.monotonic()
+        deadline = last_hb + timeout
         while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
+            if heartbeat is not None and time.monotonic() - last_hb >= hb_interval:
+                heartbeat()
+                last_hb = time.monotonic()
             time.sleep(0.03)
         if not host.exited() or host.active_count():
             host.stop(3)
-            return None
+            _log_short_host_failure(
+                "百度操作状态查回",
+                host,
+                detail=f"超时({timeout}s)",
+                extra=f"operation_id={operation_id}",
+            )
+            raise BaiduInspectTimeout(f"inspect_operation timed out after {timeout}s")
         if not result_path.is_file():
+            _log_short_host_failure(
+                "百度操作状态查回",
+                host,
+                detail="未生成 result.json",
+                extra=f"operation_id={operation_id}",
+            )
             return None
         data = _read_bounded_json(result_path, error_code="invalid_result")
         if (
@@ -132,11 +173,25 @@ def inspect_operation(config, operation_id: str) -> dict | None:
             or data.get("engine_build_id") != deployment.build_id
             or data.get("operation_id") != operation_id
         ):
+            _log_short_host_failure(
+                "百度操作状态查回",
+                host,
+                detail="result.json 身份不匹配",
+                extra=f"operation_id={operation_id}",
+            )
             return None
         return data
-    except EngineImageBusy:
+    except (EngineImageBusy, BaiduInspectTimeout):
         raise
-    except (OSError, ValueError, BadExecutableFormat, Problem):
+    except (OSError, ValueError, BadExecutableFormat, Problem) as exc:
+        if isinstance(exc, Problem) and exc.code == "execution_fenced":
+            raise
+        _log_short_host_failure(
+            "百度操作状态查回",
+            host,
+            detail=format_exception_summary(exc, max_chars=240),
+            extra=f"operation_id={operation_id}",
+        )
         return None
     finally:
         if host is not None:
@@ -210,35 +265,50 @@ def _run_short_supervised_query(
                 **request_fields,
             }
         )
-        deadline = time.monotonic() + 30
+        timeout = getattr(config, "baidu_query_timeout", 60)
+        deadline = time.monotonic() + timeout
         while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
             time.sleep(0.05)
         if not host.exited() or host.active_count():
             host.stop(5)
-            raise Problem("remote_query_timeout", "百度网盘远端查询超时", 503)
+            raise Problem("remote_query_timeout", f"百度网盘远端查询超时({timeout}s)", 503)
         if not result_path.is_file():
             raise Problem("remote_query_failed", "百度网盘远端查询未返回结果", 503)
         data = _read_bounded_json(result_path, error_code="remote_query_failed")
-    except Problem:
+        if (
+            data.get("protocol_version") != 1
+            or data.get("operation_id") != op_id
+            or data.get("engine_build_id") != deployment.build_id
+        ):
+            raise Problem("remote_query_failed", "百度网盘远端查询结果身份不符", 503)
+        if (
+            data.get("outcome") == "succeeded"
+            and data.get("verified_uid") != account["remote_user_id"]
+        ):
+            raise Problem("remote_query_failed", "百度网盘远端查询账号 UID 不符", 503)
+        return data
+    except Problem as exc:
+        _log_short_host_failure(
+            "百度远端查询",
+            host,
+            detail=format_exception_summary(exc, max_chars=240),
+            extra=f"subcommand={subcommand} operation_id={op_id}",
+        )
         raise
     except EngineImageBusy as exc:
         raise Problem("engine_unavailable", "网盘引擎暂不可用，正在等待自动恢复", 409) from exc
     except (OSError, ValueError, BadExecutableFormat) as exc:
+        _log_short_host_failure(
+            "百度远端查询",
+            host,
+            detail=format_exception_summary(exc, max_chars=240),
+            extra=f"subcommand={subcommand} operation_id={op_id}",
+        )
         raise Problem("remote_query_failed", "百度网盘远端查询进程执行失败", 503) from exc
     finally:
         if host is not None:
             host.close()
         shutil.rmtree(directory, ignore_errors=True)
-
-    if (
-        data.get("protocol_version") != 1
-        or data.get("operation_id") != op_id
-        or data.get("engine_build_id") != deployment.build_id
-    ):
-        raise Problem("remote_query_failed", "百度网盘远端查询结果身份不符", 503)
-    if data.get("outcome") == "succeeded" and data.get("verified_uid") != account["remote_user_id"]:
-        raise Problem("remote_query_failed", "百度网盘远端查询账号 UID 不符", 503)
-    return data
 
 
 def list_remote_dir(
@@ -308,6 +378,7 @@ def _synthesize_recovered_outcome(
     result: dict | None,
     *,
     protocol_error: str | None = None,
+    heartbeat=None,
 ) -> tuple[str, dict | None, str | None]:
     """当进程退出后无 result.json（如被强杀或断电）时，基于引擎持久化记录安全推导恢复结论。"""
     if (
@@ -340,9 +411,31 @@ def _synthesize_recovered_outcome(
         if reason == "engine_unavailable":
             return "inspect_pending", None, None
         try:
-            inspected = inspect_operation(config, operation_id)
+            inspected = (
+                inspect_operation(config, operation_id, heartbeat=heartbeat)
+                if heartbeat is not None
+                else inspect_operation(config, operation_id)
+            )
         except EngineImageBusy:
             return "inspect_pending", None, None
+        except BaiduInspectTimeout:
+            timeout_count = attempt["execution"].get("inspect_timeout_count", 0)
+            if type(timeout_count) is not int or timeout_count < 0:
+                timeout_count = 0
+            if timeout_count < 2:
+                logger.warning(
+                    "百度操作查回超时，保留恢复现场等待自动重查: owner_kind=%s operation_id=%s timeout_count=%s/3",
+                    owner_kind,
+                    operation_id,
+                    timeout_count + 1,
+                )
+                return "inspect_timeout_retry", None, "baidu_inspect_timeout"
+            logger.warning(
+                "百度操作查回连续 3 次超时，保守转为 UNCERTAIN: owner_kind=%s operation_id=%s",
+                owner_kind,
+                operation_id,
+            )
+            return "uncertain", None, "baidu_inspect_timeout"
     else:
         inspected = None
     if inspected and inspected.get("found"):
@@ -500,8 +593,11 @@ def execute_task(supervisor, original: dict) -> None:
             },
         )
     except Exception as exc:
-        logger.warning(
-            "Baidu task supervision deferred: %s attempt=%s", type(exc).__name__, original["id"]
+        log_deferred_exception(
+            logger,
+            "Baidu task supervision deferred",
+            exc,
+            context=f"attempt={original['id']}",
         )
     finally:
         if host:
@@ -595,10 +691,11 @@ def execute_directory(supervisor, original: dict) -> None:
             },
         )
     except Exception as exc:
-        logger.warning(
-            "Baidu directory supervision deferred: %s attempt=%s",
-            type(exc).__name__,
-            original["id"],
+        log_deferred_exception(
+            logger,
+            "Baidu directory supervision deferred",
+            exc,
+            context=f"attempt={original['id']}",
         )
     finally:
         if host:
@@ -799,6 +896,15 @@ def _finish_exited(
     store, original, owner_kind, owner_row, attempt, result, error, *, proof, recovery
 ):
     is_dir = owner_kind == "directory_operation"
+    heartbeat = (
+        None
+        if recovery
+        else (
+            (lambda: store.heartbeat_directory(original))
+            if is_dir
+            else (lambda: store.heartbeat(original))
+        )
+    )
     outcome, payload_obj, derived_err = _synthesize_recovered_outcome(
         store.config,
         owner_kind,
@@ -806,10 +912,18 @@ def _finish_exited(
         attempt,
         result,
         protocol_error=error,
+        heartbeat=heartbeat,
     )
     finish = store.finish_directory if is_dir else store.finish
     if outcome == "inspect_pending":
         store.await_baidu_inspection(original, directory=is_dir, recovery=recovery)
+    elif outcome == "inspect_timeout_retry":
+        store.await_baidu_inspection(
+            original,
+            directory=is_dir,
+            recovery=recovery,
+            reason="baidu_inspect_timeout",
+        )
     elif outcome == "recovered_succeeded":
         finish(original, "succeeded", proof=proof, recovered_receipt=payload_obj, recovery=recovery)
     else:

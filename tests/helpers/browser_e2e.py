@@ -53,13 +53,20 @@ def dashboard_server(env, *, data_dir, log_name="bundle.log", use_embed_bundle=F
     """按环境变量选择使用解压成品包或本地源码启动 Dashboard API 服务。"""
     bundle = os.getenv("UPLOAD_PLATFORM_TEST_EMBED_BUNDLE") if use_embed_bundle else None
     if bundle:
-        with launch(Path(bundle), "server", env.env, env.directory / log_name, data_dir):
+        with launch(
+            Path(bundle),
+            "server",
+            env.env,
+            env.directory / log_name,
+            data_dir,
+            config_overrides=env.config,
+        ):
             yield
         return
 
     assert (DIST / "index.html").is_file(), "build web/dist before running the browser test"
-    env.env["UPLOAD_PLATFORM_DATA_DIR"] = str(data_dir)
-    env.env["UPLOAD_PLATFORM_DASHBOARD_DIR"] = str(DIST)
+    env.config["data_dir"] = str(data_dir)
+    env.config["dashboard_dir"] = str(DIST)
     process = env.start("server")
     try:
         yield process

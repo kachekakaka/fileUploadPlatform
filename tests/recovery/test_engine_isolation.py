@@ -134,7 +134,7 @@ def test_timeout_and_log_lock_are_distinct(tmp_path, monkeypatch):
         assert cmd == [str(image), "capabilities"]
         raise subprocess.TimeoutExpired(cmd, opts["timeout"])
 
-    monkeypatch.setattr(subprocess, "check_output", timeout)
+    monkeypatch.setattr(subprocess, "run", timeout)
     with pytest.raises(EngineBusy) as exc:
         _check_image(image, {})
     assert exc.value.number == 258

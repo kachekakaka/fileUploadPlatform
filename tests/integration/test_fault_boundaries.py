@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import json
 import os
 import sqlite3
 import subprocess
@@ -60,12 +61,16 @@ def test_initialize_transaction_interruption_leaves_empty_then_recovers(config):
     database.close()
 
 
-def test_process_concurrent_database_initialization(config):
-    script = "from upload_platform.config import Config; from upload_platform.infrastructure.database import Database; d=Database(Config.from_env()); d.initialize(); d.close()"
+def test_process_concurrent_database_initialization(config, tmp_path):
+    cfg_path = tmp_path / "concurrent-config.json"
+    cfg_path.write_text(json.dumps({"data_dir": str(config.data_dir)}), encoding="utf-8")
+    script = "import sys; from upload_platform.config import Config; from upload_platform.infrastructure.database import Database; d=Database(Config.from_file(sys.argv[1])); d.initialize(); d.close()"
     processes = [
         subprocess.Popen(
-            [sys.executable, "-c", script],
-            env={**os.environ, "UPLOAD_PLATFORM_DATA_DIR": str(config.data_dir)},
+            [sys.executable, "-c", script, str(cfg_path)],
+            env={
+                k: v for k, v in os.environ.items() if not k.upper().startswith("UPLOAD_PLATFORM_")
+            },
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW,

@@ -39,6 +39,7 @@ def page_args(parser):
 def parser():
     root = argparse.ArgumentParser(prog="upload-platform", description="本机作品上传编排")
     root.add_argument("--json", action="store_true")
+    root.add_argument("--config", help="本机绝对路径运行配置文件")
     groups = root.add_subparsers(dest="group", required=True)
     for name in ("server", "worker", "doctor"):
         groups.add_parser(name)
@@ -269,7 +270,7 @@ def dispatch(args, client):
             )
             if path.name != "upload.yaml":
                 raise Problem("invalid_manifest_path", "描述文件名称必须为 upload.yaml")
-            manifest = prepare(path.parent)
+            manifest = prepare(path.parent, max_bytes=client.config.max_manifest_bytes)
             return client.mutate(
                 "POST", "/works", {"directory": str(path.parent), "manifest": manifest}
             )
@@ -355,17 +356,54 @@ def dispatch(args, client):
     raise Problem("invalid_command", "未知命令")
 
 
+def _extract_global_flags(argv: list[str]) -> tuple[list[str], bool, str | None]:
+    """支持 --json 与 --config 写在子命令前或后。"""
+    cleaned: list[str] = []
+    json_mode = False
+    config_path: str | None = None
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--json":
+            json_mode = True
+            index += 1
+        elif token == "--config":
+            if index + 1 >= len(argv):
+                cleaned.append(token)
+                index += 1
+            else:
+                config_path = argv[index + 1]
+                index += 2
+        elif token.startswith("--config="):
+            config_path = token.split("=", 1)[1]
+            index += 1
+        else:
+            cleaned.append(token)
+            index += 1
+    return cleaned, json_mode, config_path
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    json_mode = "--json" in argv
-    args = parser().parse_args([a for a in argv if a != "--json"])
+    cleaned, json_mode, config_path = _extract_global_flags(argv)
+    args = parser().parse_args(cleaned)
     args.json = json_mode
+    args.config = config_path or args.config
     client = None
     try:
         if args.group == "work" and args.action in ("prepare", "ready"):
-            output(prepare(Path(args.dir).absolute(), ready=args.action == "ready"))
+            max_bytes = Config.from_file(args.config).max_manifest_bytes if args.config else None
+            output(
+                prepare(
+                    Path(args.dir).absolute(),
+                    ready=args.action == "ready",
+                    max_bytes=max_bytes,
+                )
+            )
             return
-        config = Config.from_env()
+        if not args.config:
+            raise Problem("configuration", "请通过 --config 指定本机绝对路径运行配置文件")
+        config = Config.from_file(args.config)
         if args.group == "server":
             import uvicorn
             from upload_platform.api.app import create_app

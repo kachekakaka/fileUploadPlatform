@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 import json
+import logging
 from typing import Literal
 
 from fastapi import FastAPI, Request, Query
@@ -64,10 +65,15 @@ from upload_platform.application.accounts import (
     ProcessIdentity,
     AccountEnabled,
 )
-from upload_platform.config import Config
 from upload_platform.domain.core import Problem, uid, TASK_TRANSITIONS
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    format_sanitized_traceback,
+)
 from upload_platform.scheduling.runtime import ScheduleService
+
+logger = logging.getLogger(__name__)
 
 
 class SystemHealth(StrictModel):
@@ -78,7 +84,8 @@ class SystemHealth(StrictModel):
 
 
 def create_app(config=None, database=None, service=None):
-    config = config or Config.from_env()
+    if config is None:
+        raise Problem("configuration", "必须显式传入运行配置 Config")
     database = database or db.Database(config)
     service = service or Service(database)
     schedules = ScheduleService(service)
@@ -206,6 +213,17 @@ def create_app(config=None, database=None, service=None):
     @app.exception_handler(ValidationError)
     @app.exception_handler(Exception)
     async def problem_handler(request, exc):
+        if not isinstance(exc, (Problem, ValidationError)):
+            request_id = getattr(request.state, "request_id", None) or uid()
+            request.state.request_id = request_id
+            logger.error(
+                "未预期接口异常: request_id=%s method=%s path=%s detail=%s\n%s",
+                request_id,
+                request.method,
+                request.url.path,
+                format_exception_summary(exc, max_chars=300),
+                format_sanitized_traceback(exc),
+            )
         return error(request, public_problem(exc))
 
     @app.exception_handler(HTTPException)

@@ -19,13 +19,23 @@ from upload_platform.infrastructure.windows import process_creation, stop_verifi
 
 def env_for(config):
     return {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if not k.upper().startswith("UPLOAD_PLATFORM_")},
         "PYTHONUTF8": "1",
-        "UPLOAD_PLATFORM_DATA_DIR": str(config.data_dir),
-        "UPLOAD_PLATFORM_HEARTBEAT_SECONDS": "0.3",
-        "UPLOAD_PLATFORM_LEASE_SECONDS": "2",
-        "UPLOAD_PLATFORM_POLL_SECONDS": "0.05",
     }
+
+
+def write_runtime_config(config, destination: Path, *, api_url=None, bilibili_config=None) -> Path:
+    payload = {
+        "data_dir": str(config.data_dir),
+        "api_url": api_url or config.api_url,
+        "heartbeat_seconds": 0.3,
+        "lease_seconds": 2,
+        "poll_seconds": 0.05,
+    }
+    if bilibili_config is not None:
+        payload["bilibili_config"] = str(bilibili_config)
+    destination.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return destination
 
 
 def wait_until(fn, timeout=15):
@@ -91,9 +101,10 @@ def test_killed_worker_launch_windows(database, submit_work, tmp_path, point, ex
     service = Service(database)
     marker = tmp_path / "crash-marker.json"
     helper = Path(__file__).resolve().parents[1] / "helpers" / "worker_once.py"
+    cfg_path = write_runtime_config(database.config, tmp_path / "worker-once.json")
     log = open(tmp_path / "worker-crash.log", "w", encoding="utf-8")
     process = subprocess.Popen(
-        [sys.executable, str(helper), point, str(marker)],
+        [sys.executable, str(helper), str(cfg_path), point, str(marker)],
         env=env_for(database.config),
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -156,8 +167,9 @@ def test_killed_worker_child_tree_blocks_account_until_verified_exit(
     service = Service(database)
     task_id = tasks[0]["task_id"]
     log = open(tmp_path / "worker.log", "w", encoding="utf-8")
+    cfg_path = write_runtime_config(database.config, tmp_path / "worker-config.json")
     worker = subprocess.Popen(
-        [sys.executable, "-m", "upload_platform", "worker"],
+        [sys.executable, "-m", "upload_platform", "worker", "--config", str(cfg_path)],
         env=env_for(database.config),
         stdout=log,
         stderr=subprocess.STDOUT,

@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,10 @@ from uuid import UUID, uuid4
 from upload_platform.config import Config, validate_max_manifest_bytes
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure.database import SCHEMA_VERSION, Database
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    sanitize_text,
+)
 from upload_platform.infrastructure.engine_isolation import EngineBusy, EngineIsolation
 from upload_platform.infrastructure.files import lexical_root
 from upload_platform.infrastructure.migration import (
@@ -50,6 +55,10 @@ FILE_BUSY_ERRORS = {5, 32, 33}  # access denied, sharing violation, lock violati
 FILE_RETRIES = 20
 FILE_RETRY_DELAY = 0.25
 INITIAL_CORE = ".upload-platform-initializing"
+CHECK_IMAGE_TIMEOUT = 30
+WAIT_READY_TIMEOUT = 60
+DIAGNOSTICS_TIMEOUT = 5
+logger = logging.getLogger(__name__)
 
 
 class StartedRole(NamedTuple):
@@ -246,24 +255,86 @@ def _verify_pe_x64_executable(executable: Path):
         raise OSError(str(exc)) from exc
 
 
+def _decode_and_sanitize_stderr(raw: bytes | str | None, *, max_chars: int = 512) -> str:
+    if not raw:
+        return ""
+    text = (
+        raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    )
+    return sanitize_text(text, max_chars=max_chars, keep="tail")
+
+
+def _engine_check_diagnostic(exc: BaseException) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        tail = _decode_and_sanitize_stderr(exc.stderr)
+        return f"exit_code={exc.returncode}" + (f" stderr={tail}" if tail else "")
+    return format_exception_summary(exc, max_chars=512)
+
+
+def _raise_engine_check_problem(label: str, directory: Path, exc: BaseException):
+    detail = _engine_check_diagnostic(exc)
+    logger.warning("%s引擎能力校验失败: directory=%s detail=%s", label, directory, detail)
+    raise Problem(
+        "portable_engine",
+        f"{label}引擎缺失、无法运行或能力不符\n{directory}",
+        diagnostic=detail,
+    ) from exc
+
+
 def _check_image(executable, expected):
     _verify_pe_x64_executable(executable)
     try:
-        output = subprocess.check_output(
+        completed = subprocess.run(
             [str(executable), "capabilities"],
             cwd=executable.parent,
-            timeout=10,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=CHECK_IMAGE_TIMEOUT,
+            capture_output=True,
+            text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired as exc:
-        raise EngineBusy(executable, "capabilities 超时", 258) from exc
+        tail = _decode_and_sanitize_stderr(exc.stderr)
+        logger.warning(
+            "引擎能力检查超时: executable=%s timeout=%ss stderr_tail=%s",
+            executable.name,
+            CHECK_IMAGE_TIMEOUT,
+            tail or "<empty>",
+        )
+        raise EngineBusy(
+            executable,
+            "capabilities 超时",
+            258,
+            diagnostic=f"capabilities timeout ({CHECK_IMAGE_TIMEOUT}s)"
+            + (f" stderr={tail}" if tail else ""),
+        ) from exc
     except OSError as exc:
         if getattr(exc, "winerror", None) in (32, 33) and exc.filename in (None, str(executable)):
+            logger.warning(
+                "引擎能力检查遇到文件占用: executable=%s winerror=%s",
+                executable.name,
+                exc.winerror,
+            )
             raise EngineBusy(executable, "启动 capabilities", exc.winerror) from exc
         raise
-    if json.dumps(json.loads(output), sort_keys=True) != json.dumps(expected, sort_keys=True):
+    if completed.returncode != 0:
+        tail = _decode_and_sanitize_stderr(completed.stderr)
+        logger.warning(
+            "引擎能力检查退出异常: executable=%s exit_code=%s stderr_tail=%s",
+            executable.name,
+            completed.returncode,
+            tail or "<empty>",
+        )
+        raise subprocess.CalledProcessError(
+            completed.returncode,
+            completed.args,
+            output=completed.stdout,
+            stderr=tail,
+        )
+    if json.dumps(json.loads(completed.stdout), sort_keys=True) != json.dumps(
+        expected, sort_keys=True
+    ):
         raise ValueError("Unexpected engine capabilities")
     return expected
 
@@ -294,7 +365,7 @@ def engine_capabilities(directory, build_id):
             raise ValueError("Incompatible capability output")
         return _check_image(directory / ENGINE, actual)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        raise Problem("portable_engine", f"B 站引擎缺失、无法运行或能力不符\n{directory}") from exc
+        _raise_engine_check_problem("B 站", directory, exc)
 
 
 def baidu_engine_capabilities(directory, build_id):
@@ -327,9 +398,7 @@ def baidu_engine_capabilities(directory, build_id):
             raise ValueError("Incompatible baidu capability output")
         return _check_image(directory / BAIDU_ENGINE, actual)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        raise Problem(
-            "portable_engine", f"百度网盘引擎缺失、无法运行或能力不符\n{directory}"
-        ) from exc
+        _raise_engine_check_problem("百度网盘", directory, exc)
 
 
 @contextmanager
@@ -590,6 +659,27 @@ class Portable:
             )
             BaiduEngineConfig.load(baidu_cfg_path)
 
+    @staticmethod
+    def _runtime_config_path(data: Path) -> Path:
+        return data / "runtime-config.json"
+
+    def _write_runtime_config(self, data: Path, bundle_info: dict) -> Path:
+        payload: dict = {
+            "data_dir": str(data / "core"),
+            "api_url": self.api_url,
+            "dashboard_dir": str(self.bundle / "dashboard"),
+        }
+        if bundle_info["bilibili"] is not None:
+            payload["bilibili_config"] = str(data / "engine.json")
+        if bundle_info["baidu"] is not None:
+            payload["baidu_config"] = str(data / "baidu-engine.json")
+        if bundle_info["max_manifest_bytes"] is not None:
+            payload["max_manifest_bytes"] = bundle_info["max_manifest_bytes"]
+        cfg_path = self._runtime_config_path(data)
+        save_json(cfg_path, payload)
+        Config.from_file(cfg_path)
+        return cfg_path
+
     @contextmanager
     def operation(self):
         self.home.mkdir(parents=True, exist_ok=True)
@@ -629,7 +719,9 @@ class Portable:
         return self.home / f"{token}.stop"
 
     def diagnostics(self, route):
-        with self.opener.open(self.api_url + "/api/v1/" + route, timeout=2) as response:
+        with self.opener.open(
+            self.api_url + "/api/v1/" + route, timeout=DIAGNOSTICS_TIMEOUT
+        ) as response:
             return json.load(response)
 
     def health(self, deployment):
@@ -642,7 +734,7 @@ class Portable:
         return value if value.get("api") == value.get("database") == "ready" else None
 
     def wait(self, status, child, label):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + WAIT_READY_TIMEOUT
         while time.monotonic() < deadline:
             result = status()
             if result:
@@ -657,32 +749,37 @@ class Portable:
             time.sleep(0.2)
         fail(f"{label}未就绪，请查看对应日志")
 
-    def spawn(self, role, deployment, data, env, owned):
+    def spawn(self, role, deployment, data, env, owned, *, config_path, engine_instance=None):
         token = uuid4().hex
         log_path = data / "logs" / f"{role}.log"
+        command = [
+            str(self.bundle / "runtime/python.exe"),
+            "-B",
+            "-X",
+            "utf8",
+            "-m",
+            "upload_platform.portable",
+            "--bundle",
+            str(self.bundle),
+            "--home",
+            str(self.home),
+            "--role",
+            role,
+            "--deployment",
+            deployment,
+            "--token",
+            token,
+            "--api-url",
+            self.api_url,
+            "--config",
+            str(config_path),
+        ]
+        if engine_instance:
+            command += ["--engine-instance", engine_instance]
         try:
             with log_path.open("ab") as log:
                 process = subprocess.Popen(
-                    [
-                        str(self.bundle / "runtime/python.exe"),
-                        "-B",
-                        "-X",
-                        "utf8",
-                        "-m",
-                        "upload_platform.portable",
-                        "--bundle",
-                        str(self.bundle),
-                        "--home",
-                        str(self.home),
-                        "--role",
-                        role,
-                        "--deployment",
-                        deployment,
-                        "--token",
-                        token,
-                        "--api-url",
-                        self.api_url,
-                    ],
+                    command,
                     cwd=self.bundle,
                     env=env,
                     stdin=subprocess.DEVNULL,
@@ -809,24 +906,30 @@ class Portable:
                 # On Windows rename publishes the complete database without replacing an existing core.
                 staged.rename(db_file.parent)
             (data / "logs").mkdir(parents=True, exist_ok=True)
+            runtime_config_path = self._runtime_config_path(data)
             if server is None and worker_record is None:
                 self._write_engine_configs(data, bundle_info)
-            env = process_env(
-                self.bundle,
-                data,
-                api_url=self.api_url,
-                has_bilibili=bundle_info["bilibili"] is not None,
-                has_baidu=bundle_info["baidu"] is not None,
-                max_manifest_bytes=bundle_info["max_manifest_bytes"],
-            )
-            if isolation:
-                env["UPLOAD_PLATFORM_ENGINE_INSTANCE"] = isolation.instance
+                runtime_config_path = self._write_runtime_config(data, bundle_info)
+            elif (server is None or (worker and worker_record is None)) and (
+                not runtime_config_path.is_file()
+            ):
+                runtime_config_path = self._write_runtime_config(data, bundle_info)
+            env = process_env()
+            engine_instance = isolation.instance if isolation else None
             before = activity_count(db_file)
             owned = []
             try:
                 server_process = None
                 if server is None:
-                    server_process = self.spawn("server", deployment, data, env, owned)
+                    server_process = self.spawn(
+                        "server",
+                        deployment,
+                        data,
+                        env,
+                        owned,
+                        config_path=runtime_config_path,
+                        engine_instance=engine_instance,
+                    )
 
                 def server_ready():
                     role = self.record("server", deployment, data)
@@ -848,7 +951,15 @@ class Portable:
                 if worker:
                     worker_process = None
                     if worker_record is None:
-                        worker_process = self.spawn("worker", deployment, data, env, owned)
+                        worker_process = self.spawn(
+                            "worker",
+                            deployment,
+                            data,
+                            env,
+                            owned,
+                            config_path=runtime_config_path,
+                            engine_instance=engine_instance,
+                        )
 
                     def worker_ready():
                         role = self.record("worker", deployment, data)
@@ -1057,39 +1168,28 @@ def activity_count(file):
         )
 
 
-def process_env(
-    bundle, data, *, api_url=ADDRESS, has_bilibili=True, has_baidu=False, max_manifest_bytes=None
-):
-    env = {
-        **{
-            key: value
-            for key, value in os.environ.items()
-            if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "BDU_", "BAIDU_", "PYTHON"))
-        },
-        "UPLOAD_PLATFORM_API_URL": api_url,
-        "UPLOAD_PLATFORM_DATA_DIR": str(data / "core"),
-        "UPLOAD_PLATFORM_DASHBOARD_DIR": str(bundle / "dashboard"),
+def process_env():
+    """仅剥离宿主机可能干扰便携运行时的环境变量，绝不写入任何平台业务环境变量。"""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "BDU_", "BAIDU_", "PYTHON"))
     }
-    if has_bilibili:
-        env["UPLOAD_PLATFORM_BILIBILI_CONFIG"] = str(data / "engine.json")
-    if has_baidu:
-        env["UPLOAD_PLATFORM_BAIDU_CONFIG"] = str(data / "baidu-engine.json")
-    if max_manifest_bytes is not None:
-        env["UPLOAD_PLATFORM_MAX_MANIFEST_BYTES"] = str(max_manifest_bytes)
-    return env
 
 
 def startup_error_path(data, role, token):
     return data / "logs" / f"{role}-{token}.startup-error.json"
 
 
-def serve(portable, role, deployment, token):
-    import logging
+def serve(portable, role, deployment, token, *, config_path, engine_instance=None):
     import win32api
 
     from upload_platform.execution.runtime import Worker
 
-    config = Config.from_env()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    config = Config.from_file(config_path)
+    if config.api_url != portable.api_url:
+        fail("后台运行配置中的服务地址与启动参数不一致")
     if existing_deployment(config.database) != deployment:
         fail(f"原数据库的部署编号不符\n{config.database}")
     flag = Event()
@@ -1107,7 +1207,7 @@ def serve(portable, role, deployment, token):
             "deployment_id": deployment,
             "token": token,
         }
-        instance = os.environ.get("UPLOAD_PLATFORM_ENGINE_INSTANCE")
+        instance = engine_instance
         if instance:
             for platform, image in (("bilibili", ENGINE), ("baidu", BAIDU_ENGINE)):
                 engine = getattr(config, platform)
@@ -1130,9 +1230,6 @@ def serve(portable, role, deployment, token):
         database = Database(config)
         try:
             if role == "worker":
-                logging.basicConfig(
-                    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-                )
                 worker = Worker(database, stop=flag)
                 record["worker_id"] = worker.store.worker_id
             else:
@@ -1261,6 +1358,8 @@ def main():
     parser.add_argument("--deployment")
     parser.add_argument("--token")
     parser.add_argument("--api-url", default=ADDRESS)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--engine-instance")
     args = parser.parse_args()
     try:
         if args.inspect_engine is not None and args.build_id:
@@ -1277,6 +1376,7 @@ def main():
             args.bundle
             and args.home
             and args.role
+            and args.config
             and is_deployment_id(args.deployment)
             and (args.token and re.fullmatch(r"[0-9a-f]{32}", args.token))
         ):
@@ -1285,6 +1385,8 @@ def main():
                 args.role,
                 args.deployment,
                 args.token,
+                config_path=args.config,
+                engine_instance=args.engine_instance,
             )
         else:
             parser.error("supply the engine or managed role arguments")

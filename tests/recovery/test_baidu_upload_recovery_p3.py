@@ -470,7 +470,7 @@ def test_locked_engine_releases_baidu_slot_for_next_file(tmp_path, clock, cancel
             attempt = store.claim_directory()
             supervisor.execute_directory(attempt)
             folder = service.directory_operation(attempt["operation_id"])
-            assert folder["status"] == ("CANCELLED" if cancel else "FAILED")
+            assert folder["status"] == ("CANCELLED" if cancel else "RETRY_WAIT")
             attempt = store.claim()
             supervisor.execute(attempt)
             file = service.task(attempt["task_id"])
@@ -478,7 +478,7 @@ def test_locked_engine_releases_baidu_slot_for_next_file(tmp_path, clock, cancel
 
         for item in (folder, file):
             saved = item["attempt"]
-            assert saved["permission_at"] is None and saved["error"] == "engine_launch_failed:32"
+            assert saved["permission_at"] is None and saved["error"] == "engine_unavailable"
             assert (
                 saved["exit_confirmed"]
                 and saved["execution"]["exit_proof"] == "create_process_rejected"
@@ -558,16 +558,21 @@ def test_isolated_baidu_waits_on_original_work(tmp_path, clock, monkeypatch, win
         if window == "launch":
             with lock_engine_image(image):
                 Supervisor(store).execute(original)
-                assert read(item)["status"] == "FAILED"
+                assert read(item)["status"] == "RETRY_WAIT"
+                assert read(item)["attempt"]["error"] == "engine_unavailable"
                 assert isolation.paused() == ("baidu",)
                 assert store.claim_directory() is None
                 assert service.directory_operation(other)["attempt"] is None
             isolation.probe("baidu", startup=True)
+            resumed = store.claim()
+            assert resumed is not None and resumed["task_id"] == item
+            Supervisor(store).execute(resumed)
+            assert read(item)["status"] == "SUCCEEDED"
             successor = store.claim_directory()
             assert successor["operation_id"] == other
             Supervisor(store).execute_directory(successor)
             assert service.directory_operation(other)["status"] == "SUCCEEDED"
-            assert read(item)["status"] == "FAILED" and fixture.mkdir_calls == ["/folder"]
+            assert fixture.mkdir_calls == ["/folder"]
             return
 
         if window == "uncertain":

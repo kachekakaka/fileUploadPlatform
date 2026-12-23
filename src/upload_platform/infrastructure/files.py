@@ -23,19 +23,6 @@ def validate_max_manifest_bytes(value) -> int:
     return value
 
 
-def manifest_limit_from_env() -> int:
-    raw = os.getenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES")
-    if raw is None:
-        return DEFAULT_MAX_MANIFEST_BYTES
-    stripped = raw.strip()
-    if not stripped or not stripped.isdigit():
-        raise Problem(
-            "configuration",
-            f"UPLOAD_PLATFORM_MAX_MANIFEST_BYTES 必须为不超过 {MAX_MANIFEST_BYTES_CEILING} 字节的正整数",
-        )
-    return validate_max_manifest_bytes(int(stripped))
-
-
 class UniqueSafeLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         result = {}
@@ -308,7 +295,7 @@ def read_bounded_bytes(directory, relative, *, fixed_root=False, max_bytes=None)
     limit = (
         validate_max_manifest_bytes(max_bytes)
         if max_bytes is not None
-        else manifest_limit_from_env()
+        else DEFAULT_MAX_MANIFEST_BYTES
     )
     with open_asset(directory, relative, fixed_root=fixed_root) as handle:
         content = handle.read(limit + 1)

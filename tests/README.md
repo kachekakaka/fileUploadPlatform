@@ -33,10 +33,10 @@ $LASTEXITCODE
 
 | 范围 | 命令 | 实际覆盖 |
 | --- | --- | --- |
-| 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`tools/check_docs.py` 正反例 |
+| 单元 | `& $pythonExe -m pytest tests/unit -q` | 状态转换、作品聚合、元数据与 YAML、路径规范、准备锁、重试策略、时区/DST、`Config.from_file` 配置文件契约、无环境变量 AST 静态守门、统一脱敏与异常诊断、`tools/check_docs.py` 正反例 |
 | 契约 | `& $pythonExe -m pytest tests/contract -q` | FastAPI 中间件与来源限制、错误映射、稳定游标分页、定时规则版本与 PATCH 幂等、CLI 请求日志与重放、宿主 NDJSON 与 OpenAPI/JSON Schema |
 | 集成（SQLite / 文件 / 接口） | `& $pythonExe -m pytest tests/integration -q` | 真库初始化与旧库只读拒开、并发与回滚、共享投稿台账、租约与写锁时间边界、周期调度与派发隔离、Junction 越界拦截、统一投稿与零目标草稿登记、纯只读 SSE 并发响应与断线续接、纯 Python Bilibili 能力与合集名校验、基于仓内夹具的面板同源 + CSRF 扫码 API、热点索引命中与空闲写锁/N+1/大批量优化（`test_internal_perf_hotpaths.py`、`test_internal_perf_api_and_batch.py`）、`assets_verified`/有效 `preview_id` 复用/单遍草稿扫描/列表与批次响应瘦身（`test_contract_verify_and_slim_responses.py`）、Schema v7 17 个索引真实查询计划/5 张无读表清理/纯只读 SSE/`leases` 整数主键/`workers` 惰性清理与近 24 小时窗口及 `v6→v7`/`v5→v7` 升级中断回退（`test_schema_v7_and_migration.py`）、作品查询 SQL 聚合去大快照/统一可配置清单上限与定时隔离/受监督百度与 B 站子进程长时分片进度收敛与事件节流及默认最新一页翻页（`test_memory_bounds_governance.py`） |
-| 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
+| 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、引擎镜像临时占用（32/33）单/双引擎自动重试与安全守卫、百度操作查回 3 次超时自动重查、崩溃 stderr 内存脱敏尾部与全仓脱敏异常堆栈日志、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
 | 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 
 时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql`、`schema-v5.sql`、`schema-v6.sql` 为有意冻结的历史库结构夹具，用于验证 `Database.initialize()` 只读拒开旧库且不修改原库或生成 WAL，以及 `v6 → v7` / `v5 → v7` 升级与安全回退。
@@ -63,8 +63,7 @@ $env:BUE_HTTP_TEST_MODULE = '<独立引擎仓库>/tests/test_maintenance.py'
 ## 契约再生成
 
 ```powershell
-$env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $testRun 'contract-export'
-& $pythonExe tools/export_contracts.py
+& $pythonExe tools/export_contracts.py --data-dir (Join-Path $testRun 'contract-export')
 ```
 
 命令重新生成 `schemas/` 且不初始化业务库；生成后请核对契约差异。

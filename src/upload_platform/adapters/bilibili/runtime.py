@@ -8,6 +8,7 @@ from upload_platform.adapters.bilibili.mapping import upload_request
 from upload_platform.adapters.bilibili.protocol import Message, identity, verify_identity
 from upload_platform.domain.core import Problem
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import log_deferred_exception
 from upload_platform.infrastructure.files import asset_info
 from upload_platform.infrastructure.windows import boot_id
 
@@ -175,8 +176,11 @@ def execute(supervisor, original):
             except Problem:
                 pass
     except Exception as exc:
-        logger.warning(
-            "Bilibili supervision deferred: %s attempt=%s", type(exc).__name__, original["id"]
+        log_deferred_exception(
+            logger,
+            "Bilibili supervision deferred",
+            exc,
+            context=f"attempt={original['id']}",
         )
     finally:
         if host:

@@ -23,10 +23,10 @@ from upload_platform.infrastructure.windows import stop_verified
 from upload_platform.infrastructure.files import read_manifest
 from test_bilibili_runtime import setup_bilibili as setup_bilibili
 from helpers.engine_isolation import lock_engine_image
-from test_process_crashes import env_for, wait_until
+from test_process_crashes import env_for, wait_until, write_runtime_config
 
 
-def engine_environment(config, tmp_path):
+def engine_runtime_config(config, tmp_path, *, api_url=None) -> tuple[Path, dict]:
     deployment = config.bilibili
     config_file = tmp_path / "deployment.json"
     config_file.write_text(
@@ -41,7 +41,13 @@ def engine_environment(config, tmp_path):
             }
         )
     )
-    return {**env_for(config), "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file)}
+    runtime_cfg = write_runtime_config(
+        config,
+        tmp_path / "runtime-config.json",
+        api_url=api_url,
+        bilibili_config=config_file,
+    )
+    return runtime_cfg, env_for(config)
 
 
 @pytest.mark.parametrize("failure", ["locked", "missing", "after_create"])
@@ -83,11 +89,15 @@ def test_engine_start_requires_proof_of_noncreation(setup_bilibili, tmp_path, fa
         assert task["status"] == "RECOVERY_PENDING"
         assert saved["error"] == "launch_window_unconfirmed" and not saved["exit_confirmed"]
         assert all(row["released_at"] is None for row in leases)
+    elif failure == "locked":
+        assert task["status"] == "RETRY_WAIT" and saved["exit_confirmed"]
+        assert saved["status"] == "RETRYABLE_FAILURE"
+        assert saved["error"] == "engine_unavailable"
+        assert saved["execution"]["exit_proof"] == "create_process_rejected"
+        assert all(row["released_at"] is not None for row in leases)
     else:
         assert task["status"] == "FAILED" and saved["exit_confirmed"]
-        assert saved["error"] == (
-            "engine_launch_failed:32" if failure == "locked" else "invalid_engine_command"
-        )
+        assert saved["error"] == "invalid_engine_command"
         assert all(row["released_at"] is not None for row in leases)
 
 
@@ -177,8 +187,8 @@ def test_windows_rejects_invalid_engine_before_handoff(setup_bilibili, tmp_path,
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{port.getsockname()[1]}"
-    env = {**engine_environment(database.config, tmp_path), "UPLOAD_PLATFORM_API_URL": url}
-    command = [sys.executable, "-m", "upload_platform"]
+    runtime_cfg, env = engine_runtime_config(database.config, tmp_path, api_url=url)
+    command = [sys.executable, "-m", "upload_platform", "--config", str(runtime_cfg)]
     with (tmp_path / "reupload-api.log").open("w", encoding="utf-8") as log:
         server = subprocess.Popen(
             command + ["server"],
@@ -234,15 +244,16 @@ def test_actual_worker_death_at_bilibili_boundaries(setup_bilibili, tmp_path, po
     if point in ("during_bilibili_send", "after_bilibili_send"):
         control.write_text(json.dumps({"gate": str(tmp_path / "hold-engine-before-submit")}))
     helper = Path(__file__).parents[1] / "helpers/worker_once.py"
+    runtime_cfg, base_env = engine_runtime_config(database.config, tmp_path)
     environment = {
-        **engine_environment(database.config, tmp_path),
+        **base_env,
         "UPLOAD_PLATFORM_TEST_CRASH_GATE": str(gate),
         "BUE_FIXTURE_CONTROL": str(control),
     }
     job = None
     with (tmp_path / "worker.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
-            [sys.executable, str(helper), point, str(marker)],
+            [sys.executable, str(helper), str(runtime_cfg), point, str(marker)],
             env=environment,
             stdout=log,
             stderr=subprocess.STDOUT,

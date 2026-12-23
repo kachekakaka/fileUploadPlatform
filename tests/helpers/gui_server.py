@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import sys
 
 import uvicorn
 from sqlalchemy import select
@@ -11,7 +12,7 @@ from upload_platform.config import Config
 from upload_platform.infrastructure import database as db
 
 
-app = create_app(Config.from_env())
+app = create_app(Config.from_file(sys.argv[1]))
 crash_point = os.getenv("GUI_TEST_CRASH")
 if crash_point:
 

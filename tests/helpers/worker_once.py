@@ -16,14 +16,14 @@ from upload_platform.infrastructure.windows import JobHost, process_creation
 
 
 def main():
-    database = Database(Config.from_env())
+    config_path, point, marker = sys.argv[1:]
+    database = Database(Config.from_file(config_path))
     database.initialize()
     store = ExecutionStore(database)
     store.register()
     attempt = store.claim()
     if attempt is None:
         raise RuntimeError("test needs an eligible task")
-    point, marker = sys.argv[1:]
 
     def crash(current):
         if current != point:

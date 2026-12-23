@@ -13,33 +13,38 @@ python -m venv $venvRoot
 $pythonExe = Join-Path $venvRoot 'Scripts/python.exe'
 & $pythonExe -m pip install -r requirements-dev.lock
 & $pythonExe -m pip install --no-deps -e .
-$env:UPLOAD_PLATFORM_DATA_DIR = Join-Path $runtimeRoot 'core-mvp'
-& $pythonExe -m upload_platform server
+$dataDir = Join-Path $runtimeRoot 'core-mvp'
+$configPath = Join-Path $runtimeRoot 'config.json'
+@{ data_dir = $dataDir; api_url = 'http://127.0.0.1:8765' } | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
+& $pythonExe -m upload_platform server --config $configPath
 ```
 
-在新终端沿用同一虚拟环境的 `$pythonExe` 路径、数据目录和平台配置。用 `& $pythonExe -m upload_platform worker` 启动 Worker，用 `& $pythonExe -m upload_platform doctor` 检查服务与 Worker 状态。仅启动 API 时任务可以排队，需有活跃 Worker 才会执行。下文的 `upload-platform` 可在激活该虚拟环境后使用。
+在新终端沿用同一虚拟环境的 `$pythonExe` 路径和 `$configPath` 配置文件。用 `& $pythonExe -m upload_platform worker --config $configPath` 启动 Worker，用 `& $pythonExe -m upload_platform doctor --config $configPath` 检查服务与 Worker 状态。仅启动 API 时任务可以排队，需有活跃 Worker 才会执行。下文的 `upload-platform` 可在激活该虚拟环境后使用（除纯本地文件命令 `work prepare`/`work ready` 外，业务命令均须显式传入 `--config <配置文件绝对路径>`）。
 
 server 固定绑定 `127.0.0.1`，拒绝转发头和错误 `Host`；当前只支持本机访问。[网页与公开投稿入口](dashboard.md#程序和网页投稿)
 
 ## 配置
 
-API 与 Worker 使用相同数据目录和平台配置。按需配置一个或两个真实平台，均未配置时仅使用 Fake。更换环境请使用新目录，服务不会把旧版本或陌生数据库当作空库覆盖。
+遵循 [ADR 0004](../adr/0004-file-based-configuration-no-env-vars.md)，项目禁止通过业务环境变量配置服务，也禁止写入系统/用户环境变量；API、Worker 与 CLI 统一通过 `--config <绝对路径>` 读取同一份 UTF-8 JSON 配置文件（拒绝未知字段、非空标量 `null`、UNC/ADS 或相对路径）。按需配置一个或两个真实平台，均未配置时仅使用 Fake。更换环境请使用新目录，服务不会把旧版本或陌生数据库当作空库覆盖。
 
-| 环境变量 | 默认值 / 要求 | 用途 |
+| JSON 字段 | 默认值 / 要求 | 用途 |
 | --- | --- | --- |
-| `UPLOAD_PLATFORM_DATA_DIR` | 必填，本机绝对路径 | 数据库、执行结果和日志根目录 |
-| `UPLOAD_PLATFORM_API_URL` | `http://127.0.0.1:8765` | API 监听地址与 CLI 目标，须含端口 |
-| `UPLOAD_PLATFORM_REQUESTS_DIR` | `DATA_DIR/requests` | CLI 请求日志目录，可指定另一仓外绝对路径 |
-| `UPLOAD_PLATFORM_DASHBOARD_DIR` | 仓库 `web/dist` | 构建后的 Dashboard 静态文件目录 |
-| `UPLOAD_PLATFORM_BILIBILI_CONFIG` | 未设置时不启用 B 站引擎 | 指向仓外 [Bilibili 引擎配置](bilibili.md#部署边界) |
-| `UPLOAD_PLATFORM_BAIDU_CONFIG` | 未设置时不启用百度引擎 | 指向仓外[百度网盘引擎配置](baidu.md#部署边界) |
-| `UPLOAD_PLATFORM_HEARTBEAT_SECONDS` | 10 | Worker 心跳秒数 |
-| `UPLOAD_PLATFORM_LEASE_SECONDS` | 30 | 租期秒数，须大于心跳周期 |
-| `UPLOAD_PLATFORM_HANDSHAKE_TIMEOUT` | 10 | 宿主握手等待秒数 |
-| `UPLOAD_PLATFORM_CANCEL_TIMEOUT` | 10 | 取消及退出等待秒数 |
-| `UPLOAD_PLATFORM_EXECUTION_TIMEOUT` | 300 | Fake 单次执行总时限秒数 |
-| `UPLOAD_PLATFORM_POLL_SECONDS` | 0.25 | Worker 轮询周期秒数 |
-| `UPLOAD_PLATFORM_MAX_MANIFEST_BYTES` | `5242880`（5 MiB），正整数且 `<= 16777216`（16 MiB） | 全平台读取 `upload.yaml` 的统一字节上限（便携包亦可通过 `release.json` 可选字段 `max_manifest_bytes` 透传） |
+| `data_dir` | 必填，本机盘符绝对路径 | 数据库、执行结果和日志根目录 |
+| `api_url` | `http://127.0.0.1:8765` | API 监听地址与 CLI 目标，须含端口 |
+| `requests_dir` | `data_dir/requests` | CLI 请求日志目录，可指定另一仓外绝对路径 |
+| `dashboard_dir` | 仓库 `web/dist` | 构建后的 Dashboard 静态文件目录 |
+| `bilibili_config` | 未设置时不启用 B 站引擎 | 指向仓外 [Bilibili 引擎配置](bilibili.md#部署边界) |
+| `baidu_config` | 未设置时不启用百度引擎 | 指向仓外[百度网盘引擎配置](baidu.md#部署边界) |
+| `heartbeat_seconds` | `10` | Worker 心跳秒数 |
+| `lease_seconds` | `30` | 租期秒数，须大于心跳周期 |
+| `handshake_timeout` | `30` | 宿主握手等待秒数 |
+| `cancel_timeout` | `10` | 取消及退出等待秒数 |
+| `execution_timeout` | `300` | Fake 单次执行总时限秒数 |
+| `baidu_inspect_timeout` | `45` | 百度只读操作状态查回单次超时秒数（超时最多自动重查至 3 次） |
+| `baidu_query_timeout` | `60` | 百度短时远端目录浏览/查询超时秒数 |
+| `poll_seconds` | `0.25` | Worker 轮询周期秒数 |
+| `busy_timeout_ms` | `5000` | SQLite 忙等待毫秒数（非负整数） |
+| `max_manifest_bytes` | `5242880`（5 MiB），正整数且 `<= 16777216`（16 MiB） | 全平台读取 `upload.yaml` 的统一字节上限（便携包亦可通过 `release.json` 可选字段 `max_manifest_bytes` 透传） |
 
 数据库文件为 `core.sqlite3`（WAL、外键、`synchronous=FULL`、5 秒 busy timeout）。首次空库初始化会创建当前结构并登记 `fake-default` 账号；重启时核验版本与结构，不兼容时拒绝启动并保留原库。
 

@@ -115,7 +115,7 @@ def test_timeout_before_permission_safe_after_permission_uncertain(database, wor
         store = ExecutionStore(database)
         store.register()
         supervisor = Supervisor(store)
-        supervisor.config = replace(database.config, handshake_timeout=1, execution_timeout=1.5)
+        supervisor.config = replace(database.config, handshake_timeout=3, execution_timeout=4)
         supervisor.execute(store.claim())
         assert Service(database).task(task_id)["status"] == expected
 

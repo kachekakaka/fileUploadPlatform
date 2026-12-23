@@ -11,8 +11,12 @@ from upload_platform.domain.core import Problem
 
 
 class EngineBusy(Problem):
-    def __init__(self, image, stage, code):
-        super().__init__("portable_engine", f"{image.name} 暂不可用（{stage}，{code}）")
+    def __init__(self, image, stage, code, *, diagnostic=None):
+        super().__init__(
+            "portable_engine",
+            f"{image.name} 暂不可用（{stage}，{code}）",
+            diagnostic=diagnostic,
+        )
         self.number, self.stage = code, stage
 
 

@@ -1,7 +1,7 @@
 """Regenerate public schemas from the actual Python contracts; no business DB opened."""
 
+import argparse
 import json
-import os
 from pathlib import Path
 
 from upload_platform.api.app import create_app
@@ -23,10 +23,16 @@ from upload_platform.config import Config
 from upload_platform.execution.protocol import HostRequest, HostEvent, HostResult, Command
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="导出公开 OpenAPI 与 JSON Schema 契约")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path, help="运行配置文件绝对路径")
+    source.add_argument("--data-dir", type=Path, help="仅用于构造契约的临时绝对数据目录")
+    args = parser.parse_args(argv)
+
     destination = Path(__file__).resolve().parents[1] / "schemas"
     destination.mkdir(exist_ok=True)
-    config = Config(Path(os.environ["UPLOAD_PLATFORM_DATA_DIR"]))
+    config = Config.from_file(args.config) if args.config else Config(args.data_dir)
     assets = {"openapi.json": create_app(config).openapi()}
     for name, model in [
         ("manifest-v1", Manifest),

@@ -19,6 +19,7 @@ from upload_platform.execution.protocol import (
     verify_identity,
 )
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import log_deferred_exception
 from upload_platform.infrastructure.files import asset_info, write_json
 from upload_platform.infrastructure.windows import (
     BadExecutableFormat,
@@ -121,14 +122,42 @@ class Supervisor:
                 isolation=self.store.config.isolation,
             )
         except BadExecutableFormat as exc:
-            error = f"engine_invalid_executable_format:{exc.winerror}"
+            outcome, error, details = (
+                "permanent",
+                f"engine_invalid_executable_format:{exc.winerror}",
+                None,
+            )
         except ProcessNotStarted as exc:
-            error = f"engine_launch_failed:{exc.winerror or exc.errno}"
+            if exc.image_busy:
+                owner_id = original.get("operation_id") or original.get("task_id")
+                logger.warning(
+                    "引擎镜像临时占用，等待自动重试: owner=%s attempt=%s winerror=%s",
+                    owner_id,
+                    original["id"],
+                    exc.winerror,
+                )
+                outcome, error, details = (
+                    "retryable",
+                    "engine_unavailable",
+                    {"winerror": exc.winerror},
+                )
+            else:
+                outcome, error, details = (
+                    "permanent",
+                    f"engine_launch_failed:{exc.winerror or exc.errno}",
+                    None,
+                )
         except Problem as exc:
             if exc.code != "invalid_engine_command":
                 raise
-            error = exc.code
-        finish(original, "permanent", proof="create_process_rejected", error=error)
+            outcome, error, details = "permanent", exc.code, None
+        finish(
+            original,
+            outcome,
+            proof="create_process_rejected",
+            error=error,
+            error_details=details,
+        )
         return None
 
     def execute_directory(self, original):
@@ -314,8 +343,11 @@ class Supervisor:
         except Exception as exc:
             # On ownership/database/launch failure, stop authorizing actions. Recovery alone
             # can conclude the old execution after acquiring its own generation.
-            logger.warning(
-                "supervision deferred: %s attempt=%s", type(exc).__name__, original["id"]
+            log_deferred_exception(
+                logger,
+                "supervision deferred",
+                exc,
+                context=f"attempt={original['id']}",
             )
         finally:
             if host:
@@ -484,7 +516,7 @@ class Worker:
                 try:
                     dispatched = self.scheduler.tick()
                 except Exception as exc:
-                    logger.warning("scheduling deferred: %s", type(exc).__name__)
+                    log_deferred_exception(logger, "scheduling deferred", exc)
                 if dispatched:
                     wait = base_wait
                 else:
@@ -505,7 +537,7 @@ class Worker:
                         if not self.stop.is_set():
                             accounts.run_automatic_once(checks)
                     except Exception as exc:
-                        logger.warning("account maintenance deferred: %s", type(exc).__name__)
+                        log_deferred_exception(logger, "account maintenance deferred", exc)
                     self.stop.wait(max(self.config.poll_seconds, 1))
 
         maintenance_thread = threading.Thread(target=maintenance_loop, daemon=True)
@@ -560,7 +592,7 @@ class Worker:
                                 continue
                             break
                     except Exception as exc:
-                        logger.warning("worker deferred: %s", type(exc).__name__)
+                        log_deferred_exception(logger, "worker deferred", exc)
                     if claimed_any or futures:
                         idle_wait = base_wait
                         self.stop.wait(base_wait)

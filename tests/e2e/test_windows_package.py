@@ -120,7 +120,7 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
 
     simulated = tmp_path / "simulated-platform"
     simulated.mkdir()
-    env = prepare_fixture_engine_env(
+    env, cfg_overrides = prepare_fixture_engine_env(
         tmp_path,
         meta["python"],
         control_extra={"archive": str(simulated)},
@@ -134,8 +134,17 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
             response = http.get("/system/health")
             return response.json() if response.is_success else None
 
-        with launch(bundle, "worker", env, tmp_path / "worker.log", data):
-            with launch(bundle, "server", env, tmp_path / "first-server.log", data):
+        with launch(
+            bundle, "worker", env, tmp_path / "worker.log", data, config_overrides=cfg_overrides
+        ):
+            with launch(
+                bundle,
+                "server",
+                env,
+                tmp_path / "first-server.log",
+                data,
+                config_overrides=cfg_overrides,
+            ):
                 first = wait_until(health)
                 deployment = first["deployment_id"]
                 wait_until(lambda: any(item["active"] for item in health()["workers"]))
@@ -211,7 +220,14 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
                 assert _table_counts(data) == [1, 1, 1]
                 Path(path).rename(Path(path).with_suffix(".offline"))
 
-            with launch(bundle, "server", env, tmp_path / "restarted-server.log", data):
+            with launch(
+                bundle,
+                "server",
+                env,
+                tmp_path / "restarted-server.log",
+                data,
+                config_overrides=cfg_overrides,
+            ):
                 assert wait_until(health)["deployment_id"] == deployment
                 recovered = asyncio.run(client.result(row))
                 assert recovered == expected
@@ -234,7 +250,14 @@ def test_unpacked_zip_with_real_mumu_client(tmp_path, monkeypatch):
                 assert submission["aid"] == task["receipt"]["evidence"]["aid"]
                 assert _table_counts(data) == [1, 1, 1]
 
-        with launch(bundle, "server", env, tmp_path / "new-database.log", fresh):
+        with launch(
+            bundle,
+            "server",
+            env,
+            tmp_path / "new-database.log",
+            fresh,
+            config_overrides=cfg_overrides,
+        ):
 
             def fresh_health():
                 file = fresh / "core.sqlite3"
@@ -644,7 +667,7 @@ def test_task_files_reach_receiver_and_mumu_reads_original_slices(
     downloads.mkdir()
     try:
         with _media_receiver(downloads) as (sink, origin), package_http_client(timeout=5) as http:
-            env = prepare_fixture_engine_env(
+            env, cfg_overrides = prepare_fixture_engine_env(
                 tmp_path,
                 meta["python"],
                 control_extra={"media_receiver": origin},
@@ -655,7 +678,14 @@ def test_task_files_reach_receiver_and_mumu_reads_original_slices(
                 reply.raise_for_status()
                 return reply.json()
 
-            with launch(bundle, "server", env, tmp_path / "first-api.log", data):
+            with launch(
+                bundle,
+                "server",
+                env,
+                tmp_path / "first-api.log",
+                data,
+                config_overrides=cfg_overrides,
+            ):
                 deployment = wait_until(lambda: http.get("/system/health").json())["deployment_id"]
                 write_json(console_dir / "settings.json", {"upload_deployment": deployment})
                 account = _login_and_wait_account(http, core, deployment)
@@ -710,8 +740,22 @@ def test_task_files_reach_receiver_and_mumu_reads_original_slices(
                     file.rename(file.with_suffix(".offline"))
 
             with (
-                launch(bundle, "server", env, tmp_path / "restarted-api.log", data),
-                launch(bundle, "worker", env, tmp_path / "worker.log", data),
+                launch(
+                    bundle,
+                    "server",
+                    env,
+                    tmp_path / "restarted-api.log",
+                    data,
+                    config_overrides=cfg_overrides,
+                ),
+                launch(
+                    bundle,
+                    "worker",
+                    env,
+                    tmp_path / "worker.log",
+                    data,
+                    config_overrides=cfg_overrides,
+                ),
             ):
                 assert (
                     wait_until(lambda: http.get("/system/health").json())["deployment_id"]

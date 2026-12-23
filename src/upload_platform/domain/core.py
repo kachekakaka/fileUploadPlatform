@@ -6,10 +6,11 @@ from uuid import uuid4
 
 
 class Problem(Exception):
-    def __init__(self, code, message, status=422, details=None):
+    def __init__(self, code, message, status=422, details=None, *, diagnostic=None):
         super().__init__(message)
         self.code, self.message, self.status = code, message, status
         self.details = details or {}
+        self.diagnostic = diagnostic
 
 
 def uid():

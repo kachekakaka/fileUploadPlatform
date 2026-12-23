@@ -417,13 +417,30 @@ def test_browser_submission_status_and_collection_views(real_bilibili, bilibili_
             views("已投稿，归集失败", "归集失败 1")
             (failed,) = [t for t in request("/status")[1]["tasks"] if t["task_id"] == tid]
             assert failed["collection"]["error"] and "第一个" in failed["collection"]["notice"]
+            cli_cfg = database.config.data_dir / "cli-config.json"
+            cli_cfg.write_text(
+                json.dumps({"data_dir": str(database.config.data_dir), "api_url": origin}),
+                encoding="utf-8",
+            )
             cli = subprocess.check_output(
-                [sys.executable, "-m", "upload_platform", "--json", "task", "status", tid],
+                [
+                    sys.executable,
+                    "-m",
+                    "upload_platform",
+                    "--json",
+                    "--config",
+                    str(cli_cfg),
+                    "task",
+                    "status",
+                    tid,
+                ],
                 env={
-                    **os.environ,
+                    **{
+                        k: v
+                        for k, v in os.environ.items()
+                        if not k.upper().startswith("UPLOAD_PLATFORM_")
+                    },
                     "PYTHONUTF8": "1",
-                    "UPLOAD_PLATFORM_API_URL": origin,
-                    "UPLOAD_PLATFORM_DATA_DIR": str(database.config.data_dir),
                 },
                 encoding="utf-8",
                 timeout=20,

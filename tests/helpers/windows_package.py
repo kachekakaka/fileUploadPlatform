@@ -140,14 +140,14 @@ def prepare_fixture_engine_env(tmp_path, python_exe, *, control_extra=None):
         for key, value in os.environ.items()
         if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "PYTHON"))
     }
-    env.update(
-        BUE_FIXTURE_CONTROL=str(control),
-        UPLOAD_PLATFORM_BILIBILI_CONFIG=str(config),
-        UPLOAD_PLATFORM_HEARTBEAT_SECONDS="1",
-        UPLOAD_PLATFORM_LEASE_SECONDS="8",
-        UPLOAD_PLATFORM_POLL_SECONDS="0.1",
-    )
-    return env
+    env["BUE_FIXTURE_CONTROL"] = str(control)
+    config_overrides = {
+        "bilibili_config": str(config),
+        "heartbeat_seconds": 1,
+        "lease_seconds": 8,
+        "poll_seconds": 0.1,
+    }
+    return env, config_overrides
 
 
 def package_http_client(origin=ORIGIN, *, timeout=3):
@@ -162,17 +162,22 @@ def package_http_client(origin=ORIGIN, *, timeout=3):
 
 
 @contextmanager
-def launch(bundle, role, env, log, database):
+def launch(bundle, role, env, log, database, *, config_overrides=None):
     """通过 Windows Job Object 直接托管解压包内的 server 或 worker 进程，退出时确保进程树清空。"""
     import win32api
     import win32con
     import win32job
 
-    role_env = dict(
-        env,
-        UPLOAD_PLATFORM_DATA_DIR=str(database),
-        UPLOAD_PLATFORM_DASHBOARD_DIR=str(bundle / "dashboard"),
-    )
+    cfg_payload = {
+        **(config_overrides or {}),
+        "data_dir": str(database),
+        "dashboard_dir": str(bundle / "dashboard"),
+    }
+    cfg_path = log.with_suffix(".config.json")
+    cfg_path.write_text(json.dumps(cfg_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    role_env = {
+        key: value for key, value in env.items() if not key.upper().startswith("UPLOAD_PLATFORM_")
+    }
     job = win32job.CreateJobObject(None, "")
     limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
     limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -180,7 +185,14 @@ def launch(bundle, role, env, log, database):
     try:
         with log.open("wb") as stream:
             process = subprocess.Popen(
-                [str(bundle / "runtime/python.exe"), "-m", "upload_platform", role],
+                [
+                    str(bundle / "runtime/python.exe"),
+                    "-m",
+                    "upload_platform",
+                    role,
+                    "--config",
+                    str(cfg_path),
+                ],
                 cwd=bundle,
                 env=role_env,
                 stdout=stream,

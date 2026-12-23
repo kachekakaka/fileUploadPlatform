@@ -44,9 +44,8 @@ def test_cli_account_login_upload_review_and_relogin(tmp_path, work_factory):
     )
     control = tmp_path / "control.json"
     control.write_text("{}")
-    environment.env.update(
-        UPLOAD_PLATFORM_BILIBILI_CONFIG=str(configuration), BUE_FIXTURE_CONTROL=str(control)
-    )
+    environment.config["bilibili_config"] = str(configuration)
+    environment.env["BUE_FIXTURE_CONTROL"] = str(control)
     try:
         environment.start("server")
         wait_until(lambda: environment.http.get("/system/health").status_code == 200)

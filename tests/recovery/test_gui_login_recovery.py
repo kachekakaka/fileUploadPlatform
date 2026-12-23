@@ -210,11 +210,19 @@ def test_actual_server_death_recovers_without_new_qr(dashboard_rust, tmp_path, p
         encoding="utf-8",
     )
     origin = f"http://127.0.0.1:{port}"
+    runtime_cfg = tmp_path / "gui-runtime.json"
+    runtime_cfg.write_text(
+        json.dumps(
+            {
+                "data_dir": str(data),
+                "api_url": origin,
+                "bilibili_config": str(config_file),
+            }
+        ),
+        encoding="utf-8",
+    )
     env = {
-        **os.environ,
-        "UPLOAD_PLATFORM_DATA_DIR": str(data),
-        "UPLOAD_PLATFORM_API_URL": origin,
-        "UPLOAD_PLATFORM_BILIBILI_CONFIG": str(config_file),
+        **{k: v for k, v in os.environ.items() if not k.upper().startswith("UPLOAD_PLATFORM_")},
         "GUI_TEST_PORT": str(port),
         "BUE_PROTOCOL_FIXTURE": server[0],
         "GUI_TEST_MARKER": str(tmp_path / "crash-marker"),
@@ -232,7 +240,7 @@ def test_actual_server_death_recovers_without_new_qr(dashboard_rust, tmp_path, p
         if crash:
             child_env["GUI_TEST_CRASH"] = crash
         process = subprocess.Popen(
-            [sys.executable, str(helper)],
+            [sys.executable, str(helper), str(runtime_cfg)],
             env=child_env,
             stdout=stream,
             stderr=subprocess.STDOUT,

@@ -954,7 +954,9 @@ class ExecutionStore:
     def baidu_event(self, original, message):
         self._baidu_event(_TASK_TARGET, original, message)
 
-    def await_baidu_inspection(self, original, *, directory, recovery=False):
+    def await_baidu_inspection(
+        self, original, *, directory, recovery=False, reason="baidu_inspect_pending"
+    ):
         owned = self.owned_directory if directory else self.owned
         change_state = directory_state if directory else task_state
         table = db.directory_attempts if directory else db.attempts
@@ -964,12 +966,19 @@ class ExecutionStore:
                 raise Problem("exit_unconfirmed", "尚无百度执行树退出证明", 409)
             if owner["status"] != "RECOVERY_PENDING":
                 change_state(conn, owner, "RECOVERY_PENDING", self.clock())
-            if attempt["error"] != "baidu_inspect_pending":
-                conn.execute(
-                    update(table)
-                    .where(table.c.id == attempt["id"])
-                    .values(error="baidu_inspect_pending")
-                )
+            values = {}
+            if attempt["error"] != reason:
+                values["error"] = reason
+            if reason == "baidu_inspect_timeout":
+                count = attempt["execution"].get("inspect_timeout_count", 0)
+                if type(count) is not int or count < 0:
+                    count = 0
+                values["execution"] = {
+                    **attempt["execution"],
+                    "inspect_timeout_count": count + 1,
+                }
+            if values:
+                conn.execute(update(table).where(table.c.id == attempt["id"]).values(**values))
 
     def _inspection_paused(self, attempt):
         return (
@@ -1051,6 +1060,31 @@ class ExecutionStore:
     def confirm_exit(self, original, proof, *, recovery=False):
         self._confirm_exit(_TASK_TARGET, original, proof, recovery=recovery)
 
+    @staticmethod
+    def _validate_create_process_rejected(
+        *, recovery, attempt, authorized, outcome, result, error, message
+    ):
+        allowed_outcome = outcome == "permanent" or (
+            outcome == "retryable" and error == "engine_unavailable"
+        )
+        if (
+            recovery
+            or attempt["phase"] != "execution_intent"
+            or authorized is not None
+            or attempt["execution"].get("pid") is not None
+            or not allowed_outcome
+            or result is not None
+        ):
+            raise Problem("unsafe_outcome", message, 409)
+
+    def _retry_wait_next_at(self, owner, at, *, proof, error):
+        configured = owner["retry_policy"]["retry_delays_seconds"][owner["attempt_count"] - 1]
+        if proof == "create_process_rejected" and error == "engine_unavailable":
+            if self.config.isolation is not None:
+                return at
+            return at + max(configured, 5)
+        return at + configured
+
     def finish(
         self,
         original,
@@ -1060,6 +1094,7 @@ class ExecutionStore:
         result=None,
         recovered_receipt=None,
         error=None,
+        error_details=None,
         recovery=False,
     ):
         if not proof:
@@ -1080,15 +1115,15 @@ class ExecutionStore:
             evidence = {}
             if bilibili:
                 if proof == "create_process_rejected":
-                    if (
-                        recovery
-                        or attempt["phase"] != "execution_intent"
-                        or authorized is not None
-                        or attempt["execution"].get("pid") is not None
-                        or outcome != "permanent"
-                        or result is not None
-                    ):
-                        raise Problem("unsafe_outcome", "进程未创建的证据与当前尝试不符", 409)
+                    self._validate_create_process_rejected(
+                        recovery=recovery,
+                        attempt=attempt,
+                        authorized=authorized,
+                        outcome=outcome,
+                        result=result,
+                        error=error,
+                        message="进程未创建的证据与当前尝试不符",
+                    )
                     evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
                     if task["cancel_requested_at"] is not None:
                         outcome = "cancelled"
@@ -1103,15 +1138,15 @@ class ExecutionStore:
                 from upload_platform.adapters.baidu.runtime import _has_uncleared_finalize_intent
 
                 if proof == "create_process_rejected":
-                    if (
-                        recovery
-                        or attempt["phase"] != "execution_intent"
-                        or authorized is not None
-                        or attempt["execution"].get("pid") is not None
-                        or outcome != "permanent"
-                        or result is not None
-                    ):
-                        raise Problem("unsafe_outcome", "进程未创建的证据与当前尝试不符", 409)
+                    self._validate_create_process_rejected(
+                        recovery=recovery,
+                        attempt=attempt,
+                        authorized=authorized,
+                        outcome=outcome,
+                        result=result,
+                        error=error,
+                        message="进程未创建的证据与当前尝试不符",
+                    )
                     evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
                     if task["cancel_requested_at"] is not None:
                         outcome = "cancelled"
@@ -1221,12 +1256,11 @@ class ExecutionStore:
                 state, attempt_state = "UNCERTAIN", "UNCERTAIN"
             changes = {}
             if state == "RETRY_WAIT":
-                changes["next_attempt_at"] = (
-                    at + task["retry_policy"]["retry_delays_seconds"][task["attempt_count"] - 1]
+                changes["next_attempt_at"] = self._retry_wait_next_at(
+                    task, at, proof=proof, error=error
                 )
-            task_state(
-                conn, task, state, at, payload={"exit_proof": proof, "error": error}, **changes
-            )
+            event_payload = {"exit_proof": proof, "error": error, **(error_details or {})}
+            task_state(conn, task, state, at, payload=event_payload, **changes)
             transition(attempt["status"], attempt_state, attempt=True)
             conn.execute(
                 update(db.attempts)
@@ -1464,6 +1498,7 @@ class ExecutionStore:
         result=None,
         recovered_receipt=None,
         error=None,
+        error_details=None,
         recovery=False,
     ):
         if not proof:
@@ -1474,15 +1509,15 @@ class ExecutionStore:
             authorized = attempt["permission_at"]
             evidence = {}
             if proof == "create_process_rejected":
-                if (
-                    recovery
-                    or attempt["phase"] != "execution_intent"
-                    or authorized is not None
-                    or attempt["execution"].get("pid") is not None
-                    or outcome != "permanent"
-                    or result is not None
-                ):
-                    raise Problem("unsafe_outcome", "进程未创建的证据与当前目录尝试不符", 409)
+                self._validate_create_process_rejected(
+                    recovery=recovery,
+                    attempt=attempt,
+                    authorized=authorized,
+                    outcome=outcome,
+                    result=result,
+                    error=error,
+                    message="进程未创建的证据与当前目录尝试不符",
+                )
                 evidence["execution"] = {**attempt["execution"], "exit_proof": proof}
                 if op["cancel_requested_at"] is not None:
                     outcome = "cancelled"
@@ -1560,15 +1595,16 @@ class ExecutionStore:
             else:
                 state, attempt_state = "UNCERTAIN", "UNCERTAIN"
             if state == "RETRY_WAIT":
-                op_changes["next_attempt_at"] = (
-                    at + op["retry_policy"]["retry_delays_seconds"][op["attempt_count"] - 1]
+                op_changes["next_attempt_at"] = self._retry_wait_next_at(
+                    op, at, proof=proof, error=error
                 )
+            dir_event_payload = {"exit_proof": proof, "error": error, **(error_details or {})}
             directory_state(
                 conn,
                 op,
                 state,
                 at,
-                payload={"exit_proof": proof, "error": error},
+                payload=dir_event_payload,
                 **op_changes,
             )
             transition(attempt["status"], attempt_state, attempt=True)

@@ -24,12 +24,12 @@ Windows x64 联调 ZIP 内置后端、嵌入式 Python、已构建的 Dashboard 
 npm --prefix web ci
 npm --prefix web run build
 
-$env:UPLOAD_PLATFORM_API_URL = 'http://127.0.0.1:8765'
-$env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
-& $pythonExe -m upload_platform server
+$configPath = '<新的仓外配置文件路径，如 D:\runtime\config.json>'
+@{ data_dir = '<新的仓外运行目录>'; api_url = 'http://127.0.0.1:8765' } | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
+& $pythonExe -m upload_platform server --config $configPath
 ```
 
-另开已设置相同环境的终端运行 `& $pythonExe -m upload_platform worker`。空库首次启动创建 v7 结构。遇到不兼容的旧库（如 v5/v6）会保留原库并拒绝启动，升级见[升级步骤](baidu.md#从格式-v6-或-020格式-v5一步升级与回退)。可通过 `UPLOAD_PLATFORM_DASHBOARD_DIR` 指定自定义前端构建目录。
+另开终端使用同一 `$configPath` 运行 `& $pythonExe -m upload_platform worker --config $configPath`。空库首次启动创建 v7 结构。遇到不兼容的旧库（如 v5/v6）会保留原库并拒绝启动，升级见[升级步骤](baidu.md#从格式-v6-或-020格式-v5一步升级与回退)。可在配置文件中通过 `dashboard_dir` 指定自定义前端构建目录。
 
 ## 面板操作
 
@@ -76,7 +76,7 @@ $env:UPLOAD_PLATFORM_DATA_DIR = '<新的仓外运行目录>'
 
 ## 程序和网页投稿
 
-字段结构以 [OpenAPI](../../schemas/openapi.json) 为准。清单文件名为 `upload.yaml`（UTF-8，兼容 UTF-8 BOM；默认上限 `5 MiB`，可通过 `UPLOAD_PLATFORM_MAX_MANIFEST_BYTES` 或便携包 `release.json` 的 `max_manifest_bytes` 调整，硬上限 `16 MiB`），每次预览或自动投稿传入本机绝对 `manifest_path` 与 `asset_root`（可分开保存，素材路径相对 `asset_root` 且不得越界；调用方须保留原件至任务结束）。
+字段结构以 [OpenAPI](../../schemas/openapi.json) 为准。清单文件名为 `upload.yaml`（UTF-8，兼容 UTF-8 BOM；默认上限 `5 MiB`，可通过运行配置 JSON 或便携包 `release.json` 的 `max_manifest_bytes` 调整，硬上限 `16 MiB`），每次预览或自动投稿传入本机绝对 `manifest_path` 与 `asset_root`（可分开保存，素材路径相对 `asset_root` 且不得越界；调用方须保留原件至任务结束）。
 
 - **自动投稿**：按原始 YAML 字节计算 `hashlib.blake2b(path.read_bytes(), digest_size=32).hexdigest()` 作为 `expected_version`，连同路径提交。调用方已自行核验待上传文件时可附带可选字段 `assets_verified: true`（默认 `false`），跳过受理期逐文件打开检查（仍核对清单版本、路径安全、根目录、账号、引擎能力与台账，执行前由 Worker 核验原件）。
 - **手动投稿**。先调用 `POST /api/v1/submissions/preview`（同样支持可选 `assets_verified: true`），默认返回 JSON（零启用目标返回 `422 no_targets`）。凭成功结果的 `preview_id` 提交，有效期 10 分钟，API 重启后重新预览；有效期内清单版本与素材根目录未变时提交复用预览期文件核验。列表、概览及批次成员接口默认省略重复的 `snapshot.manifest`，需要查看完整配置时可查单条详情接口或批次顶层 `manifest_snapshot`。

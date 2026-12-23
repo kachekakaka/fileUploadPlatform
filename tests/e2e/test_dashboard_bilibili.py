@@ -20,10 +20,8 @@ def test_dashboard_browser_login_fixture(tmp_path):
     playwright = require_browser_prerequisites()
     fixture = configure_bilibili_login_fixture(tmp_path, with_qr_gate=True)
     environment = Environment(tmp_path)
-    environment.env.update(
-        UPLOAD_PLATFORM_BILIBILI_CONFIG=str(fixture["config"]),
-        BUE_FIXTURE_CONTROL=str(fixture["control"]),
-    )
+    environment.config["bilibili_config"] = str(fixture["config"])
+    environment.env["BUE_FIXTURE_CONTROL"] = str(fixture["control"])
     try:
         with dashboard_server(environment, data_dir=tmp_path / "data"):
             wait_until(lambda: environment.http.get("/system/health").is_success)
@@ -71,10 +69,8 @@ def test_dashboard_bilibili_601_keeps_the_original_task_uncertain(tmp_path, work
     config = tmp_path / "engine.json"
     control = tmp_path / "control.json"
     environment = Environment(tmp_path)
-    environment.env.update(
-        UPLOAD_PLATFORM_BILIBILI_CONFIG=str(config),
-        BUE_FIXTURE_CONTROL=str(control),
-    )
+    environment.config["bilibili_config"] = str(config)
+    environment.env["BUE_FIXTURE_CONTROL"] = str(control)
     hint = "B 站尚未确认收稿，可能需要本人验证。请先查回原任务，避免重复投稿。"
     try:
         with dashboard_server(environment, data_dir=tmp_path / "data"):

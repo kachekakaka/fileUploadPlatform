@@ -82,8 +82,8 @@ def test_dashboard_baidu_qr_login_manual_upload_and_batch_detail_in_chrome(tmp_p
     (user_folder / "零字节.txt").write_bytes(b"")
 
     env = Environment(tmp_path)
-    env.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
-    env.env["UPLOAD_PLATFORM_BAIDU_CONFIG"] = str(baidu_cfg_file)
+    env.config.pop("bilibili_config", None)
+    env.config["baidu_config"] = str(baidu_cfg_file)
     try:
         with launch_chrome(playwright) as browser:
             with dashboard_server(env, data_dir=tmp_path / "core-data"):

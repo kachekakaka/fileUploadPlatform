@@ -20,7 +20,7 @@ from upload_platform.execution.protocol import HostEvent, identity
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.files import write_json
 from upload_platform.infrastructure.windows import JobHost, boot_id
-from test_process_crashes import env_for, wait_until
+from test_process_crashes import env_for, wait_until, write_runtime_config
 
 
 def test_host_exited_job_missing_keeps_live_child_and_slot(database, submit_work, tmp_path):
@@ -28,9 +28,16 @@ def test_host_exited_job_missing_keeps_live_child_and_slot(database, submit_work
     service = Service(database)
     helper = Path(__file__).resolve().parents[1] / "helpers" / "worker_once.py"
     child = host_process = None
+    worker_cfg = write_runtime_config(database.config, tmp_path / "worker-config.json")
     with open(tmp_path / "worker.log", "w", encoding="utf-8") as log:
         worker = subprocess.Popen(
-            [sys.executable, str(helper), "before_tree_verification", str(tmp_path / "crash.json")],
+            [
+                sys.executable,
+                str(helper),
+                str(worker_cfg),
+                "before_tree_verification",
+                str(tmp_path / "crash.json"),
+            ],
             env=env_for(database.config),
             stdout=log,
             stderr=subprocess.STDOUT,

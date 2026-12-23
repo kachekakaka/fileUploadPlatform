@@ -99,7 +99,7 @@ def test_works_registers_a_draft_then_submits_after_enabling_a_target(tmp_path, 
     target["enabled"] = False
     save_manifest(directory, manifest)
     env = Environment(tmp_path)
-    env.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    env.config.pop("bilibili_config", None)
 
     with ExitStack() as stack:
         stack.callback(env.close)
@@ -285,7 +285,7 @@ def test_works_independent_pending_submissions_and_directory_receipt(tmp_path, c
 def test_works_recovers_dropped_receipt_after_reload_and_navigation(tmp_path, work_factory):
     playwright = require_browser_prerequisites()
     environment = Environment(tmp_path)
-    environment.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    environment.config.pop("bilibili_config", None)
     fixtures = [work_factory()[0] for _ in range(2)]
 
     try:
@@ -361,7 +361,7 @@ def test_works_restores_only_current_deployment(tmp_path, work_factory, entry):
     )
     expect = playwright.expect
     env = Environment(tmp_path)
-    env.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    env.config.pop("bilibili_config", None)
     directory_a, manifest_a = work_factory()
     directory_b, manifest_b = work_factory()
 

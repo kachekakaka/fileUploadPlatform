@@ -14,14 +14,24 @@ import threading
 import time
 
 from upload_platform.domain.core import Problem
+from upload_platform.infrastructure.diagnostics import sanitize_text
+
+_STDERR_TAIL_BYTES = 4096
 
 
 class ProcessNotStarted(OSError):
     """The launcher knows that no child was created."""
 
+    def __init__(self, *args, image_busy: bool = False):
+        super().__init__(*args)
+        self.image_busy = image_busy
+
 
 class EngineImageBusy(ProcessNotStarted):
     """An isolated engine's image was locked at CreateProcessW."""
+
+    def __init__(self, *args):
+        super().__init__(*args, image_busy=True)
 
 
 class BadExecutableFormat(ProcessNotStarted):
@@ -177,6 +187,11 @@ class JobHost:
         self.execution = execution
         self.process = self.thread = None
         self.stdin = self.stdout = None
+        self.stderr_reader = None
+        self._stderr_tail = bytearray()
+        self._stderr_truncated = False
+        self._stderr_lock = threading.Lock()
+        self._exit_code: int | None = None
         self.messages = queue.Queue(maxsize=output_queue_size)
         self.protocol_overflow = False
         self.write_in_progress = False
@@ -259,13 +274,17 @@ class JobHost:
             ):
                 code = ctypes.get_last_error()
                 failure = ctypes.WinError(code)
-                if isolation and code in (
+                if code in (
                     winerror.ERROR_SHARING_VIOLATION,
                     winerror.ERROR_LOCK_VIOLATION,
                 ):
-                    isolation.busy(execution["engine_build_id"], code)
-                    raise EngineImageBusy(
-                        failure.errno, failure.strerror, argv[0], code
+                    if isolation:
+                        isolation.busy(execution["engine_build_id"], code)
+                        raise EngineImageBusy(
+                            failure.errno, failure.strerror, argv[0], code
+                        ) from failure
+                    raise ProcessNotStarted(
+                        failure.errno, failure.strerror, argv[0], code, image_busy=True
                     ) from failure
                 if code in (
                     winerror.ERROR_BAD_EXE_FORMAT,
@@ -342,18 +361,70 @@ class JobHost:
             for fd in owned_fds:
                 os.close(fd)
 
-    @staticmethod
-    def _drain_private_stderr(source, destination):
-        # Third-party diagnostics may contain cookies/URLs. Retain no raw bytes.
+    def _drain_private_stderr(self, source, destination):
+        # 磁盘 stderr.log 严禁保留第三方原始字节；仅在内存中保留有界尾部切片供脱敏日志诊断。
         with source, destination:
             recorded = False
-            while source.read(8192):
+            while chunk := source.read(8192):
                 if not recorded:
                     destination.write(
                         b"Engine stderr received; consult structured result evidence.\n"
                     )
                     destination.flush()
                     recorded = True
+                if len(chunk) > _STDERR_TAIL_BYTES:
+                    tail_chunk = chunk[-_STDERR_TAIL_BYTES:]
+                    truncated_chunk = True
+                else:
+                    tail_chunk = chunk
+                    truncated_chunk = False
+                with self._stderr_lock:
+                    if truncated_chunk or len(tail_chunk) >= _STDERR_TAIL_BYTES:
+                        if self._stderr_tail or truncated_chunk:
+                            self._stderr_truncated = True
+                        self._stderr_tail[:] = tail_chunk
+                    else:
+                        self._stderr_tail.extend(tail_chunk)
+                        overflow = len(self._stderr_tail) - _STDERR_TAIL_BYTES
+                        if overflow > 0:
+                            del self._stderr_tail[:overflow]
+                            self._stderr_truncated = True
+
+    def exit_code(self) -> int | None:
+        """返回已退出主进程的退出码；尚未退出或句柄已不可读时返回 None。"""
+        if self._exit_code is not None:
+            return self._exit_code
+        if not self.process or not self.exited():
+            return None
+        import pywintypes
+        import win32process
+
+        try:
+            code = win32process.GetExitCodeProcess(self.process)
+        except (OSError, pywintypes.error):
+            return None
+        self._exit_code = int(code)
+        return self._exit_code
+
+    def stderr_tail(self, *, max_chars: int = 512) -> str:
+        """返回脱敏后的有界 stderr 尾部文本（仅用于服务端日志）。"""
+        if self.stderr_reader is not None and (self.process is None or self.exited()):
+            self.stderr_reader.join(timeout=1)
+        with self._stderr_lock:
+            raw = bytes(self._stderr_tail)
+            truncated = self._stderr_truncated
+        if not raw:
+            return ""
+        decoded = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        if truncated:
+            # 丢弃可能被 4 KiB 环形缓冲从中间切断的首行，避免切掉 Cookie:/URL 前缀导致后半段逃逸脱敏。
+            newline = decoded.find("\n")
+            if newline == -1:
+                return "<truncated single-line stderr omitted>"
+            decoded = decoded[newline + 1 :]
+            if not decoded.strip():
+                return "<truncated stderr omitted>"
+        return sanitize_text(decoded, max_chars=max_chars, keep="tail")
 
     def _read_output(self, output_limit):
         try:
@@ -418,11 +489,12 @@ class JobHost:
         if self.stdout and not hasattr(self, "reader"):
             self.stdout.close()
         if self.process and self.exited():
+            self.exit_code()
             if hasattr(self, "reader"):
                 self.reader.join(timeout=1)
                 if not self.reader.is_alive():
                     self.stdout.close()
-            if hasattr(self, "stderr_reader"):
+            if self.stderr_reader is not None:
                 self.stderr_reader.join(timeout=1)
         for name in ("process", "thread"):
             handle = getattr(self, name, None)

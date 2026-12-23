@@ -1,4 +1,5 @@
 from datetime import datetime, time, timedelta, timezone
+import logging
 import threading
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from upload_platform.application.contracts import ScheduleRequest, Submission
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    format_sanitized_traceback,
+)
 from upload_platform.infrastructure.files import root_path, read_manifest
+
+logger = logging.getLogger(__name__)
 
 
 def next_fire(config, after):
@@ -446,6 +453,14 @@ class Scheduler:
                     key=lambda s: (s.casefold(), s),
                 )
             except (OSError, Problem) as exc:
+                detail = format_exception_summary(exc, max_chars=240)
+                logger.warning(
+                    "定时调度父目录枚举失败: run_id=%s schedule_id=%s detail=%s\n%s",
+                    run["id"],
+                    run["schedule_id"],
+                    detail,
+                    format_sanitized_traceback(exc),
+                )
                 with self.database.transaction() as conn:
                     self.owned(conn, run)
                     conn.execute(
@@ -453,7 +468,7 @@ class Scheduler:
                         .where(db.runs.c.id == run["id"])
                         .values(
                             status="COMPLETED_WITH_ERRORS",
-                            error=f"父目录枚举失败: {type(exc).__name__}",
+                            error=f"父目录枚举失败: {detail}",
                         )
                     )
                 return
@@ -552,11 +567,19 @@ class Scheduler:
                     run, directory, "ERROR", {"code": exc.code, "message": exc.message}
                 )
             except (ValidationError, OSError, ValueError, RuntimeError) as exc:
+                detail = format_exception_summary(exc, max_chars=240)
+                logger.warning(
+                    "定时调度作品校验或派发失败: run_id=%s directory=%s detail=%s\n%s",
+                    run["id"],
+                    directory,
+                    detail,
+                    format_sanitized_traceback(exc),
+                )
                 self.record_error(
                     run,
                     directory,
                     "ERROR",
-                    {"code": type(exc).__name__, "message": "作品校验或派发失败"},
+                    {"code": type(exc).__name__, "message": f"作品校验或派发失败: {detail}"},
                 )
         with self.database.transaction() as conn:
             self.owned(conn, run)

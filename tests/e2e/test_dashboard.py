@@ -42,7 +42,7 @@ def test_dashboard_core_workflow(tmp_path, work_factory):
     playwright = require_browser_prerequisites()
     directory, _ = work_factory()
     environment = Environment(tmp_path)
-    environment.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    environment.config.pop("bilibili_config", None)
 
     try:
         with dashboard_server(environment, data_dir=tmp_path / "data"):
@@ -144,7 +144,7 @@ def test_external_browser_cors_submission_and_restart_lookup(tmp_path, work_fact
     playwright = require_browser_prerequisites()
     external_directory, _ = work_factory()
     environment = Environment(tmp_path)
-    environment.env.pop("UPLOAD_PLATFORM_BILIBILI_CONFIG", None)
+    environment.config.pop("bilibili_config", None)
     data = tmp_path / "data"
 
     try:

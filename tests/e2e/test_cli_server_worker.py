@@ -38,14 +38,17 @@ class Environment:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
+        self.config_path = directory / "runtime-config.json"
+        self.config = {
+            "data_dir": str(directory / "data"),
+            "api_url": self.url,
+            "heartbeat_seconds": 0.3,
+            "lease_seconds": 3,
+            "poll_seconds": 0.05,
+        }
         self.env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.upper().startswith("UPLOAD_PLATFORM_")},
             "PYTHONUTF8": "1",
-            "UPLOAD_PLATFORM_DATA_DIR": str(directory / "data"),
-            "UPLOAD_PLATFORM_API_URL": self.url,
-            "UPLOAD_PLATFORM_HEARTBEAT_SECONDS": "0.3",
-            "UPLOAD_PLATFORM_LEASE_SECONDS": "3",
-            "UPLOAD_PLATFORM_POLL_SECONDS": "0.05",
         }
         self.processes = []
         self.http = httpx.Client(
@@ -57,10 +60,20 @@ class Environment:
         )
         self.commands = []
 
+    def write_config(self) -> Path:
+        self.config_path.write_text(
+            json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return self.config_path
+
     def start(self, role, *, python_args=None):
+        cfg = self.write_config()
         stream = open(self.directory / f"{role}-{len(self.processes)}.log", "w", encoding="utf-8")
         process = subprocess.Popen(
-            [sys.executable, *(python_args or ["-m", "upload_platform", role])],
+            [
+                sys.executable,
+                *(python_args or ["-m", "upload_platform", role, "--config", str(cfg)]),
+            ],
             env=self.env,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -70,8 +83,9 @@ class Environment:
         return process
 
     def cli(self, *args, success=True):
+        cfg = self.write_config()
         result = subprocess.run(
-            [sys.executable, "-m", "upload_platform", "--json", *args],
+            [sys.executable, "-m", "upload_platform", "--json", "--config", str(cfg), *args],
             env=self.env,
             capture_output=True,
             encoding="utf-8",
@@ -165,30 +179,30 @@ def test_cli_resumes_external_manifest_across_server_restarts(tmp_path, work_fac
             return request(client, method, url, **kwargs)
 
         with monkeypatch.context() as patch:
-            for name in ("UPLOAD_PLATFORM_DATA_DIR", "UPLOAD_PLATFORM_API_URL"):
-                patch.setenv(name, env.env[name])
+            cfg = env.write_config()
             patch.setattr(httpx.Client, "request", interrupt)
             with pytest.raises(SystemExit) as exc:
-                main(["--json", *args])
+                main(["--json", "--config", str(cfg), *args])
             assert exc.value.code == 3
 
     def restart(server):
         server.terminate()
         server.wait(timeout=10)
+        cfg = env.write_config()
         # Advance just the restarted service's domain clock beyond the web preview deadline.
         program = (
-            "import time, uvicorn\n"
+            "import sys, time, uvicorn\n"
             "from upload_platform.api.app import create_app\n"
             "from upload_platform.application.service import Service\n"
             "from upload_platform.config import Config\n"
             "from upload_platform.infrastructure.database import Database\n"
-            "config = Config.from_env()\n"
+            "config = Config.from_file(sys.argv[1])\n"
             "database = Database(config)\n"
             f"service = Service(database, clock=lambda: time.time() + {PREVIEW_TTL + 1})\n"
             "uvicorn.run(create_app(config, database, service), host='127.0.0.1', "
             "port=int(config.host.rsplit(':', 1)[1]), proxy_headers=False)"
         )
-        process = env.start("server", python_args=["-c", program])
+        process = env.start("server", python_args=["-c", program, str(cfg)])
         wait_until(lambda: env.http.get("/system/health").status_code == 200)
         return process
 

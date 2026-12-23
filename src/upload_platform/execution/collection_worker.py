@@ -1,13 +1,20 @@
 """Post-acceptance collection work. This path never invokes the upload command."""
 
 import json
+import logging
 import time
 
 from sqlalchemy import delete, insert, select, update
 
 from upload_platform.domain.core import Problem, now, uid
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    format_sanitized_traceback,
+)
 from upload_platform.infrastructure.windows import EngineImageBusy, JobHost
+
+logger = logging.getLogger(__name__)
 
 JOBS = db.collection_jobs
 CREATES = db.collection_creations
@@ -220,6 +227,13 @@ class CollectionWorker:
                 "collection_fenced",
             ):
                 return True
+            logger.warning(
+                "归集任务执行异常: job_id=%s task_id=%s detail=%s\n%s",
+                job["id"],
+                job["task_id"],
+                format_exception_summary(exc, max_chars=300),
+                format_sanitized_traceback(exc),
+            )
             self.save(
                 job,
                 token,

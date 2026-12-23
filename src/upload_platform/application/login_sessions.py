@@ -3,6 +3,7 @@
 import base64
 from datetime import datetime, timezone
 import json
+import logging
 import os
 import queue
 import struct
@@ -19,12 +20,18 @@ from upload_platform.application.accounts import MaintenanceRequest, ProcessIden
 from upload_platform.application.contracts import Empty, StrictModel
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    format_sanitized_traceback,
+)
 from upload_platform.infrastructure.windows import (
     EngineImageBusy,
     JobHost,
     ProcessNotStarted,
     stop_verified,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LoginRequest(StrictModel):
@@ -703,7 +710,13 @@ class LoginSessions:
                 raise Problem("maintenance_exit_unconfirmed", "旧登录进程退出尚未确认", 409)
             self._mark_exit(identifier, generation)
             self._finish(identifier, generation)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "扫码会话恢复失败: session_id=%s detail=%s\n%s",
+                identifier,
+                format_exception_summary(exc, max_chars=300),
+                format_sanitized_traceback(exc),
+            )
             self._set(identifier, generation, phase="recovering", error="login_recovery_required")
         finally:
             self._set(identifier, generation, owner_active=False)
@@ -896,8 +909,14 @@ class LoginSessions:
                     last_seq = self._consume(identifier, generation, line, host, last_seq)
             self._mark_exit(identifier, generation)
             self._finish(identifier, generation)
-        except Exception:
+        except Exception as exc:
             # Never persist/re-raise arbitrary protocol bodies, image bytes or third-party errors.
+            logger.warning(
+                "扫码会话执行异常: session_id=%s detail=%s\n%s",
+                identifier,
+                format_exception_summary(exc, max_chars=300),
+                format_sanitized_traceback(exc),
+            )
             if host is None and not owned:
                 try:
                     current = self._operation(identifier)

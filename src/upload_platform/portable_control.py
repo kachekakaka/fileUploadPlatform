@@ -6,9 +6,13 @@ import json
 import os
 from pathlib import Path
 import sys
-import traceback
 
 from upload_platform.domain.core import Problem
+from upload_platform.infrastructure.diagnostics import (
+    format_exception_summary,
+    format_sanitized_traceback,
+    sanitize_text,
+)
 from upload_platform.portable import ADDRESS, Portable, is_deployment_id, validate_profile
 
 
@@ -97,6 +101,11 @@ def main():
         result.update(code=exc.code, message=exc.message)
         if exc.details:
             result["conflict"] = exc.details
+        diag = getattr(exc, "diagnostic", None)
+        if diag:
+            diagnostic = sanitize_text(str(diag), max_chars=1024)
+        elif exc.__cause__ is not None:
+            diagnostic = format_exception_summary(exc.__cause__, max_chars=512)
         exit_code = {
             "invalid_arguments": 2,
             "portable_binding": 3,
@@ -106,11 +115,11 @@ def main():
             "portable_busy": 5,
             "migration_busy": 5,
         }.get(exc.code, 1)
-    except Exception:
+    except Exception as exc:
         result.update(
             code="portable_error", message="无法完成上传后台操作，请检查程序目录、运行记录和日志"
         )
-        diagnostic = traceback.format_exc()
+        diagnostic = format_sanitized_traceback(exc, max_chars=4000)
         exit_code = 1
 
     if result["control_log"]:

@@ -442,19 +442,28 @@ def test_manifest_size_limit_is_configurable_unified_and_capped(
             Config(tmp_path / "cfg-bad", max_manifest_bytes=bad)
         assert exc.value.code == "configuration"
 
-    monkeypatch.setenv("UPLOAD_PLATFORM_DATA_DIR", str(tmp_path / "cfg-env"))
-    monkeypatch.setenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", str(2 * 1024 * 1024))
-    assert Config.from_env().max_manifest_bytes == 2 * 1024 * 1024
-    monkeypatch.setenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", str(16 * 1024 * 1024 + 1))
-    with pytest.raises(Problem) as exc_env:
-        Config.from_env()
-    assert exc_env.value.code == "configuration"
-    monkeypatch.setenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", "not-an-int")
-    with pytest.raises(Problem) as exc_bad_env:
-        Config.from_env()
-    assert exc_bad_env.value.code == "configuration"
-    monkeypatch.delenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", raising=False)
-    monkeypatch.delenv("UPLOAD_PLATFORM_DATA_DIR", raising=False)
+    cfg_file = tmp_path / "cfg-manifest.json"
+    cfg_file.write_text(
+        json.dumps({"data_dir": str(tmp_path / "cfg-env"), "max_manifest_bytes": 2 * 1024 * 1024}),
+        encoding="utf-8",
+    )
+    assert Config.from_file(cfg_file).max_manifest_bytes == 2 * 1024 * 1024
+    cfg_file.write_text(
+        json.dumps(
+            {"data_dir": str(tmp_path / "cfg-env"), "max_manifest_bytes": 16 * 1024 * 1024 + 1}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(Problem) as exc_cfg:
+        Config.from_file(cfg_file)
+    assert exc_cfg.value.code == "configuration"
+    cfg_file.write_text(
+        json.dumps({"data_dir": str(tmp_path / "cfg-env"), "max_manifest_bytes": "not-an-int"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(Problem) as exc_bad_cfg:
+        Config.from_file(cfg_file)
+    assert exc_bad_cfg.value.code == "configuration"
 
     # 2. 默认 5 MiB 下，超过旧 1 MiB 上限且带 UTF-8 BOM 的合法清单可被全部入口正常读取
     bom_dir, bom_manifest = work_factory(directory=tmp_path / "bom-1.2mb")
@@ -512,12 +521,10 @@ def test_manifest_size_limit_is_configurable_unified_and_capped(
             svc_small.preview(big_manifest["work"]["id"])
         assert legacy_err.value.code == "invalid_manifest"
 
-        # (c) 离线 work prepare 入口通过环境变量统一生效
-        monkeypatch.setenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", str(small_limit))
+        # (c) 离线 work prepare 入口显式传入 max_bytes 上限拦截
         with pytest.raises(Problem) as prep_err:
-            files_mod.prepare(str(big_dir))
+            files_mod.prepare(str(big_dir), max_bytes=small_limit)
         assert prep_err.value.code == "invalid_manifest"
-        monkeypatch.delenv("UPLOAD_PLATFORM_MAX_MANIFEST_BYTES", raising=False)
 
         # (d) 定时周期扫描：超限目录记 ERROR，同轮正常目录照常派发
         sched_svc = ScheduleService(svc_small)
@@ -543,20 +550,41 @@ def test_manifest_size_limit_is_configurable_unified_and_capped(
     finally:
         db_small.close()
 
-    # 4. 便携包 release.json 可选 max_manifest_bytes 校验与 process_env 透传
+    # 4. 便携包 release.json 可选 max_manifest_bytes 校验、runtime-config.json 落盘与 process_env 零业务变量
     bundle = tmp_path / "portable-bundle"
     bundle.mkdir()
     portable = Portable(bundle, tmp_path / "portable-home")
+    pdata = tmp_path / "pdata"
+    pdata.mkdir()
+    bili_caps = bundle / "engines" / "bue-1" / "capabilities.json"
+    bili_caps.parent.mkdir(parents=True)
+    bili_caps.write_text(
+        json.dumps({"protocol_version": 1, "engine_build_id": "bue-1", "submit_api": "web"}),
+        encoding="utf-8",
+    )
+    bili_exe = bundle / "engines" / "bue-1" / "bilibili-upload-engine.exe"
+    bili_exe.write_bytes(b"MZ")
+    (pdata / "engine.json").write_text(
+        json.dumps(
+            {
+                "executable": str(bili_exe),
+                "build_id": "bue-1",
+                "capabilities_file": str(bili_caps),
+                "state_root": str(pdata / "bilibili-private"),
+            }
+        ),
+        encoding="utf-8",
+    )
 
     (bundle / "release.json").write_text(
         json.dumps({"release": "test-1", "engine_build_id": "bue-1"}), encoding="utf-8"
     )
     info_default = portable.bundle_declarations()
     assert info_default["max_manifest_bytes"] is None
-    env_default = process_env(
-        bundle, tmp_path / "pdata", max_manifest_bytes=info_default["max_manifest_bytes"]
-    )
-    assert "UPLOAD_PLATFORM_MAX_MANIFEST_BYTES" not in env_default
+    default_cfg_path = portable._write_runtime_config(pdata, info_default)
+    assert Config.from_file(default_cfg_path).max_manifest_bytes == DEFAULT_MAX_MANIFEST_BYTES
+    clean_env = process_env()
+    assert not any(k.upper().startswith("UPLOAD_PLATFORM_") for k in clean_env)
 
     custom_limit = 8 * 1024 * 1024
     (bundle / "release.json").write_text(
@@ -567,10 +595,8 @@ def test_manifest_size_limit_is_configurable_unified_and_capped(
     )
     info_custom = portable.bundle_declarations()
     assert info_custom["max_manifest_bytes"] == custom_limit
-    env_custom = process_env(
-        bundle, tmp_path / "pdata", max_manifest_bytes=info_custom["max_manifest_bytes"]
-    )
-    assert env_custom["UPLOAD_PLATFORM_MAX_MANIFEST_BYTES"] == str(custom_limit)
+    custom_cfg_path = portable._write_runtime_config(pdata, info_custom)
+    assert Config.from_file(custom_cfg_path).max_manifest_bytes == custom_limit
 
     for bad_rel_val in (None, 0, -100, True, 16 * 1024 * 1024 + 1, "8388608"):
         (bundle / "release.json").write_text(

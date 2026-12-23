@@ -250,6 +250,12 @@ try {
                 $manifest['mumu_revision'] = $MuMuSourceRevision
             }
         }
+        $engineCount = ([int]$hasBilibili) + ([int]$hasBaidu)
+        $controlStartTimeout = [int](& (Join-Path $runtime 'python.exe') -B -c "from upload_platform.portable import control_start_timeout_sec; print(control_start_timeout_sec($engineCount))")
+        if ($controlStartTimeout -le 0) {
+            throw "Invalid control_start_timeout_sec: $controlStartTimeout"
+        }
+        $manifest['control_start_timeout_sec'] = $controlStartTimeout
         $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'release.json') -Encoding utf8NoBOM
     }
     Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal

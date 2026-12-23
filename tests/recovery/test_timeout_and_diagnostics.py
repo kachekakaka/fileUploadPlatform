@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -587,6 +588,47 @@ def test_portable_control_writes_sanitized_diagnostic_to_control_log_only(
     logged = json.loads(control_log.read_text(encoding="utf-8").strip().splitlines()[-1])
     assert "bad_dll" in (logged["diagnostic"] or "")
     assert "SECRET_CTRL_BDUSS_555" not in (logged["diagnostic"] or "")
+
+    # 子进程实跑验证：引擎校验失败触发 logger.warning 时，stderr 必须保持完全为空（符合 MuMu 契约）
+    bad_bundle = tmp_path / "bad_bundle"
+    (bad_bundle / "engines" / "bue-1").mkdir(parents=True)
+    (bad_bundle / "release.json").write_text(
+        json.dumps({"release": "test-rel", "engine_build_id": "bue-1"}), encoding="utf-8"
+    )
+    (bad_bundle / "engines" / "bue-1" / "capabilities.json").write_text(
+        '{"engine_build_id": "other"}', encoding="utf-8"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            "-m",
+            "upload_platform.portable_control",
+            "start",
+            "--bundle",
+            str(bad_bundle),
+            "--data-dir",
+            str(tmp_path / "bad_data"),
+            "--profile",
+            "DiagSilent",
+        ],
+        env={**os.environ, "LOCALAPPDATA": str(local_app_data)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert proc.returncode == 1
+    assert proc.stderr == "", proc.stderr
+    sub_out = json.loads(proc.stdout.strip())
+    assert sub_out["ok"] is False and sub_out["code"] == "portable_engine"
+    sub_logged = json.loads(
+        Path(sub_out["control_log"]).read_text(encoding="utf-8").strip().splitlines()[-1]
+    )
+    assert "Incompatible capability output" in (sub_logged["diagnostic"] or "")
 
 
 def test_supervisor_deferred_logging_distinguishes_fenced_vs_unexpected(

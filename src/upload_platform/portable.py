@@ -61,6 +61,13 @@ DIAGNOSTICS_TIMEOUT = 5
 logger = logging.getLogger(__name__)
 
 
+def control_start_timeout_sec(engine_count: int) -> int:
+    """按包内声明引擎数与后台角色数推导 portable_control start 的最坏启动预算（秒）。"""
+    if type(engine_count) is not int or engine_count < 1:
+        raise ValueError("engine_count must be a positive integer")
+    return engine_count * CHECK_IMAGE_TIMEOUT + len(ROLES) * WAIT_READY_TIMEOUT
+
+
 class StartedRole(NamedTuple):
     process: subprocess.Popen
     failure_path: Path
@@ -550,6 +557,12 @@ class Portable:
             max_manifest_bytes = None
             if "max_manifest_bytes" in manifest:
                 max_manifest_bytes = validate_max_manifest_bytes(manifest["max_manifest_bytes"])
+            declared_start_timeout = None
+            if "control_start_timeout_sec" in manifest:
+                raw_timeout = manifest["control_start_timeout_sec"]
+                if type(raw_timeout) is not int or raw_timeout <= 0:
+                    raise ValueError("Invalid control_start_timeout_sec")
+                declared_start_timeout = raw_timeout
         except (OSError, ValueError, KeyError, Problem) as exc:
             raise Problem("portable_release", "便携包版本清单缺失或损坏，请完整解压") from exc
         bilibili = None
@@ -565,6 +578,7 @@ class Portable:
             "bilibili": bilibili,
             "baidu": baidu,
             "max_manifest_bytes": max_manifest_bytes,
+            "control_start_timeout_sec": declared_start_timeout,
         }
 
     @staticmethod

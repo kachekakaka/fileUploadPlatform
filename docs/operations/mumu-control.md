@@ -26,6 +26,12 @@ def upload_control(action, bundle, data, deployment=None):
 
 明确退出时调用 `upload_control("stop", bundle, data, deployment)`。命令等待在途任务和归集收尾，调用方应在后台等待。切换版本请解压到新程序目录。
 
+### 启动耗时声明与超时适配（`release.json`）
+
+- 便携包根目录的 `release.json` 提供只读正整数字段 `control_start_timeout_sec`，由包内引擎能力检查超时（按引擎数累加）与 `server`/`worker` 就绪等待上限直接推导（当前双引擎包为 `180` 秒、单引擎包为 `150` 秒），用于表示 `portable_control start` 在慢盘/杀软冷启动下的最坏启动预算。
+- 建议调用方（如 MuMu）在发起 `start` 前读取该字段，并在此基础上额外留出少量进程拉起与 I/O 缓冲（例如 `control_start_timeout_sec + 20` 秒）作为子进程等待上限，避免写死过短超时误杀冷启动；遇到不含该字段的旧便携包时，按调用方自身默认值回退即可。
+- `stop` 需等待在途上传任务与合集归集安全收尾，**仍无固定耗时上限**，不得直接套用 `control_start_timeout_sec` 强杀进程，应由调用方在后台等待并自行决定兜底策略。
+
 ## 首次启动与换包
 
 本包使用数据库结构版本 6。首次集成请提供独立的空数据目录，保存启动返回的 `deployment_id`，并在新部署的面板「账号」页配置投稿账号。

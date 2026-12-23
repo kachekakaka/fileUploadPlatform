@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -35,6 +36,25 @@ MESSAGES = {
 }
 
 
+class _DiagnosticCollector(logging.Handler):
+    """在控制命令生命周期内接管告警日志：避免触发 lastResort 污染 stderr，并收集有界脱敏诊断供 control.log 留存。"""
+
+    def __init__(self, *, limit: int = 8):
+        super().__init__(level=logging.WARNING)
+        self.limit = limit
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if len(self.messages) >= self.limit:
+            return
+        try:
+            text = sanitize_text(record.getMessage(), max_chars=300)
+        except Exception:
+            return
+        if text:
+            self.messages.append(text)
+
+
 def main():
     result = {
         "version": 1,
@@ -45,6 +65,9 @@ def main():
         "control_log": None,
     }
     diagnostic = None
+    collector = _DiagnosticCollector()
+    root_logger = logging.getLogger()
+    root_logger.addHandler(collector)
     try:
         parser = Arguments(add_help=False, allow_abbrev=False)
         parser.add_argument("action", choices=("start", "stop", "upgrade", "rollback"))
@@ -121,6 +144,11 @@ def main():
         )
         diagnostic = format_sanitized_traceback(exc, max_chars=4000)
         exit_code = 1
+    finally:
+        root_logger.removeHandler(collector)
+
+    if diagnostic is None and collector.messages:
+        diagnostic = sanitize_text("\n".join(collector.messages), max_chars=1024)
 
     if result["control_log"]:
         path = Path(result["control_log"])

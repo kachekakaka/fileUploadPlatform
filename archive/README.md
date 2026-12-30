@@ -6,6 +6,7 @@
 
 | 类型 | 文档 | 归档含义 |
 | --- | --- | --- |
+| 方案 | [长期文档与交付检查修订](方案/20261230-长期文档与交付检查修订方案.md#归档结论) | 修正换包、恢复与 CLI 说明，合并待办并补齐跨会话依据。新增说明一致性检查，补验百度引擎占用恢复 |
 | 方案 | [配置去环境变量与 Windows 高负载容错治理](方案/20261223-配置去环境变量与Windows高负载容错治理实施方案.md#归档结论) | 单仓零 Schema 变更完成两阶段治理：移除全部 `UPLOAD_PLATFORM_*` 业务环境变量并切向显式 JSON 配置文件（`Config.from_file` + `--config` + 便携 `runtime-config.json` + AST 静态守门 + [ADR 0004](../docs/adr/0004-file-based-configuration-no-env-vars.md) + `AGENTS.md` 长期禁令）；修复 Windows 引擎镜像临时占用（32/33）误判永久失败改为 `RETRY_WAIT`（双引擎零浪费自动续跑、单引擎 5s 保底、百度父目录不级联 `BLOCKED`）；放宽纯本地冷启动/握手/查回超时（30s/45s/60s），百度只读查回活体续租且超时自动重查至 3 次；新增统一脱敏诊断模块与 `JobHost` 跨边界安全内存 stderr 尾部摘要并补齐全仓异常日志，关闭待办 `WIN-ENGINE-BUSY-RETRY`、`WIN-COLD-TIMEOUT-STDERR`、`WIN-EXCEPTION-DIAGNOSTICS` |
 | 方案 | [内存峰值与事件上限治理](方案/20261221-内存峰值与事件上限治理实施方案.md#归档结论) | 保持 Schema v7 不变完成三项内存峰值与容量上限治理：作品查询下推 SQL 聚合零读取 `tasks.snapshot`（峰值内存降 99%）、全平台统一可配置清单上限（默认 5 MiB、硬上限 16 MiB，支持环境变量与便携包 `release.json` 透传）、长时分片 `observed_events` 常数级收敛与 `events` 里程碑节流（1,000 片落盘减 97%）、事件接口升级默认最新一页 + `before_sequence` 翻页（同步 OpenAPI 与 CLI）及任务详情页 200/1,000 条事件窗口与 SSE 自动裁剪，关闭待办 `MEM-WORK-LIST-SNAPSHOT`、`MEM-SCHEDULE-YAML-LIMIT`、`MEM-PROGRESS-EVENT-BOUND` |
 | 方案 | [Schema v7 索引与冗余表治理](方案/20261219-Schema-v7索引与冗余表治理实施方案.md#归档结论) | 公开契约零差异完成 Schema v6 → v7 升版：补齐 17 个热点二级/局部索引、清理 5 张无读表并改纯只读 SSE、`leases` 主键改紧凑整数、`workers` 写锁外惰性清理与近 24 小时窗口、支持 `v6 → v7` / `v5 → v7` 一致备份升级与 fail-closed 回退，并克制抽离 `leases.py` 9 对对称方法，关闭待办 `DESIGN-B3-SCHEMA-V7` |
@@ -40,8 +41,8 @@
 | 方案 | [MuMu 完整平台嵌入](方案/20261127-MuMu完整平台嵌入.md) | 六栏 iframe、部署绑定、第 9 版单页入口及上传端便携候选包验收 |
 | 方案 | [按任务读取投稿清单和素材](方案/20261122-按任务读取投稿清单和素材.md#归档结论) | 台式机验证便携版双击接单、按单传输素材、重启重试与浏览器查回 |
 | 方案 | [B 站 601 提示与官方三 P 复测](方案/20261121-B站601提示与官方三P复测.md#归档结论) | 本地模拟验证提示和不自动重投，官方网页私密三 P 播放通过 |
-| 方案（转交） | [MuMu 用 Windows 便携版](方案/20261121-MuMu用Windows便携版实施方案.md) | 保留旧桌面窗口验收、便携包真实私密三 P 及第 2 P 断线恢复记录；桌面窗口已由无窗口启停替代，剩余真实最终回复丢失由[待办 DASHBOARD-BILI-RECOVERY](../docs/待办.md#dashboard-与-mumu-验收余项)承接 |
-| 方案（转交） | [Dashboard、Web 接入与统一提交](方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#17-归档结论) | 0.2.0 Windows 联调包、MuMu 整场自动私密投稿和原任务查回已验收，原稿回放按用户确认归档。其他实机余项见[待办](../docs/待办.md#dashboard-与-mumu-验收余项) |
+| 方案（转交） | [MuMu 用 Windows 便携版](方案/20261121-MuMu用Windows便携版实施方案.md) | 保留旧桌面窗口验收、便携包真实私密三 P 及第 2 P 断线恢复记录；桌面窗口已由无窗口启停替代，剩余真实最终回复丢失由[待办 DASHBOARD-BILI-RECOVERY](../docs/待办.md)承接 |
+| 方案（转交） | [Dashboard、Web 接入与统一提交](方案/20261120-fileUploadPlatform-Dashboard与统一提交实施方案.md#17-归档结论) | 0.2.0 Windows 联调包、MuMu 整场自动私密投稿和原任务查回已验收，原稿回放按用户确认归档。其他实机余项见[待办](../docs/待办.md) |
 | 方案 | [Bilibili 集成与自维护 v1.2](方案/20261116-Bilibili集成与自维护方案-v1.2.md#24-归档结论) | Windows 本机上传及联调包均已验收，正式发行由用户另行安排 |
 | 方案（已替代） | [Bilibili Adapter v1.1](方案/20261116-Bilibili-Adapter实施方案-v1.1-已替代.md) | 原自研协议路线由 v1.2 承接，保留当时的方案供追溯 |
 | 方案 | [mumu 界面扫码登录接入](方案/20261117-mumu界面扫码登录接入方案.md#15-归档结论) | 本机账号页真实扫码通过，两项高成本现场验证经用户确认免除 |

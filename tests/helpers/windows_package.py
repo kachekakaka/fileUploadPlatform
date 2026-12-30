@@ -4,9 +4,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import time
+from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 import httpx
@@ -49,6 +51,28 @@ def extract_bundle(zip_path, destination):
         archive.extractall(destination)
     (bundle,) = destination.iterdir()
     return bundle
+
+
+def verify_portable_readme(path, schema_version):
+    """说明随包独立使用。相对链接须留在说明所在目录内。"""
+    from tools.check_docs import parse_document
+
+    path = path.resolve()
+    text = path.read_text(encoding="utf-8-sig")
+    versions = re.findall(r"本包使用数据库结构版本 (\d+)", text)
+    assert versions == [str(schema_version)], (
+        f"{path.name} 数据库版本与程序不符，说明为 {versions}，程序为 {schema_version}"
+    )
+    root = path.parent
+    doc = parse_document(path, root, text=text)
+    for link in doc.links:
+        url = urlsplit(link.target)
+        if url.scheme or url.netloc:
+            continue
+        target = (root / unquote(url.path)).resolve() if url.path else path
+        assert target.is_relative_to(root) and target.exists(), f"包内引用无效：{link.target}"
+        if url.fragment and target == path:
+            assert unquote(url.fragment) in doc.anchors, f"说明标题不存在：{link.target}"
 
 
 def verify_bundle_metadata(bundle, *, mumu_checkout=None):

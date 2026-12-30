@@ -32,10 +32,10 @@ class Document:
     evidence: list[tuple[int, str]] = field(default_factory=list)
 
 
-def parse_document(path: Path, root: Path) -> Document:
+def parse_document(path: Path, root: Path, *, text: str | None = None) -> Document:
     doc = Document()
     relative_path = path.relative_to(root)
-    tokens = MARKDOWN.parse(path.read_text(encoding="utf-8-sig"))
+    tokens = MARKDOWN.parse(path.read_text(encoding="utf-8-sig") if text is None else text)
     section = ""
     column = 0
     line = 1

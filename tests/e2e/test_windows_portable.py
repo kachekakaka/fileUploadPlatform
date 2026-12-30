@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from helpers.browser_e2e import launch_chrome
-from helpers.windows_package import extract_bundle, wait_until
+from helpers.windows_package import extract_bundle, verify_portable_readme, wait_until
 from upload_platform.application.submissions import version
 from upload_platform.portable import ADDRESS, Portable, existing_deployment
 
@@ -417,7 +417,7 @@ def test_startup_faults_preserve_data_and_port_owner(portable_case):
     assert not database.exists()
 
 
-def test_portable_release_declares_control_start_timeout(tmp_path):
+def test_portable_release_matches_runtime_and_readme(tmp_path):
     bundle = extract_bundle(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "清单校验")
     manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
     engine_count = int(manifest.get("engine_build_id") is not None) + int(
@@ -426,21 +426,22 @@ def test_portable_release_declares_control_start_timeout(tmp_path):
     assert engine_count >= 1
     declared = manifest.get("control_start_timeout_sec")
     assert type(declared) is int and declared > 0, manifest
-    expected = int(
-        subprocess.check_output(
-            [
-                str(bundle / "runtime/python.exe"),
-                "-B",
-                "-c",
-                f"from upload_platform.portable import control_start_timeout_sec; print(control_start_timeout_sec({engine_count}))",
-            ],
-            text=True,
-            timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ).strip()
-    )
-    assert declared == expected
+    expected, schema = subprocess.check_output(
+        [
+            str(bundle / "runtime/python.exe"),
+            "-B",
+            "-c",
+            "from upload_platform.portable import control_start_timeout_sec\n"
+            "from upload_platform.infrastructure.database import SCHEMA_VERSION\n"
+            f"print(control_start_timeout_sec({engine_count}), SCHEMA_VERSION)",
+        ],
+        text=True,
+        timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ).split()
+    assert declared == int(expected)
     if engine_count == 2:
         assert declared == 180
     info = Portable(bundle, tmp_path / "home").bundle_declarations()
     assert info["control_start_timeout_sec"] == declared
+    verify_portable_readme(bundle / "README.md", int(schema))

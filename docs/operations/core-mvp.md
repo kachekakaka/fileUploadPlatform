@@ -19,7 +19,17 @@ $configPath = Join-Path $runtimeRoot 'config.json'
 & $pythonExe -m upload_platform server --config $configPath
 ```
 
-在新终端沿用同一虚拟环境的 `$pythonExe` 路径和 `$configPath` 配置文件。用 `& $pythonExe -m upload_platform worker --config $configPath` 启动 Worker，用 `& $pythonExe -m upload_platform doctor --config $configPath` 检查服务与 Worker 状态。仅启动 API 时任务可以排队，需有活跃 Worker 才会执行。下文的 `upload-platform` 可在激活该虚拟环境后使用（除纯本地文件命令 `work prepare`/`work ready` 外，业务命令均须显式传入 `--config <配置文件绝对路径>`）。
+新终端不会继承上面的 PowerShell 变量。在仓库根目录重新指定相同的环境和现有配置，不要重建或覆盖配置文件。
+
+```powershell
+$runtimeRoot = Join-Path (Split-Path (Get-Location) -Parent) 'fileUploadPlatform_datas'
+$configPath = Join-Path $runtimeRoot 'config.json'
+& (Join-Path $runtimeRoot 'venv/Scripts/Activate.ps1')
+```
+
+在第二个终端运行 `upload-platform --config $configPath worker`。第三个终端沿用以上设置，运行 `upload-platform --config $configPath doctor`。只有 API 在线时任务可以排队，Worker 在线后才会执行。未激活虚拟环境时，可将命令开头的 `upload-platform` 换成该环境的 `& $pythonExe -m upload_platform`。
+
+下文尖括号及其中的文字须替换成实际值，含空格的路径加引号。只有本地生成和标记清单的 `work prepare`、`work ready` 可省略 `--config`。
 
 server 固定绑定 `127.0.0.1`，拒绝转发头和错误 `Host`；当前只支持本机访问。[网页与公开投稿入口](dashboard.md#程序和网页投稿)
 
@@ -77,41 +87,41 @@ upload_units:
 
 ```text
 upload-platform work ready --dir <作品目录>
-upload-platform work register --dir <作品目录>
-upload-platform work preview <work-id>
+upload-platform --config $configPath work register --dir <作品目录>
+upload-platform --config $configPath work preview <work-id>
 ```
 
-首次提交可选择立即上传（`upload-platform work upload <work-id>`）或一次性定时：
+首次提交可选择立即上传（`upload-platform --config $configPath work upload <work-id>`）或一次性定时：
 
 ```powershell
 $workId = '<作品编号>'
 $scheduledAt = [DateTimeOffset]::Now.AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:sszzz')
-upload-platform work upload $workId --at $scheduledAt
+upload-platform --config $configPath work upload $workId --at $scheduledAt
 ```
 
-使用 `upload-platform work status <work-id>` 查看作品，`upload-platform task status <task-id>` 查看任务。`register --manifest <路径>` 等价于 `--dir`；手动 `upload` 不要求 `ready: true`，周期规则选材要求 `ready: true`。平台按本地引用直接读取原件，执行期间请保持文件可用（交接原则见 [需求 R02](../需求说明.md#r02-文件交接与归属)）。
+使用 `upload-platform --config $configPath work status <work-id>` 查看作品，`upload-platform --config $configPath task status <task-id>` 查看任务。`register --manifest <路径>` 等价于 `--dir`；手动 `upload` 不要求 `ready: true`，周期规则选材要求 `ready: true`。平台按本地引用直接读取原件，执行期间请保持文件可用（交接原则见 [需求 R02](../需求说明.md#r02-文件交接与归属)）。
 
 `work preview` 会逐稿展示最终标题、分 P、来源层级及 `create_new_submission` / `reuse_current`。`--json` 可置于任意位置，预览输出到 stderr、stdout 保留单个 JSON。
 
 ## 查询、取消与再次提交
 
 ```text
-upload-platform task list --limit 50
-upload-platform task attempts <task-id>
-upload-platform task events <task-id>
-upload-platform task events <task-id> --before-sequence <earliest-sequence> --limit 50
-upload-platform task events <task-id> --follow --after-sequence 0
-upload-platform task cancel <task-id>
+upload-platform --config $configPath task list --limit 50
+upload-platform --config $configPath task attempts <task-id>
+upload-platform --config $configPath task events <task-id>
+upload-platform --config $configPath task events <task-id> --before-sequence <earliest-sequence> --limit 50
+upload-platform --config $configPath task events <task-id> --follow --after-sequence 0
+upload-platform --config $configPath task cancel <task-id>
 ```
 
 列表凭 `next_cursor` 与 `--cursor` 翻页；`task events` 默认返回最新一页（按 `sequence` 升序展示，并给出 `earliest_sequence`、`next_sequence` 与 `has_more`），可用 `--before-sequence` 往前翻页或 `--after-sequence` 正向增量查询（两者互斥，`--follow` 不允许搭配 `--before-sequence`）；事件流凭 `Last-Event-ID` 续接，消费方按事件 `id` 去重。取消返回实际状态（已取消、取消请求已记录、取消未生效或结果待核验）。
 
-只有当前轮次任务已结束且结果明确时，才可显式重新上传（`upload-platform task reupload <当前任务编号>`）或重新安排：
+只有当前轮次任务已结束且结果明确时，才可显式重新上传（`upload-platform --config $configPath task reupload <当前任务编号>`）或重新安排：
 
 ```powershell
 $currentTaskId = '<结果明确且已结束的当前任务编号>'
 $scheduledAt = [DateTimeOffset]::Now.AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:sszzz')
-upload-platform task reschedule $currentTaskId --at $scheduledAt
+upload-platform --config $configPath task reschedule $currentTaskId --at $scheduledAt
 ```
 
 提交和重提支持 `--max-attempts` 与 `--retry-delays-seconds 30,120`（关闭自动重试用 `--max-attempts 1 --retry-delays-seconds ""`，延迟项数为总尝试数减一）；定时命令另支持 `--max-lateness-seconds`（默认 86400）。
@@ -119,30 +129,30 @@ upload-platform task reschedule $currentTaskId --at $scheduledAt
 ## 每日、每周规则
 
 ```text
-upload-platform schedule create --dir <父目录> --kind daily --time 08:00:00
-upload-platform schedule create --dir <父目录> --kind weekly --weekday 1 --time 08:00:00 --timezone Asia/Shanghai
-upload-platform schedule list
-upload-platform schedule show <schedule-id>
-upload-platform schedule update <schedule-id> --time 09:00:00
-upload-platform schedule disable <schedule-id>
-upload-platform schedule enable <schedule-id>
-upload-platform schedule runs <schedule-id>
-upload-platform schedule run <run-id>
+upload-platform --config $configPath schedule create --dir <父目录> --kind daily --time 08:00:00
+upload-platform --config $configPath schedule create --dir <父目录> --kind weekly --weekday 1 --time 08:00:00 --timezone Asia/Shanghai
+upload-platform --config $configPath schedule list
+upload-platform --config $configPath schedule show <schedule-id>
+upload-platform --config $configPath schedule update <schedule-id> --time 09:00:00
+upload-platform --config $configPath schedule disable <schedule-id>
+upload-platform --config $configPath schedule enable <schedule-id>
+upload-platform --config $configPath schedule runs <schedule-id>
+upload-platform --config $configPath schedule run <run-id>
 ```
 
 默认时区 `Asia/Shanghai`，`weekday` 为 ISO 1—7，默认迟到窗口 24 小时。规则修改校验 `expected_version`，冲突不覆盖；改时间或重新启用从下一计划点生效，仅改重试配置保留原计划点；停用不撤销已建任务。周期去重、作品隔离与补执行边界见[需求 R04](../需求说明.md#r04-定时与队列)。
 
 ## 请求重放与人工处置
 
-修改命令先落盘 `requests/<request-id>.json` 再发 HTTP。中断或丢响应后执行 `upload-platform request resume <request-id>` 原键重放：已受理请求即使清单移走仍可查回；外置清单未受理前若服务重启，将核对原文件位置与版本后继续受理，发生版本冲突（`version_conflict`）则重新预览后发起新请求。退出码 `0` 表示成功，`2` 表示输入或状态冲突，`3` 表示服务或请求日志不可用。
+修改命令先落盘 `requests/<request-id>.json` 再发 HTTP。中断或丢响应后执行 `upload-platform --config $configPath request resume <request-id>` 原键重放：已受理请求即使清单移走仍可查回；外置清单未受理前若服务重启，将核对原文件位置与版本后继续受理，发生版本冲突（`version_conflict`）则重新预览后发起新请求。退出码 `0` 表示成功，`2` 表示输入或状态冲突，`3` 表示服务或请求日志不可用。
 
 任务进入 `UNCERTAIN` 时，先查任务详情、事件和尝试记录。Fake 的观察依据为 `fake://<execution-id>/observation`，确认旧执行退出且依据有效后执行处置：
 
 ```text
-upload-platform task resolve <task-id> --conclusion succeeded --reason "核对模拟观察记录" --evidence <evidence-ref>
-upload-platform task resolve <task-id> --conclusion failed --reason "模拟记录显示未成功" --evidence <evidence-ref>
-upload-platform task resolve <task-id> --conclusion uncertain --reason "仍无法确认"
-upload-platform task resolutions <task-id>
+upload-platform --config $configPath task resolve <task-id> --conclusion succeeded --reason "核对模拟观察记录" --evidence <evidence-ref>
+upload-platform --config $configPath task resolve <task-id> --conclusion failed --reason "模拟记录显示未成功" --evidence <evidence-ref>
+upload-platform --config $configPath task resolve <task-id> --conclusion uncertain --reason "仍无法确认"
+upload-platform --config $configPath task resolutions <task-id>
 ```
 
 ## 进程与排查

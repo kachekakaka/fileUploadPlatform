@@ -236,9 +236,15 @@ def test_isolated_engine_busy_waits_for_probe_then_resumes_without_wasting_attem
     assert service.task(task_id)["status"] == "SUCCEEDED"
 
 
-def test_baidu_directory_engine_busy_does_not_cascade_block_dependents(database, clock, tmp_path):
+def test_baidu_directory_blocks_dependents_only_after_busy_retries_exhausted(
+    database, clock, tmp_path
+):
     service, isolation, exe_copy, receipt = _make_baidu_dir_tree(
-        database, clock, tmp_path, with_isolation=True
+        database,
+        clock,
+        tmp_path,
+        retry_policy={"max_attempts": 2, "retry_delays_seconds": [0]},
+        with_isolation=True,
     )
     dir_ids = [d["directory_operation_id"] for d in receipt["directory_operations"]]
     task_id = receipt["tasks"][0]["task_id"]
@@ -259,11 +265,22 @@ def test_baidu_directory_engine_busy_does_not_cascade_block_dependents(database,
     assert top_op["attempt"]["error"] == "engine_unavailable"
     assert top_op["attempt"]["execution"]["exit_proof"] == "create_process_rejected"
     assert isolation.paused() == ("baidu",)
-    # 关键保护：子目录与子文件绝不被连坐打成 BLOCKED，继续保持 WAITING_DEPENDENCY
+    # 父目录仍能重试，子目录与子文件继续等待。
     assert service.directory_operation(child_dir_id)["status"] == "WAITING_DEPENDENCY"
     assert service.task(task_id)["status"] == "WAITING_DEPENDENCY"
     with database.read() as conn:
         assert not db.many(conn, select(db.leases).where(db.leases.c.released_at.is_(None)))
+
+    # 复查恢复后，第二次启动又遇到占用。用尽尝试次数才阻塞依赖项。
+    isolation.probe("baidu", startup=True)
+    retry = store.claim_directory()
+    assert retry["operation_id"] == top_dir_id and retry["attempt_number"] == 2
+    with lock_engine_image(exe_copy):
+        Supervisor(store).execute_directory(retry)
+    failed = service.directory_operation(top_dir_id)
+    assert failed["status"] == "FAILED" and failed["attempt"]["error"] == "engine_unavailable"
+    assert service.directory_operation(child_dir_id)["status"] == "BLOCKED"
+    assert service.task(task_id)["status"] == "BLOCKED"
 
 
 def test_create_process_rejected_retryable_enforces_strict_safety_guards(

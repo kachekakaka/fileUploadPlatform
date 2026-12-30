@@ -54,18 +54,18 @@ assets:
 
 ### 终端登录
 
-Server、Worker 与 CLI 通过 `--config <配置文件路径>` 共用同一份运行配置（含 `data_dir`、`bilibili_config`、`api_url`）。二维码仅显示在当前终端，不写入普通日志：
+按 [Core 启动说明](core-mvp.md#安装与启动)激活虚拟环境，将 `$configPath` 设为本机 Server 和 Worker 使用的同一份 JSON 配置文件绝对路径。将尖括号及其中的文字替换为实际值。二维码仅显示在当前终端，不写入普通日志。
 
 ```text
-upload-platform account login
-upload-platform account list
-upload-platform account validate <account-id>
-upload-platform account login --account-id <account-id>
-upload-platform account login --import-file <绝对路径的凭据JSON>
-upload-platform account renew <account-id>
-upload-platform account disable <account-id>
-upload-platform account enable <account-id>
-upload-platform account resume <operation-id>
+upload-platform --config $configPath account login
+upload-platform --config $configPath account list
+upload-platform --config $configPath account validate <account-id>
+upload-platform --config $configPath account login --account-id <account-id>
+upload-platform --config $configPath account login --import-file <绝对路径的凭据JSON>
+upload-platform --config $configPath account renew <account-id>
+upload-platform --config $configPath account disable <account-id>
+upload-platform --config $configPath account enable <account-id>
+upload-platform --config $configPath account resume <operation-id>
 ```
 
 `--import-file` 仅接受与引擎 `LoginInfo` 相容的完整 JSON（不接受零散浏览器 Cookie 字符串），引擎仍会独立核验 MID。Worker 启动时安排只读核验。身份查询暂时失败时，保持 Worker 运行即可等它自动复核，等待期间也可主动重登。上传报告凭据失效时沿用一次非交互续期。登录会暂停该账号新领取并等待在途上传、查询与归集退出。登录过程被中断后可用 `account resume <operation-id>` 继续核验原操作。
@@ -92,16 +92,17 @@ upload-platform account resume <operation-id>
 Bilibili Target 须显式填写 `platform: bilibili`、`account: bilibili:<MID>` 及 `category_id`、`copyright`、`publish_mode`（`public` 或 `self_only`）；转载稿（`copyright=2`）须填写非空 `source`，自制稿留空；`options.hide_in_space: true` 控制个人空间投稿列表隐藏（默认关闭，与 `publish_mode` 独立）。Core 拒绝字幕引用、未知选项和超限字段。
 
 ```text
-upload-platform task query <task-id>
-upload-platform task queries <task-id>
-upload-platform task status <task-id>
+upload-platform --config $configPath task query <task-id>
+upload-platform --config $configPath task queries <task-id>
+upload-platform --config $configPath task status <task-id>
 ```
 
 - **主动查询与 `601` 提示**：主动查询刷新审核状态与查询时间，查询失败保留上次可靠状态；`UNCERTAIN` 可发起有界查询（无稿件号时按时间窗查候选，最多 3 页、20 候选、90 秒），无记录或多候选均不能证明未投稿。当终稿返回业务码 `601` 且任务处于 `UNCERTAIN` 时，面板会提示先查回原任务、可能需要本人验证，请勿直接重投。
-- **取消与人工处置**：交接前可取消，交接后返回 `409 cancellation_not_supported_after_handoff`。确认旧进程树退出后，可用 `upload-platform task resolve <task-id> --conclusion failed --reason ... --evidence ...` 人工确认未投稿，再通过 `upload-platform task reupload <task-id>` 显式重投。
+- **取消与人工处置**：交接前可取消，交接后返回 `409 cancellation_not_supported_after_handoff`。确认旧进程树退出后，可用 `upload-platform --config $configPath task resolve <task-id> --conclusion failed --reason ... --evidence ...` 人工确认未投稿，再通过 `upload-platform --config $configPath task reupload <task-id>` 显式重投。
 
 ## 日志和故障记录
 
-- **查询中断收尾**：API 或 Worker 重启会自动收尾已有退出证明的查询；结果缺失或无效时记录 `query_invalid_or_unavailable` 并保留上次可靠审核态。尚无退出证明时，用 CLI 返回的 `request_id` 执行 `upload-platform request resume <request-id>` 核验。
-- **引擎未启动**。任务已失败且名额已释放时，查看 `attempt.error`。`engine_launch_failed:32` 需解除程序文件占用，`invalid_engine_command` 需核对引擎路径与参数，`engine_invalid_executable_format:193` 或 `:216` 需更换兼容引擎并重启服务。修复后用 `upload-platform task reupload <原任务编号>` 显式重投。
-- **诊断与分 P 错误码**：非交互运行不落盘原始敏感 stderr，具体错误看 `upload-platform --json task status <task-id>` 的 `attempt.result.error.code`（其中 `P2` 按快照顺序指第 2 P，`PREUPLOAD_FAILED` 指申请上传，`VIDEO_UPLOAD_FAILED` 后缀 `INIT`/`READ`/`CHUNK`/`COMPLETE` 分别对应初始化、读流、传片、确认完成，末尾为安全错误分类）。请保留失败现场，不要删除执行目录、旧凭据或旧库来尝试恢复。
+- **查询中断收尾**：API 或 Worker 重启会自动收尾已有退出证明的查询；结果缺失或无效时记录 `query_invalid_or_unavailable` 并保留上次可靠审核态。尚无退出证明时，用 CLI 返回的 `request_id` 执行 `upload-platform --config $configPath request resume <request-id>` 核验。
+- **引擎临时被占用**。Windows 错误 32/33 导致进程未创建时，`attempt.error` 为 `engine_unavailable`。还有尝试次数时任务进入 `RETRY_WAIT`，解除占用后等原单自动继续。次数耗尽才转为 `FAILED`。
+- **确认未启动且已失败**。`invalid_engine_command` 需核对路径与参数，`engine_invalid_executable_format:193` 或 `:216` 需更换兼容引擎并重启服务。占用或配置问题解除、名额已释放后，可用 `upload-platform --config $configPath task reupload <原任务编号>` 显式重投。若为 `UNCERTAIN`，按上文先核对原稿件和退出证据，不能直接重投。
+- **诊断与分 P 错误码**：非交互运行不落盘原始敏感 stderr，具体错误看 `upload-platform --config $configPath --json task status <task-id>` 的 `attempt.result.error.code`（其中 `P2` 按快照顺序指第 2 P，`PREUPLOAD_FAILED` 指申请上传，`VIDEO_UPLOAD_FAILED` 后缀 `INIT`/`READ`/`CHUNK`/`COMPLETE` 分别对应初始化、读流、传片、确认完成，末尾为安全错误分类）。请保留失败现场，不要删除执行目录、旧凭据或旧库来尝试恢复。

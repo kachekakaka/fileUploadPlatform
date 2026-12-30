@@ -1,14 +1,73 @@
-"""在隔离 Git 仓库验证文档检查命令。"""
+"""核对现行操作示例，并在隔离 Git 仓库验证文档检查命令。"""
 
 import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 
 import pytest
 
+from helpers.windows_package import verify_portable_readme
+from tools.check_docs import MARKDOWN
+from upload_platform.cli.main import _extract_global_flags, parser
+from upload_platform.infrastructure.database import SCHEMA_VERSION
 
 CHECKER = Path(__file__).resolve().parents[2] / "tools/check_docs.py"
+OPERATIONS = CHECKER.parents[1] / "docs/operations"
+
+
+def test_portable_instructions_match_current_schema():
+    verify_portable_readme(OPERATIONS / "mumu-control.md", SCHEMA_VERSION)
+
+
+def test_portable_readme_rejects_repository_only_links(tmp_path):
+    put(tmp_path, "设计说明.md", "# 设计说明\n")
+    path = put(
+        tmp_path,
+        "bundle/README.md",
+        f"本包使用数据库结构版本 {SCHEMA_VERSION}。\n\n[隔离](../设计说明.md)\n",
+    )
+    with pytest.raises(AssertionError, match="包内引用无效"):
+        verify_portable_readme(path, SCHEMA_VERSION)
+
+
+def cli_examples(path):
+    for token in MARKDOWN.parse(path.read_text(encoding="utf-8-sig")):
+        if token.type == "fence":
+            lines = token.content.splitlines()
+        elif token.type == "inline":
+            lines = [item.content for item in token.children if item.type == "code_inline"]
+        else:
+            continue
+        for line in lines:
+            line = line.strip()
+            for prefix in ("upload-platform ", "& $pythonExe -m upload_platform "):
+                if line.startswith(prefix):
+                    yield line[len(prefix) :]
+
+
+def test_operations_cli_examples():
+    # 只解析参数，绝不执行示例里的登录、提交或处置操作。
+    cli = parser()
+    seen = set()
+    problems = []
+    for path in sorted(OPERATIONS.glob("*.md")):
+        for example in cli_examples(path):
+            seen.add(path.name)
+            try:
+                argv = shlex.split(re.sub(r"<[^>]+>", "1", example))
+                args, _, config = _extract_global_flags(argv)
+                command = cli.parse_args(args)
+            except (ValueError, SystemExit):
+                problems.append(f"{path.name} 参数错误：{example}")
+                continue
+            local = command.group == "work" and command.action in ("prepare", "ready")
+            if not local and (not config or config.startswith("-")):
+                problems.append(f"{path.name} 缺少 --config：{example}")
+    assert {"core-mvp.md", "bilibili.md"} <= seen
+    assert not problems, "\n".join(problems)
 
 
 def git(root, *args):

@@ -19,6 +19,8 @@ def test_control_start_timeout_sec_derives_from_constants():
     assert control_start_timeout_sec(1) == 150
     assert control_start_timeout_sec(2) == 2 * CHECK_IMAGE_TIMEOUT + len(ROLES) * WAIT_READY_TIMEOUT
     assert control_start_timeout_sec(2) == 180
+    assert control_start_timeout_sec(3) == 3 * CHECK_IMAGE_TIMEOUT + len(ROLES) * WAIT_READY_TIMEOUT
+    assert control_start_timeout_sec(3) == 210
 
 
 @pytest.mark.parametrize("bad_count", [0, -1, True, False, 1.5, "2", None])
@@ -43,12 +45,25 @@ def test_bundle_declarations_validates_optional_control_start_timeout_sec(tmp_pa
     legacy = manager.bundle_declarations()
     assert legacy["control_start_timeout_sec"] is None
 
-    # 2. 新包声明正整数时原样校验通过
+    # 2. 新包声明正整数时原样校验通过（双引擎 180、三引擎 210）
     (bundle / "release.json").write_text(
         json.dumps({**base, "control_start_timeout_sec": 180}), encoding="utf-8"
     )
     declared = manager.bundle_declarations()
     assert declared["control_start_timeout_sec"] == 180
+
+    (bundle / "release.json").write_text(
+        json.dumps(
+            {**base, "gdrive_engine_build_id": "gdu-0.1.0", "control_start_timeout_sec": 210}
+        ),
+        encoding="utf-8",
+    )
+    declared_triple = manager.bundle_declarations()
+    assert declared_triple["gdrive"] == (
+        "gdu-0.1.0",
+        (bundle / "engines" / "gdu-0.1.0").resolve(),
+    )
+    assert declared_triple["control_start_timeout_sec"] == 210
 
     # 3. 非法类型或非正整数按损坏清单 fail-closed 拒绝
     for invalid in (None, 0, -5, True, False, 180.5, "180"):

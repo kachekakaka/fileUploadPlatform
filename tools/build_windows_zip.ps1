@@ -15,6 +15,11 @@ param(
     [string]$BaiduEngineBuildId,
     [string]$BaiduEngineSourceRevision,
     [string[]]$BaiduEngineDependencies = @(),
+    [string]$GdriveEngineDirectory,
+    [string]$GdriveEngineNoticesDirectory,
+    [string]$GdriveEngineBuildId,
+    [string]$GdriveEngineSourceRevision,
+    [string[]]$GdriveEngineDependencies = @(),
     [string]$MuMuSourceRevision,
     [ValidatePattern('^[a-z0-9][a-z0-9.-]*$')]
     [string]$PortableRevision = 'mumu-portable.1'
@@ -30,9 +35,11 @@ $hasBilibili = [bool]($EngineDirectory -or $EngineNoticesDirectory -or $EngineBu
     $EngineSourceRevision -or $EngineDependencies.Count)
 $hasBaidu = [bool]($BaiduEngineDirectory -or $BaiduEngineNoticesDirectory -or $BaiduEngineBuildId -or
     $BaiduEngineSourceRevision -or $BaiduEngineDependencies.Count)
-$portable = [bool]($hasBilibili -or $hasBaidu -or $MuMuSourceRevision)
-if ($portable -and !$hasBilibili -and !$hasBaidu) {
-    throw 'Portable packaging needs at least one production engine (Bilibili or Baidu).'
+$hasGdrive = [bool]($GdriveEngineDirectory -or $GdriveEngineNoticesDirectory -or $GdriveEngineBuildId -or
+    $GdriveEngineSourceRevision -or $GdriveEngineDependencies.Count)
+$portable = [bool]($hasBilibili -or $hasBaidu -or $hasGdrive -or $MuMuSourceRevision)
+if ($portable -and !$hasBilibili -and !$hasBaidu -and !$hasGdrive) {
+    throw 'Portable packaging needs at least one production engine (Bilibili, Baidu, or Google Drive).'
 }
 function Assert-NoReparsePoint([string]$Path, [string]$Label) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -120,6 +127,51 @@ if ($hasBaidu) {
         Assert-NoReparsePoint -Path $depLicNested -Label 'Baidu engine notice docs/import/dependency-licenses.json'
     } else {
         throw 'Missing Baidu engine notice: dependency-licenses.json'
+    }
+}
+if ($hasGdrive) {
+    if (!$GdriveEngineDirectory -or !$GdriveEngineNoticesDirectory -or
+        $GdriveEngineBuildId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$' -or
+        $GdriveEngineBuildId -like '*-fixture' -or $GdriveEngineBuildId.EndsWith('.') -or
+        $GdriveEngineSourceRevision -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'Portable Google Drive packaging needs a production engine directory, notice directory, build ID, and full 40-char engine Git revision.'
+    }
+    if ($MuMuSourceRevision -and $MuMuSourceRevision -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'MuMuSourceRevision must be a full 40-char Git revision.'
+    }
+    if ($hasBilibili -and $GdriveEngineBuildId.ToLowerInvariant() -eq $EngineBuildId.ToLowerInvariant()) {
+        throw "Bilibili and Google Drive engine build IDs must be distinct: $GdriveEngineBuildId"
+    }
+    if ($hasBaidu -and $GdriveEngineBuildId.ToLowerInvariant() -eq $BaiduEngineBuildId.ToLowerInvariant()) {
+        throw "Baidu and Google Drive engine build IDs must be distinct: $GdriveEngineBuildId"
+    }
+    $gdriveEngineSource = (Resolve-Path -LiteralPath $GdriveEngineDirectory).Path
+    $gdriveNoticesSource = (Resolve-Path -LiteralPath $GdriveEngineNoticesDirectory).Path
+    Assert-NoReparsePoint -Path $gdriveEngineSource -Label 'GdriveEngineDirectory'
+    Assert-NoReparseSubdirs -Root $gdriveNoticesSource -Label 'GdriveEngineNoticesDirectory'
+    $gdriveEngineNames = @('gdrive-upload-engine.exe', 'capabilities.json') + $GdriveEngineDependencies
+    foreach ($dependency in $GdriveEngineDependencies) {
+        if ($dependency -notmatch '^[A-Za-z0-9_.-]+\.dll$') { throw "Invalid Google Drive engine dependency: $dependency" }
+    }
+    foreach ($name in $gdriveEngineNames) {
+        $item = Get-Item -LiteralPath (Join-Path $gdriveEngineSource $name)
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Google Drive engine input is not a regular file: $name"
+        }
+    }
+    foreach ($name in @('ENGINE.md', 'LICENSE', 'NOTICE', 'Cargo.lock')) {
+        $leaf = Join-Path $gdriveNoticesSource $name
+        if (!(Test-Path -LiteralPath $leaf -PathType Leaf)) { throw "Missing Google Drive engine notice: $name" }
+        Assert-NoReparsePoint -Path $leaf -Label "Google Drive engine notice $name"
+    }
+    $gdDepLicDirect = Join-Path $gdriveNoticesSource 'dependency-licenses.json'
+    $gdDepLicNested = Join-Path $gdriveNoticesSource 'docs/import/dependency-licenses.json'
+    if (Test-Path -LiteralPath $gdDepLicDirect -PathType Leaf) {
+        Assert-NoReparsePoint -Path $gdDepLicDirect -Label 'Google Drive engine notice dependency-licenses.json'
+    } elseif (Test-Path -LiteralPath $gdDepLicNested -PathType Leaf) {
+        Assert-NoReparsePoint -Path $gdDepLicNested -Label 'Google Drive engine notice docs/import/dependency-licenses.json'
+    } else {
+        throw 'Missing Google Drive engine notice: dependency-licenses.json'
     }
 }
 
@@ -250,7 +302,33 @@ try {
                 $manifest['mumu_revision'] = $MuMuSourceRevision
             }
         }
-        $engineCount = ([int]$hasBilibili) + ([int]$hasBaidu)
+        if ($hasGdrive) {
+            $gdriveEngine = Join-Path $stage "engines/$GdriveEngineBuildId"
+            [void](New-Item -ItemType Directory -Path $gdriveEngine -Force)
+            foreach ($entry in $gdriveEngineNames) {
+                Copy-Item -LiteralPath (Join-Path $gdriveEngineSource $entry) -Destination $gdriveEngine
+            }
+            & (Join-Path $runtime 'python.exe') -B -m upload_platform.portable --inspect-gdrive-engine $gdriveEngine --gdrive-build-id $GdriveEngineBuildId
+            $gdriveNotices = Join-Path $stage 'licenses/gdrive-engine'
+            [void](New-Item -ItemType Directory -Path $gdriveNotices -Force)
+            foreach ($entry in (Get-ChildItem -LiteralPath $gdriveNoticesSource -Recurse -File)) {
+                $relative = [IO.Path]::GetRelativePath($gdriveNoticesSource, $entry.FullName)
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $entry.Name -notmatch '^(ENGINE\.md|README\.md|LICENSE[.\w-]*|LICENCE[.\w-]*|COPYING[.\w-]*|COPYRIGHT[.\w-]*|NOTICE[.\w-]*|dependency-licenses\.json|rust-dependencies\.json|Cargo\.lock)$') {
+                    throw "Unexpected Google Drive engine notice input: $relative"
+                }
+                $destination = Join-Path $gdriveNotices $relative
+                [void](New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force)
+                Copy-Item -LiteralPath $entry.FullName -Destination $destination
+            }
+            $manifest['gdrive_engine_build_id'] = $GdriveEngineBuildId
+            $manifest['gdrive_engine_revision'] = $GdriveEngineSourceRevision
+            $manifest['gdrive_engine_dependencies'] = $GdriveEngineDependencies
+            if (!$hasBilibili -and !$hasBaidu -and $MuMuSourceRevision) {
+                $manifest['mumu_revision'] = $MuMuSourceRevision
+            }
+        }
+        $engineCount = ([int]$hasBilibili) + ([int]$hasBaidu) + ([int]$hasGdrive)
         $controlStartTimeout = [int](& (Join-Path $runtime 'python.exe') -B -c "from upload_platform.portable import control_start_timeout_sec; print(control_start_timeout_sec($engineCount))")
         if ($controlStartTimeout -le 0) {
             throw "Invalid control_start_timeout_sec: $controlStartTimeout"

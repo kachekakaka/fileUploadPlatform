@@ -420,8 +420,10 @@ def test_startup_faults_preserve_data_and_port_owner(portable_case):
 def test_portable_release_matches_runtime_and_readme(tmp_path):
     bundle = extract_bundle(os.environ["UPLOAD_PLATFORM_TEST_PORTABLE_ZIP"], tmp_path / "清单校验")
     manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
-    engine_count = int(manifest.get("engine_build_id") is not None) + int(
-        manifest.get("baidu_engine_build_id") is not None
+    engine_count = (
+        int(manifest.get("engine_build_id") is not None)
+        + int(manifest.get("baidu_engine_build_id") is not None)
+        + int(manifest.get("gdrive_engine_build_id") is not None)
     )
     assert engine_count >= 1
     declared = manifest.get("control_start_timeout_sec")
@@ -442,6 +444,8 @@ def test_portable_release_matches_runtime_and_readme(tmp_path):
     assert declared == int(expected)
     if engine_count == 2:
         assert declared == 180
+    elif engine_count == 3:
+        assert declared == 210
     info = Portable(bundle, tmp_path / "home").bundle_declarations()
     assert info["control_start_timeout_sec"] == declared
     verify_portable_readme(bundle / "README.md", int(schema))

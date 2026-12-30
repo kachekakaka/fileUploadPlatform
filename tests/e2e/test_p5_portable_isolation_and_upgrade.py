@@ -1692,6 +1692,65 @@ def test_build_windows_zip_rejects_fixture_and_incomplete_baidu_inputs(tmp_path)
         res_dep.stdout + res_dep.stderr
     )
 
+    # Google Drive 第三引擎离线参数校验同样拒绝 fixture 构建号与缺失 dependency-licenses.json
+    fake_gd_engine = tmp_path / "gd_eng"
+    fake_gd_engine.mkdir()
+    (fake_gd_engine / "gdrive-upload-engine.exe").write_bytes(b"MZ")
+    (fake_gd_engine / "capabilities.json").write_text("{}", encoding="utf-8")
+    fake_gd_notices = tmp_path / "gd_notices"
+    fake_gd_notices.mkdir()
+    res_gd_bad = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            str(script),
+            "-OutputDirectory",
+            str(out_dir),
+            "-GdriveEngineDirectory",
+            str(fake_gd_engine),
+            "-GdriveEngineNoticesDirectory",
+            str(fake_gd_notices),
+            "-GdriveEngineBuildId",
+            "gdu-0.1.0-fixture",
+            "-GdriveEngineSourceRevision",
+            "0" * 40,
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert res_gd_bad.returncode != 0
+    assert "Portable Google Drive packaging" in (res_gd_bad.stdout + res_gd_bad.stderr)
+
+    for name in ("ENGINE.md", "LICENSE", "NOTICE", "Cargo.lock"):
+        (fake_gd_notices / name).write_text("placeholder", encoding="utf-8")
+    res_gd_dep = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            str(script),
+            "-OutputDirectory",
+            str(out_dir),
+            "-GdriveEngineDirectory",
+            str(fake_gd_engine),
+            "-GdriveEngineNoticesDirectory",
+            str(fake_gd_notices),
+            "-GdriveEngineBuildId",
+            "gdu-0.1.0",
+            "-GdriveEngineSourceRevision",
+            "b" * 40,
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert res_gd_dep.returncode != 0
+    assert "Missing Google Drive engine notice: dependency-licenses.json" in (
+        res_gd_dep.stdout + res_gd_dep.stderr
+    )
+
 
 @pytest.mark.skipif(
     not (BAIDU_RELEASE_DIR and BUE_RELEASE_DIR), reason="requires both release engines"

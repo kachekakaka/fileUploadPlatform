@@ -23,6 +23,7 @@ export interface Platform {
 }
 export interface AccountPreferences {
   default_remote_directory?: string
+  default_remote_directory_id?: string | null
   recent_remote_directories?: string[]
   vip_type?: number
 }
@@ -31,10 +32,17 @@ export interface Account {
   remote_user_id: string | null; enabled: boolean; availability: string; block_reasons: string[]
   preferences?: AccountPreferences | null
 }
+export interface LoginChallenge {
+  kind?: 'qr' | 'oauth_url'
+  image_path?: string | null
+  auth_url?: string | null
+  challenge_id: string
+  deadline_at: string
+}
 export interface Login {
-  session_id: string; platform?: 'bilibili' | 'baidu'; account_id: string | null; phase: string
+  session_id: string; platform?: 'bilibili' | 'baidu' | 'gdrive'; account_id: string | null; phase: string
   outcome: string | null; revision: number
-  challenge: { image_path: string; challenge_id: string; deadline_at: string } | null
+  challenge: LoginChallenge | null
   can_cancel: boolean; can_resume: boolean; can_retry: boolean
   account_summary: Account | null; error: { code?: string; message: string } | null
 }
@@ -155,7 +163,7 @@ export type BatchProgress = Pick<BatchDetail, 'id' | 'work_id' | 'kind' | 'creat
   directory_operations: ProgressDirectory[]
 }
 export interface RemoteDirectoryItem {
-  fs_id: number
+  fs_id: number | string
   path: string
   server_filename: string
   size: number
@@ -164,10 +172,13 @@ export interface RemoteDirectoryItem {
   md5?: string | null
   server_ctime?: number
   server_mtime?: number
+  writable?: boolean | null
 }
 export interface RemoteDirectoryListing {
   dir: string
+  parent_id?: string | null
   items: RemoteDirectoryItem[]
+  next_page_token?: string | null
 }
 export interface DraftFileItem {
   asset_id: string
@@ -197,6 +208,7 @@ export interface DraftPreviewResponse {
   expires_at: string
   asset_root: string
   remote_directory: string
+  remote_directory_id?: string | null
   account_id: string
   summary: DraftSummary
   files: DraftFileItem[]

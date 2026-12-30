@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 import zlib
 
@@ -34,13 +35,41 @@ from upload_platform.infrastructure.windows import (
 logger = logging.getLogger(__name__)
 
 
+def validate_google_oauth_url(auth_url: str, *, allow_loopback_fixture: bool = False) -> str:
+    """严格校验引擎返回的 Google OAuth 授权链接白名单（生产仅允许 https://accounts.google.com/o/oauth2/）。"""
+    if not isinstance(auth_url, str) or not auth_url or len(auth_url) > 4096:
+        raise ValueError("invalid oauth url")
+    if auth_url != auth_url.strip() or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in auth_url
+    ):
+        raise ValueError("invalid oauth url")
+    parsed = urlsplit(auth_url)
+    if parsed.username or parsed.password or parsed.fragment or not parsed.query:
+        raise ValueError("invalid oauth url")
+    if (
+        parsed.scheme == "https"
+        and parsed.netloc == "accounts.google.com"
+        and parsed.path.startswith("/o/oauth2/")
+    ):
+        return auth_url
+    if (
+        allow_loopback_fixture
+        and parsed.scheme == "http"
+        and parsed.hostname == "127.0.0.1"
+        and parsed.port is not None
+        and parsed.path == "/o/oauth2/v2/auth"
+    ):
+        return auth_url
+    raise ValueError("untrusted oauth host")
+
+
 class LoginRequest(StrictModel):
-    platform: Literal["bilibili", "baidu"] = "bilibili"
+    platform: Literal["bilibili", "baidu", "gdrive"] = "bilibili"
     account_id: str | None = None
 
 
 class LoginEvent(StrictModel):
-    type: Literal["login_qr_ready", "login_progress"]
+    type: Literal["login_qr_ready", "login_oauth_ready", "login_progress"]
     protocol_version: Literal[1]
     interaction_version: Literal[1]
     engine_build_id: str
@@ -48,6 +77,7 @@ class LoginEvent(StrictModel):
     seq: int = Field(strict=True, gt=0)
     challenge_id: UUID | None = None
     png_base64: str | None = Field(default=None, max_length=175000)
+    auth_url: str | None = Field(default=None, max_length=4096)
     deadline_at: int | None = Field(default=None, strict=True)
     expires_at: None = None
     expiry_source: Literal["local"] | None = None
@@ -72,8 +102,10 @@ class AccountSummary(StrictModel):
 
 
 class Challenge(StrictModel):
+    kind: Literal["qr", "oauth_url"] = "qr"
     challenge_id: str
-    image_path: str
+    image_path: str | None = None
+    auth_url: str | None = None
     expires_at: None = None
     deadline_at: str
     expiry_source: Literal["local"] = "local"
@@ -82,7 +114,7 @@ class Challenge(StrictModel):
 class LoginView(StrictModel):
     session_id: str
     operation_id: str
-    platform: Literal["bilibili", "baidu"] = "bilibili"
+    platform: Literal["bilibili", "baidu", "gdrive"] = "bilibili"
     account_id: str | None
     revision: int
     phase: Literal[
@@ -121,8 +153,8 @@ class GuiLoginCapability(StrictModel):
     version: Literal[1] = 1
     available: bool
     reason: str | None
-    platforms: list[Literal["bilibili", "baidu"]]
-    by_platform: dict[Literal["bilibili", "baidu"], PlatformLoginStatus] | None = None
+    platforms: list[Literal["bilibili", "baidu", "gdrive"]]
+    by_platform: dict[Literal["bilibili", "baidu", "gdrive"], PlatformLoginStatus] | None = None
 
 
 class SystemCapabilities(StrictModel):
@@ -146,6 +178,16 @@ def summary(account, blocks):
         safe_prefs = {
             k: raw_prefs[k]
             for k in ("default_remote_directory", "recent_remote_directories", "vip_type")
+            if k in raw_prefs
+        }
+    elif account.get("platform") == "gdrive" and isinstance(raw_prefs, dict):
+        safe_prefs = {
+            k: raw_prefs[k]
+            for k in (
+                "default_remote_directory",
+                "default_remote_directory_id",
+                "recent_remote_directories",
+            )
             if k in raw_prefs
         }
     return AccountSummary(
@@ -230,7 +272,7 @@ class LoginSessions:
     def __init__(self, accounts):
         self.accounts, self.service, self.database = accounts, accounts.service, accounts.database
         self.lock = threading.RLock()
-        self.threads, self.images = {}, {}
+        self.threads, self.images, self.oauth_challenges = {}, {}, {}
         self.pending_resumes = set()
         self.stopping = threading.Event()
         self.owner = uid()
@@ -252,6 +294,22 @@ class LoginSessions:
                     "modes": ["terminal", "machine"],
                     "image_type": "image/png",
                 }
+            elif platform == "gdrive":
+                deployment = getattr(self.database.config, "gdrive", None)
+                oauth_err = (
+                    deployment.oauth_client_status()
+                    if deployment is not None
+                    else "engine_not_configured"
+                )
+                if oauth_err is not None:
+                    return {"available": False, "reason": oauth_err}
+                ok = (
+                    isinstance(capability, dict)
+                    and capability.get("version") == 1
+                    and isinstance(capability.get("modes"), list)
+                    and "browser_oauth" in capability.get("modes", [])
+                    and capability.get("challenge_kind") == "oauth_url"
+                )
             else:
                 ok = (
                     isinstance(capability, dict)
@@ -269,19 +327,19 @@ class LoginSessions:
     def capabilities(self, *, prefetched=None):
         by_platform = {
             platform: self._platform_login_status(platform, prefetched=prefetched)
-            for platform in ("bilibili", "baidu")
+            for platform in ("bilibili", "baidu", "gdrive")
         }
         available_platforms = [p for p, st in by_platform.items() if st["available"]]
         any_available = bool(available_platforms)
         if any_available:
             reason = None
-        elif (
-            by_platform["bilibili"]["reason"] == "engine_not_configured"
-            and by_platform["baidu"]["reason"] != "engine_not_configured"
-        ):
-            reason = by_platform["baidu"]["reason"]
         else:
-            reason = by_platform["bilibili"]["reason"]
+            non_unconfigured = [
+                by_platform[p]["reason"]
+                for p in ("bilibili", "baidu", "gdrive")
+                if by_platform[p]["reason"] != "engine_not_configured"
+            ]
+            reason = non_unconfigured[0] if non_unconfigured else by_platform["bilibili"]["reason"]
         return {
             "gui_login": {
                 "version": 1,
@@ -333,6 +391,7 @@ class LoginSessions:
         challenge = None
         with self.lock:
             image = self.images.get(identifier)
+            oauth_item = self.oauth_challenges.get(identifier)
             if (
                 image
                 and time.time() < image[2]
@@ -340,9 +399,22 @@ class LoginSessions:
                 and not meta["cancel_requested"]
             ):
                 challenge = Challenge(
+                    kind="qr",
                     challenge_id=image[0],
                     deadline_at=utc(image[2]),
                     image_path=f"/api/v1/account-login-sessions/{identifier}/qr?challenge_id={image[0]}",
+                )
+            elif (
+                oauth_item
+                and time.time() < oauth_item[2]
+                and phase == "waiting_confirmation"
+                and not meta["cancel_requested"]
+            ):
+                challenge = Challenge(
+                    kind="oauth_url",
+                    challenge_id=oauth_item[0],
+                    deadline_at=utc(oauth_item[2]),
+                    auth_url=oauth_item[1],
                 )
         return LoginView(
             session_id=identifier,
@@ -503,6 +575,7 @@ class LoginSessions:
         )
         with self.lock:
             self.images.pop(identifier, None)
+            self.oauth_challenges.pop(identifier, None)
         self.kick(identifier)
         value = self.view(identifier)
         return (200 if value["outcome"] else 202), value
@@ -541,6 +614,7 @@ class LoginSessions:
         with self.lock:
             threads = list(self.threads.values())
             self.images.clear()
+            self.oauth_challenges.clear()
         deadline = time.monotonic() + 90
         for thread in threads:
             thread.join(timeout=max(0, deadline - time.monotonic()))
@@ -600,6 +674,7 @@ class LoginSessions:
     def _finish(self, identifier, generation):
         with self.lock:
             self.images.pop(identifier, None)
+            self.oauth_challenges.pop(identifier, None)
         self._set(identifier, generation, phase="finalizing")
         _, result = self.accounts.complete(identifier, uid())
         if result["status"] not in ("SUCCEEDED", "FAILED"):
@@ -630,10 +705,16 @@ class LoginSessions:
                     "QR_REQUEST_FAILED",
                     "QR_UNAVAILABLE",
                     "QR_EXPIRED",
+                    "OAUTH_CLIENT_NOT_CONFIGURED",
+                    "OAUTH_CLIENT_INVALID",
+                    "LOGIN_ACCESS_DENIED",
+                    "LOGIN_STATE_MISMATCH",
                     "LOGIN_PLATFORM_ERROR",
                     "LOGIN_NETWORK_FAILED",
                     "LOGIN_PROTOCOL_ERROR",
                     "LOGIN_LOCAL_TIMEOUT",
+                    "NETWORK_RETRYABLE",
+                    "RATE_LIMITED",
                     "MID_MISMATCH",
                     "UID_MISMATCH",
                     "IDENTITY_QUERY_FAILED",
@@ -726,7 +807,7 @@ class LoginSessions:
         operation = self._operation(identifier)
         if value.get("type") == "account_identified":
             platform = operation.get("platform", "bilibili")
-            id_key = "verified_uid" if platform == "baidu" else "verified_mid"
+            id_key = "verified_uid" if platform in ("baidu", "gdrive") else "verified_mid"
             if (
                 set(value)
                 != {"type", "protocol_version", "engine_build_id", "operation_id", id_key}
@@ -787,9 +868,11 @@ class LoginSessions:
             raise ValueError("missing sequence")
         if event.type == "login_qr_ready":
             if (
-                last_seq != 0
+                operation.get("platform", "bilibili") not in ("bilibili", "baidu")
+                or last_seq != 0
                 or not event.challenge_id
                 or not event.png_base64
+                or event.auth_url is not None
                 or event.phase is not None
                 or event.expiry_source != "local"
                 or event.deadline_at is None
@@ -806,10 +889,46 @@ class LoginSessions:
                 challenge_id=str(event.challenge_id),
                 deadline_at=event.deadline_at,
             )
+        elif event.type == "login_oauth_ready":
+            if (
+                operation.get("platform") != "gdrive"
+                or last_seq != 0
+                or not event.challenge_id
+                or not event.auth_url
+                or event.png_base64 is not None
+                or event.phase is not None
+                or event.expiry_source != "local"
+                or event.deadline_at is None
+                or not time.time() < event.deadline_at <= time.time() + 305
+            ):
+                raise ValueError("invalid oauth challenge")
+            gd_cfg = getattr(self.database.config, "gdrive", None)
+            allow_fixture = bool(
+                gd_cfg is not None
+                and gd_cfg.allow_test_engine
+                and gd_cfg.build_id.endswith("-fixture")
+            )
+            validated_url = validate_google_oauth_url(
+                event.auth_url, allow_loopback_fixture=allow_fixture
+            )
+            with self.lock:
+                self.oauth_challenges[identifier] = (
+                    str(event.challenge_id),
+                    validated_url,
+                    event.deadline_at,
+                )
+            self._set(
+                identifier,
+                generation,
+                phase="waiting_confirmation",
+                challenge_id=str(event.challenge_id),
+                deadline_at=event.deadline_at,
+            )
         else:
             if (
                 not event.phase
                 or event.png_base64 is not None
+                or event.auth_url is not None
                 or event.challenge_id is not None
                 or event.deadline_at is not None
                 or event.expiry_source is not None
@@ -818,6 +937,7 @@ class LoginSessions:
             if event.phase != "waiting_confirmation":
                 with self.lock:
                     self.images.pop(identifier, None)
+                    self.oauth_challenges.pop(identifier, None)
             self._set(identifier, generation, phase=event.phase)
         return event.seq
 
@@ -883,7 +1003,14 @@ class LoginSessions:
                 self._unstarted(identifier, generation, rejected=error, original=operation)
                 self._finish(identifier, generation)
                 return
-            host.send({**started["engine_request"], "interaction_mode": "machine"})
+            host.send(
+                {
+                    **self.accounts.engine_stdin_payload(
+                        operation.get("platform", "bilibili"), started["engine_request"]
+                    ),
+                    "interaction_mode": "machine",
+                }
+            )
             last_seq = 0
             startup_deadline = time.monotonic() + 75
             while not host.exited() or host.active_count() or not host.messages.empty():
@@ -958,6 +1085,7 @@ class LoginSessions:
                     pass
             with self.lock:
                 self.images.pop(identifier, None)
+                self.oauth_challenges.pop(identifier, None)
                 self.threads.pop(identifier, None)
                 if identifier in self.pending_resumes:
                     self.pending_resumes.remove(identifier)

@@ -40,7 +40,7 @@ from upload_platform.domain.core import (
 
 
 metadata = MetaData()
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def col(name, kind=String, **kw):
@@ -73,12 +73,15 @@ accounts = table(
     col("preferences", JSON, nullable=False, default=dict, server_default="{}"),
     CheckConstraint("concurrency_limit > 0"),
     UniqueConstraint("platform", "remote_user_id"),
-    CheckConstraint("platform IN ('fake','bilibili','baidu')"),
+    CheckConstraint("platform IN ('fake','bilibili','baidu','gdrive')"),
     CheckConstraint(
         "platform != 'bilibili' OR (concurrency_limit <= 3 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND remote_user_id NOT GLOB '*[^0-9]*' AND substr(remote_user_id,1,1) != '0' AND credential_reference IS NOT NULL)"
     ),
     CheckConstraint(
         "platform != 'baidu' OR (concurrency_limit = 1 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND remote_user_id NOT GLOB '*[^0-9]*' AND substr(remote_user_id,1,1) != '0' AND credential_reference IS NOT NULL)"
+    ),
+    CheckConstraint(
+        "platform != 'gdrive' OR (concurrency_limit = 1 AND remote_user_id IS NOT NULL AND remote_user_id != '' AND length(remote_user_id) <= 128 AND credential_reference IS NOT NULL)"
     ),
 )
 account_blocks = table(
@@ -104,7 +107,7 @@ account_maintenance = table(
     col("error"),
     col("created_at", Float, nullable=False),
     col("updated_at", Float, nullable=False),
-    CheckConstraint("platform IN ('bilibili','baidu')"),
+    CheckConstraint("platform IN ('bilibili','baidu','gdrive')"),
     CheckConstraint("generation > 0"),
     CheckConstraint("kind IN ('login','renew','validate')"),
     CheckConstraint(
@@ -433,7 +436,7 @@ engine_operations = table(
     col("finalize_intent", JSON),
     col("created_at", Float, nullable=False),
     col("updated_at", Float, nullable=False),
-    CheckConstraint("platform IN ('baidu','bilibili','fake')"),
+    CheckConstraint("platform IN ('baidu','bilibili','fake','gdrive')"),
     CheckConstraint("owner_kind IN ('task','directory_operation')"),
     CheckConstraint("submission_round > 0"),
     CheckConstraint(

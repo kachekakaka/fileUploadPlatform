@@ -13,9 +13,10 @@ import yaml
 
 from upload_platform.application import manifest as manifest_mod
 from upload_platform.application.contracts import (
+    GDriveOptions,
     LocalPath,
     StrictModel,
-    normalize_baidu_remote_path,
+    normalize_cloud_remote_path,
 )
 from upload_platform.application.submissions import SubmissionPaths, local_root
 from upload_platform.domain.core import Problem, uid
@@ -38,6 +39,7 @@ class DraftBuildRequest(StrictModel):
     title: str | None = Field(default=None, max_length=200)
     account_id: str
     remote_directory: str
+    remote_directory_id: str | None = None
     paths: list[LocalPath] = Field(min_length=1, max_length=500)
     keep_top_directory: bool = True
 
@@ -73,6 +75,7 @@ class DraftPreviewResponse(StrictModel):
     expires_at: str
     asset_root: str
     remote_directory: str
+    remote_directory_id: str | None = None
     account_id: str
     summary: DraftSummary
     files: list[DraftFileItem]
@@ -118,15 +121,34 @@ class BaiduUploadDrafts:
         # 本地建单保留手动停用检查。自动阻塞在领取和远端浏览时生效。
         with self.database.read() as conn:
             account = db.get(conn, db.accounts, body.account_id)
-        if account["platform"] != "baidu":
-            raise Problem("invalid_account", "手动文件集草稿当前仅支持百度网盘账号", 409)
+        platform = account["platform"]
+        if platform not in ("baidu", "gdrive"):
+            raise Problem(
+                "invalid_account", "手动文件集草稿当前仅支持百度网盘与 Google Drive 账号", 409
+            )
+        platform_label = "Google Drive" if platform == "gdrive" else "百度网盘"
         if not account["enabled"]:
-            raise Problem("account_disabled", "目标百度账号已停用，请先启用", 409)
+            raise Problem("account_disabled", f"目标{platform_label}账号已停用，请先启用", 409)
 
         try:
-            remote_dir = normalize_baidu_remote_path(body.remote_directory)
+            remote_dir = normalize_cloud_remote_path(body.remote_directory)
         except ValueError as exc:
             raise Problem("invalid_path", str(exc)) from exc
+
+        clean_remote_dir_id: str | None = None
+        if body.remote_directory_id is not None:
+            if platform != "gdrive":
+                raise Problem(
+                    "invalid_request", "remote_directory_id 仅适用于 Google Drive 上传草稿"
+                )
+            try:
+                validated_opts = GDriveOptions(
+                    remote_directory=remote_dir,
+                    remote_directory_id=body.remote_directory_id,
+                )
+                clean_remote_dir_id = validated_opts.remote_directory_id
+            except ValueError as exc:
+                raise Problem("invalid_path", str(exc)) from exc
 
         # 2. 校验每个显式本地输入：拒绝重复/父子重叠、网络盘、磁盘根目录及任何符号链接/目录联接/重解析点
         normalized_inputs: list[tuple[Path, bool, str]] = []  # (resolved_path, is_dir, norm_lower)
@@ -368,25 +390,29 @@ class BaiduUploadDrafts:
                 else f"{normalized_inputs[0][0].name} 等 {len(normalized_inputs)} 项"
             )
         )
+        target_options: dict = {
+            "remote_directory": remote_dir,
+            "conflict_policy": "fail",
+        }
+        if platform == "gdrive" and clean_remote_dir_id is not None:
+            target_options["remote_directory_id"] = clean_remote_dir_id
+
         manifest = {
             "version": 2,
             "work": {"id": work_id, "ready": True, "title": default_title},
             "assets": {"files": manifest_files},
             "upload_units": [
                 {
-                    "id": "baidu_manual",
+                    "id": f"{platform}_manual",
                     "mode": "file_set",
                     "files": unit_files,
                     "directories": unit_dirs,
                     "targets": [
                         {
-                            "platform": "baidu",
+                            "platform": platform,
                             "account": account["id"],
                             "enabled": True,
-                            "options": {
-                                "remote_directory": remote_dir,
-                                "conflict_policy": "fail",
-                            },
+                            "options": target_options,
                         }
                     ],
                 }
@@ -405,8 +431,10 @@ class BaiduUploadDrafts:
             {
                 "draft_id": draft_id,
                 "work_id": work_id,
+                "platform": platform,
                 "account_id": account["id"],
                 "remote_directory": remote_dir,
+                **({"remote_directory_id": clean_remote_dir_id} if clean_remote_dir_id else {}),
                 "asset_root": str(asset_root),
                 "paths": [str(p) for p, _, _ in normalized_inputs],
                 "keep_top_directory": body.keep_top_directory,
@@ -455,7 +483,9 @@ class BaiduUploadDrafts:
         warnings = list(unified["warnings"])
         if summary.empty_directory_count:
             warnings.append(
-                f"包含 {summary.empty_directory_count} 个空目录，将在百度网盘按原层级创建保留"
+                f"包含 {summary.empty_directory_count} 个空目录，将在 {platform_label} 按原层级创建保留"
+                if platform == "gdrive"
+                else f"包含 {summary.empty_directory_count} 个空目录，将在百度网盘按原层级创建保留"
             )
         if summary.zero_byte_count:
             warnings.append(f"包含 {summary.zero_byte_count} 个 0 字节文件，将按空文件协议创建")
@@ -468,9 +498,13 @@ class BaiduUploadDrafts:
             expires_at=unified["expires_at"],
             asset_root=str(asset_root),
             remote_directory=remote_dir,
+            remote_directory_id=clean_remote_dir_id,
             account_id=account["id"],
             summary=summary,
             files=preview_files,
             directories=preview_dirs,
             warnings=warnings,
         )
+
+
+CloudUploadDrafts = BaiduUploadDrafts

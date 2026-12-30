@@ -22,6 +22,8 @@ _FLOAT_FIELDS = (
     "execution_timeout",
     "baidu_inspect_timeout",
     "baidu_query_timeout",
+    "gdrive_inspect_timeout",
+    "gdrive_query_timeout",
     "poll_seconds",
 )
 _CONFIG_FILE_KEYS = frozenset(
@@ -35,6 +37,7 @@ _CONFIG_FILE_KEYS = frozenset(
         "dashboard_dir",
         "bilibili_config",
         "baidu_config",
+        "gdrive_config",
     }
 )
 
@@ -68,12 +71,15 @@ class Config:
     execution_timeout: float = 300
     baidu_inspect_timeout: float = 45
     baidu_query_timeout: float = 60
+    gdrive_inspect_timeout: float = 45
+    gdrive_query_timeout: float = 60
     poll_seconds: float = 0.25
     busy_timeout_ms: int = 5000
     max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES
     requests_dir: Path | None = None
     bilibili: object | None = None
     baidu: object | None = None
+    gdrive: object | None = None
     dashboard_dir: Path | None = None
     isolation: EngineIsolation | None = None
 
@@ -123,6 +129,12 @@ class Config:
             if not isinstance(self.baidu, BaiduEngineConfig):
                 raise Problem("configuration", "百度网盘部署配置类型无效")
             register_isolated("百度网盘引擎私有状态目录", self.baidu.state_root)
+        if self.gdrive is not None:
+            from upload_platform.adapters.gdrive.config import GDriveEngineConfig
+
+            if not isinstance(self.gdrive, GDriveEngineConfig):
+                raise Problem("configuration", "Google Drive 部署配置类型无效")
+            register_isolated("Google Drive 引擎私有状态目录", self.gdrive.state_root)
         if self.requests_dir is not None:
             if not isinstance(self.requests_dir, Path) or not self.requests_dir.is_absolute():
                 raise Problem("configuration", "请求日志目录必须是明确的本机绝对路径")
@@ -156,6 +168,8 @@ class Config:
                 self.execution_timeout,
                 self.baidu_inspect_timeout,
                 self.baidu_query_timeout,
+                self.gdrive_inspect_timeout,
+                self.gdrive_query_timeout,
                 self.poll_seconds,
             )
             <= 0
@@ -182,6 +196,7 @@ class Config:
         *,
         bilibili_config: Path | str | None = None,
         baidu_config: Path | str | None = None,
+        gdrive_config: Path | str | None = None,
     ) -> dict:
         payload = {
             "data_dir": str(self.data_dir),
@@ -193,6 +208,8 @@ class Config:
             "execution_timeout": self.execution_timeout,
             "baidu_inspect_timeout": self.baidu_inspect_timeout,
             "baidu_query_timeout": self.baidu_query_timeout,
+            "gdrive_inspect_timeout": self.gdrive_inspect_timeout,
+            "gdrive_query_timeout": self.gdrive_query_timeout,
             "poll_seconds": self.poll_seconds,
             "busy_timeout_ms": self.busy_timeout_ms,
             "max_manifest_bytes": self.max_manifest_bytes,
@@ -205,6 +222,8 @@ class Config:
             payload["bilibili_config"] = str(bilibili_config)
         if baidu_config is not None:
             payload["baidu_config"] = str(baidu_config)
+        if gdrive_config is not None:
+            payload["gdrive_config"] = str(gdrive_config)
         return payload
 
     @classmethod
@@ -255,4 +274,9 @@ class Config:
 
             baidu_path = _require_abs_path(raw["baidu_config"], "baidu_config")
             values["baidu"] = BaiduEngineConfig.load(baidu_path)
+        if raw.get("gdrive_config") is not None:
+            from upload_platform.adapters.gdrive.config import GDriveEngineConfig
+
+            gdrive_path = _require_abs_path(raw["gdrive_config"], "gdrive_config")
+            values["gdrive"] = GDriveEngineConfig.load(gdrive_path)
         return cls(**values)

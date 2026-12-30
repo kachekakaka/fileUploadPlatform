@@ -58,11 +58,11 @@ READ = re.compile(
     rf"|schedule-runs/{IDENTIFIER}|account-login-sessions(?:/{IDENTIFIER}(?:/qr)?)?)"
 )
 WRITE = re.compile(
-    rf"{PREFIX}/(?:dashboard/(?:pick-directory|pick-files|baidu-drafts/preview|works(?:/preview)?)"
+    rf"{PREFIX}/(?:dashboard/(?:pick-directory|pick-files|(?:baidu-drafts|cloud-drafts)/preview|works(?:/preview)?)"
     rf"|account-login-sessions(?:/{IDENTIFIER}/(?:cancel|resume))?"
     rf"|accounts/{IDENTIFIER}(?:/preferences)?|batches/{IDENTIFIER}/cancel"
-    rf"|directory-operations/{IDENTIFIER}/(?:cancel|resubmit|resolve|query)"
-    rf"|tasks/{IDENTIFIER}/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify))"
+    rf"|directory-operations/{IDENTIFIER}(?:/(?:cancel|resubmit|resolve|query))"
+    rf"|tasks/{IDENTIFIER}(?:/(?:cancel|resubmit|query|resolve|collection/(?:retry|verify)))"
     rf"|schedules(?:/{IDENTIFIER})?)"
 )
 
@@ -93,7 +93,14 @@ def management_view(request, data):
             return {
                 key: redact(item)
                 for key, item in value.items()
-                if key not in {"credential_reference", "old_credential_reference", "state_root"}
+                if key
+                not in {
+                    "credential_reference",
+                    "old_credential_reference",
+                    "state_root",
+                    "oauth_client_file",
+                    "proxy_url",
+                }
             }
         if isinstance(value, list):
             return [redact(item) for item in value]
@@ -200,11 +207,16 @@ def attach_web(app, config, dashboard, submissions):
         return {"files": preserved}
 
     @app.post(
+        PREFIX + "/dashboard/cloud-drafts/preview",
+        response_model=DraftPreviewResponse,
+        include_in_schema=False,
+    )
+    @app.post(
         PREFIX + "/dashboard/baidu-drafts/preview",
         response_model=DraftPreviewResponse,
         include_in_schema=False,
     )
-    def preview_baidu_draft(body: DraftBuildRequest, request: Request, progress: bool = False):
+    def preview_cloud_draft(body: DraftBuildRequest, request: Request, progress: bool = False):
         if not request.state.dashboard:
             raise Problem("forbidden_source", "草稿预览入口只接收面板请求", 403)
         if progress:

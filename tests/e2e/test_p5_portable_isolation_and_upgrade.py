@@ -907,8 +907,8 @@ def test_portable_offline_validation_active_ops_companion_safety_and_os_exit_loc
     with pytest.raises(Problem) as bkp_exc:
         rollback_v5_upgrade(Config(missing_bkp_dir / "core"))
     assert bkp_exc.value.code == "rollback_unavailable"
-    # 数据库未被替换，仍保持完好的 v7
-    assert inspect_database(missing_bkp_dir / "core" / "core.sqlite3")["status"] == "v7_current"
+    # 数据库未被替换，仍保持完好的 v8
+    assert inspect_database(missing_bkp_dir / "core" / "core.sqlite3")["status"] == "v8_current"
 
     # 7. 真实子进程 os._exit(77) 在 db_upgraded 后强行中止：OS 内核立即释放 migration.lock，后续 upgrade 幂等收尾成功！
     crash_dir = tmp_path / "real-os-exit-crash"
@@ -1827,7 +1827,7 @@ def test_p5_v6_real_copy_drill_upgrade_start_verify_stop_rollback(tmp_path):
             expected=dep,
         )
         assert up["status"] == "upgraded" and up["deployment_id"] == dep
-        assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v7_current"
+        assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v8_current"
 
         # 确认 state_root 已刷新到演练目录且保留 allow_hide_in_space
         drill_bili_cfg = json.loads((drill_dir / "engine.json").read_text(encoding="utf-8"))

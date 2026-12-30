@@ -271,8 +271,11 @@ def create_app(config=None, database=None, service=None):
             }
 
     def client_maintenance(operation_id):
-        if accounts.get(operation_id)["execution"].get("login_session"):
-            raise Problem("login_server_owned", "界面扫码由服务托管，请使用会话入口", 409)
+        op = accounts.get(operation_id)
+        if op["execution"].get("login_session") or op.get("platform") in ("baidu", "gdrive"):
+            raise Problem(
+                "login_server_owned", "界面扫码与网盘账号维护由服务托管，请使用会话入口", 409
+            )
 
     @app.get(prefix + "/system/capabilities", response_model=SystemCapabilities)
     def system_capabilities():
@@ -327,13 +330,29 @@ def create_app(config=None, database=None, service=None):
     def account_remote_directories(
         account_id: str,
         dir: str = Query("/"),
+        parent_id: str | None = Query(None),
         page: int = Query(1, ge=1),
         page_size: int = Query(200, ge=1, le=1000),
+        page_token: str | None = Query(None),
     ):
-        from upload_platform.adapters.baidu.runtime import list_remote_dir
-
         with database.read() as conn:
             account = db.get(conn, db.accounts, account_id)
+        if account["platform"] == "gdrive":
+            from upload_platform.adapters.gdrive.runtime import (
+                list_remote_dir as list_gdrive_dir,
+            )
+
+            return list_gdrive_dir(
+                config,
+                account,
+                dir,
+                parent_id=parent_id,
+                page_size=page_size,
+                page_token=page_token,
+                database=database,
+            )
+        from upload_platform.adapters.baidu.runtime import list_remote_dir
+
         return list_remote_dir(
             config, account, dir, page=page, page_size=page_size, database=database
         )
@@ -402,7 +421,7 @@ def create_app(config=None, database=None, service=None):
         cursor: str | None = None,
         work_id: str | None = None,
         status: str | None = None,
-        platform: Literal["bilibili", "baidu", "fake"] | None = None,
+        platform: Literal["bilibili", "baidu", "gdrive", "fake"] | None = None,
         account_id: str | None = None,
         since: str | None = None,
         until: str | None = None,

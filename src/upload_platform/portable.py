@@ -32,6 +32,7 @@ from upload_platform.infrastructure.files import lexical_root
 from upload_platform.infrastructure.migration import (
     V5_SCHEMA_VERSION,
     V6_SCHEMA_VERSION,
+    V7_SCHEMA_VERSION,
     inspect_database,
     is_relocated_portable_state_root,
     read_migration_state,
@@ -44,6 +45,7 @@ ADDRESS = "http://127.0.0.1:8765"
 ROLES = ("server", "worker")
 ENGINE = "bilibili-upload-engine.exe"
 BAIDU_ENGINE = "baidu-upload-engine.exe"
+GDRIVE_ENGINE = "gdrive-upload-engine.exe"
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 WINDOWS_RESERVED_NAMES = frozenset(
@@ -408,6 +410,39 @@ def baidu_engine_capabilities(directory, build_id):
         _raise_engine_check_problem("百度网盘", directory, exc)
 
 
+def gdrive_engine_capabilities(directory, build_id):
+    if not BUILD_ID.fullmatch(build_id) or build_id.lower().endswith("-fixture"):
+        fail("便携版需要正式 Google Drive 引擎构建号")
+    try:
+        actual = load_json(directory / "capabilities.json")
+        login_interaction = actual.get("login_interaction") if isinstance(actual, dict) else None
+        if (
+            not isinstance(actual, dict)
+            or actual.get("engine_build_id") != build_id
+            or type(actual.get("protocol_version")) is not int
+            or actual["protocol_version"] != 1
+            or actual.get("fixture_mode") is not False
+            or actual.get("supervised_exec") is not True
+            or type(actual.get("chunk_concurrency")) is not int
+            or actual["chunk_concurrency"] != 1
+            or actual.get("implemented_conflict_fail") is not True
+            or actual.get("implemented_zero_byte") is not True
+            or actual.get("implemented_empty_dir") is not True
+            or not isinstance(actual.get("auth_routes"), list)
+            or "oauth_pkce" not in actual["auth_routes"]
+            or not isinstance(login_interaction, dict)
+            or type(login_interaction.get("version")) is not int
+            or login_interaction["version"] != 1
+            or not isinstance(login_interaction.get("modes"), list)
+            or "browser_oauth" not in login_interaction["modes"]
+            or login_interaction.get("challenge_kind") != "oauth_url"
+        ):
+            raise ValueError("Incompatible gdrive capability output")
+        return _check_image(directory / GDRIVE_ENGINE, actual)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        _raise_engine_check_problem("Google Drive ", directory, exc)
+
+
 @contextmanager
 def exclusive(path, *, wait=False):
     import msvcrt
@@ -523,6 +558,7 @@ class Portable:
         stable_directory(data / "core", exists=False)
         stable_directory(data / "bilibili-private", exists=False)
         stable_directory(data / "baidu-private", exists=False)
+        stable_directory(data / "gdrive-private", exists=False)
         stable_directory(data / "logs", exists=False)
         return data
 
@@ -546,13 +582,21 @@ class Portable:
                 or baidu_build_id.endswith(".")
             ):
                 raise ValueError("Invalid baidu_engine_build_id")
-            if bili_build_id is None and baidu_build_id is None:
-                raise ValueError("No engines declared")
-            if (
-                bili_build_id is not None
-                and baidu_build_id is not None
-                and bili_build_id.lower() == baidu_build_id.lower()
+            gdrive_build_id = manifest.get("gdrive_engine_build_id")
+            if gdrive_build_id is not None and (
+                not isinstance(gdrive_build_id, str)
+                or not BUILD_ID.fullmatch(gdrive_build_id)
+                or gdrive_build_id.endswith(".")
             ):
+                raise ValueError("Invalid gdrive_engine_build_id")
+            present_ids = [
+                bid.lower()
+                for bid in (bili_build_id, baidu_build_id, gdrive_build_id)
+                if bid is not None
+            ]
+            if not present_ids:
+                raise ValueError("No engines declared")
+            if len(present_ids) != len(set(present_ids)):
                 raise ValueError("Duplicate engine build IDs")
             max_manifest_bytes = None
             if "max_manifest_bytes" in manifest:
@@ -565,18 +609,26 @@ class Portable:
                 declared_start_timeout = raw_timeout
         except (OSError, ValueError, KeyError, Problem) as exc:
             raise Problem("portable_release", "便携包版本清单缺失或损坏，请完整解压") from exc
-        bilibili = None
-        if bili_build_id is not None:
-            engine = self.bundle / "engines" / bili_build_id
-            bilibili = (bili_build_id, engine)
-        baidu = None
-        if baidu_build_id is not None:
-            engine = self.bundle / "engines" / baidu_build_id
-            baidu = (baidu_build_id, engine)
+        bilibili = (
+            (bili_build_id, self.bundle / "engines" / bili_build_id)
+            if bili_build_id is not None
+            else None
+        )
+        baidu = (
+            (baidu_build_id, self.bundle / "engines" / baidu_build_id)
+            if baidu_build_id is not None
+            else None
+        )
+        gdrive = (
+            (gdrive_build_id, self.bundle / "engines" / gdrive_build_id)
+            if gdrive_build_id is not None
+            else None
+        )
         return {
             "release": release,
             "bilibili": bilibili,
             "baidu": baidu,
+            "gdrive": gdrive,
             "max_manifest_bytes": max_manifest_bytes,
             "control_start_timeout_sec": declared_start_timeout,
         }
@@ -584,12 +636,16 @@ class Portable:
     @staticmethod
     def check_engine(info, platform):
         build, directory = info[platform]
-        check = engine_capabilities if platform == "bilibili" else baidu_engine_capabilities
+        check = {
+            "bilibili": engine_capabilities,
+            "baidu": baidu_engine_capabilities,
+            "gdrive": gdrive_engine_capabilities,
+        }[platform]
         check(directory, build)
 
     def bundle_engines(self):
         info = self.bundle_declarations()
-        for platform in ("bilibili", "baidu"):
+        for platform in ("bilibili", "baidu", "gdrive"):
             if info[platform]:
                 self.check_engine(info, platform)
         return info
@@ -637,7 +693,7 @@ class Portable:
             bili_root, prev = self._preserved_engine_state_root(
                 bili_cfg_path,
                 data / "bilibili-private",
-                [core_dir, data / "baidu-private"],
+                [core_dir, data / "baidu-private", data / "gdrive-private"],
             )
             payload = {
                 "executable": str(bili_dir / ENGINE),
@@ -660,7 +716,7 @@ class Portable:
             baidu_root, _ = self._preserved_engine_state_root(
                 baidu_cfg_path,
                 data / "baidu-private",
-                [core_dir, data / "bilibili-private"],
+                [core_dir, data / "bilibili-private", data / "gdrive-private"],
             )
             save_json(
                 baidu_cfg_path,
@@ -672,6 +728,33 @@ class Portable:
                 },
             )
             BaiduEngineConfig.load(baidu_cfg_path)
+        if bundle_info.get("gdrive") is not None:
+            from upload_platform.adapters.gdrive.config import GDriveEngineConfig
+
+            gdrive_id, gdrive_dir = bundle_info["gdrive"]
+            gdrive_cfg_path = data / "gdrive-engine.json"
+            gdrive_root, prev_gd = self._preserved_engine_state_root(
+                gdrive_cfg_path,
+                data / "gdrive-private",
+                [core_dir, data / "bilibili-private", data / "baidu-private"],
+            )
+            prev_oauth = prev_gd.get("oauth_client_file")
+            oauth_path = (
+                prev_oauth
+                if isinstance(prev_oauth, str) and prev_oauth.strip()
+                else str(gdrive_root / "oauth_client.json")
+            )
+            gd_payload = {
+                "executable": str(gdrive_dir / GDRIVE_ENGINE),
+                "build_id": gdrive_id,
+                "capabilities_file": str(gdrive_dir / "capabilities.json"),
+                "state_root": str(gdrive_root),
+                "oauth_client_file": oauth_path,
+            }
+            if isinstance(prev_gd.get("proxy_url"), str) and prev_gd["proxy_url"].strip():
+                gd_payload["proxy_url"] = prev_gd["proxy_url"].strip()
+            save_json(gdrive_cfg_path, gd_payload)
+            GDriveEngineConfig.load(gdrive_cfg_path)
 
     @staticmethod
     def _runtime_config_path(data: Path) -> Path:
@@ -687,6 +770,8 @@ class Portable:
             payload["bilibili_config"] = str(data / "engine.json")
         if bundle_info["baidu"] is not None:
             payload["baidu_config"] = str(data / "baidu-engine.json")
+        if bundle_info.get("gdrive") is not None:
+            payload["gdrive_config"] = str(data / "gdrive-engine.json")
         if bundle_info["max_manifest_bytes"] is not None:
             payload["max_manifest_bytes"] = bundle_info["max_manifest_bytes"]
         cfg_path = self._runtime_config_path(data)
@@ -808,7 +893,7 @@ class Portable:
 
     @staticmethod
     def _builds(info):
-        return {p: info[p][0] for p in ("bilibili", "baidu") if info[p]}
+        return {p: info[p][0] for p in ("bilibili", "baidu", "gdrive") if info.get(p)}
 
     def _isolation(self, info, instance, worker_present=None):
         return EngineIsolation(
@@ -823,15 +908,21 @@ class Portable:
         for name, label, required in (
             ("bilibili", "B 站", ("multipart", "self_only")),
             ("baidu", "百度网盘", ("file_set", "empty_dir", "zero_byte", "conflict_fail")),
+            ("gdrive", " Google Drive ", ("file_set", "empty_dir", "zero_byte", "conflict_fail")),
         ):
-            if not info[name]:
+            if not info.get(name):
                 continue
             entry = platforms.get(name) or {}
             capabilities = entry.get("capabilities", {})
             waiting = isolation is not None and isolation.reason(name) == "engine_unavailable"
-            enabled = not waiting
+            oauth_blocked = (
+                name == "gdrive"
+                and not waiting
+                and entry.get("reason") in ("oauth_client_not_configured", "oauth_client_invalid")
+            )
+            enabled = not waiting and not oauth_blocked
             remote = ("login", "remote_query")
-            if name == "baidu":
+            if name in ("baidu", "gdrive"):
                 remote += ("remote_directory_browse",)
             if (
                 not entry.get("configured")
@@ -884,7 +975,7 @@ class Portable:
                 if record and (
                     Path(record["bundle"]) != self.bundle
                     or record.get("release") != release
-                    or record.get("engine_builds", None if len(builds) == 2 else builds) != builds
+                    or record.get("engine_builds", None if len(builds) >= 2 else builds) != builds
                 ):
                     owner_conflict(
                         "后台来自其他解压目录或旧版本，请先用原工作区绑定正常退出", record
@@ -894,7 +985,7 @@ class Portable:
             if server is None:
                 check_port(self.api_port)
             isolation = None
-            if len(builds) == 2:
+            if len(builds) >= 2:
                 survivor = server or worker_record
                 instance = survivor.get("engine_instance") if survivor else uuid4().hex
                 if not isinstance(instance, str) or not re.fullmatch(r"[a-f0-9]{32}", instance):
@@ -908,7 +999,7 @@ class Portable:
                     isolation.probe(platform, startup=True)
                 else:
                     self.check_engine(bundle_info, platform)
-            if isolation and len(isolation.paused()) >= (2 if worker else 1):
+            if isolation and len(isolation.paused()) >= (len(builds) if worker else 1):
                 raise Problem("portable_engine", isolation.warning())
             if deployment is None:
                 staged = data / INITIAL_CORE
@@ -990,7 +1081,7 @@ class Portable:
                         )
 
                     self.wait(worker_ready, worker_process, "Worker 心跳")
-                    if isolation and len(isolation.paused()) == 2:
+                    if isolation and len(isolation.paused()) >= len(builds):
                         raise Problem("portable_engine", isolation.warning())
             except Exception:
                 if owned and activity_count(db_file) == before:
@@ -1158,6 +1249,11 @@ def existing_deployment(file):
                     "portable_database",
                     f"检测到旧版（格式 v6）数据库，请先执行 upgrade 一步升级后再启动\n{file}",
                 )
+            if row is not None and row[0] == V7_SCHEMA_VERSION and is_deployment_id(row[1]):
+                raise Problem(
+                    "portable_database",
+                    f"检测到旧版（格式 v7）数据库，请先执行 upgrade 一步升级后再启动\n{file}",
+                )
             if row is None or row[0] != SCHEMA_VERSION or not is_deployment_id(row[1]):
                 raise ValueError("Unsupported database")
             return row[1]
@@ -1187,7 +1283,9 @@ def process_env():
     return {
         key: value
         for key, value in os.environ.items()
-        if not key.upper().startswith(("UPLOAD_PLATFORM_", "BUE_", "BDU_", "BAIDU_", "PYTHON"))
+        if not key.upper().startswith(
+            ("UPLOAD_PLATFORM_", "BUE_", "BDU_", "BAIDU_", "GDU_", "GDRIVE_", "PYTHON")
+        )
     }
 
 
@@ -1223,11 +1321,18 @@ def serve(portable, role, deployment, token, *, config_path, engine_instance=Non
         }
         instance = engine_instance
         if instance:
-            for platform, image in (("bilibili", ENGINE), ("baidu", BAIDU_ENGINE)):
+            for platform, image in (
+                ("bilibili", ENGINE),
+                ("baidu", BAIDU_ENGINE),
+                ("gdrive", GDRIVE_ENGINE),
+            ):
+                if not info.get(platform):
+                    continue
                 engine = getattr(config, platform)
                 build, directory = info[platform]
                 if (
-                    engine.build_id != build
+                    engine is None
+                    or engine.build_id != build
                     or engine.executable != directory / image
                     or engine.capabilities_file != directory / "capabilities.json"
                 ):
@@ -1366,6 +1471,8 @@ def main():
     parser.add_argument("--build-id")
     parser.add_argument("--inspect-baidu-engine", type=Path)
     parser.add_argument("--baidu-build-id")
+    parser.add_argument("--inspect-gdrive-engine", type=Path)
+    parser.add_argument("--gdrive-build-id")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--home", type=Path)
     parser.add_argument("--role", choices=ROLES)
@@ -1383,6 +1490,14 @@ def main():
                 json.dumps(
                     baidu_engine_capabilities(
                         args.inspect_baidu_engine.resolve(), args.baidu_build_id
+                    )
+                )
+            )
+        elif args.inspect_gdrive_engine is not None and args.gdrive_build_id:
+            print(
+                json.dumps(
+                    gdrive_engine_capabilities(
+                        args.inspect_gdrive_engine.resolve(), args.gdrive_build_id
                     )
                 )
             )

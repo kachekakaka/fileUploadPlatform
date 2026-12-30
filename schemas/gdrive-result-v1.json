@@ -1,0 +1,274 @@
+{
+  "$defs": {
+    "GDriveEngineError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "default": "",
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "title": "GDriveEngineError",
+      "type": "object"
+    },
+    "GDriveIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": {
+          "const": 1,
+          "title": "Protocol Version",
+          "type": "integer"
+        },
+        "platform": {
+          "const": "gdrive",
+          "title": "Platform",
+          "type": "string"
+        },
+        "owner_kind": {
+          "enum": [
+            "task",
+            "directory_operation"
+          ],
+          "title": "Owner Kind",
+          "type": "string"
+        },
+        "owner_id": {
+          "title": "Owner Id",
+          "type": "string"
+        },
+        "attempt_id": {
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "execution_id": {
+          "title": "Execution Id",
+          "type": "string"
+        },
+        "generation": {
+          "minimum": 1,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "operation_id": {
+          "title": "Operation Id",
+          "type": "string"
+        },
+        "expected_uid": {
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "title": "Expected Uid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "platform",
+        "owner_kind",
+        "owner_id",
+        "attempt_id",
+        "execution_id",
+        "generation",
+        "operation_id",
+        "expected_uid"
+      ],
+      "title": "GDriveIdentity",
+      "type": "object"
+    },
+    "GDriveMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/GDriveIdentity"
+        },
+        "engine_build_id": {
+          "title": "Engine Build Id",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "hello",
+            "progress",
+            "result"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "enum": [
+                "accepted",
+                "permitted",
+                "uploading_chunks",
+                "create_intent",
+                "mkdir_intent",
+                "finished"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Phase"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At"
+        },
+        "details": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Details"
+        },
+        "result_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Path"
+        }
+      },
+      "required": [
+        "identity",
+        "engine_build_id",
+        "type",
+        "sequence"
+      ],
+      "title": "GDriveMessage",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "identity": {
+      "$ref": "#/$defs/GDriveIdentity"
+    },
+    "engine_build_id": {
+      "title": "Engine Build Id",
+      "type": "string"
+    },
+    "type": {
+      "const": "result",
+      "title": "Type",
+      "type": "string"
+    },
+    "sequence": {
+      "minimum": 2,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "verified_uid": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Verified Uid"
+    },
+    "outcome": {
+      "enum": [
+        "succeeded",
+        "retryable",
+        "permanent",
+        "cancelled",
+        "uncertain"
+      ],
+      "title": "Outcome",
+      "type": "string"
+    },
+    "submission_state": {
+      "enum": [
+        "not_started",
+        "not_submitted",
+        "accepted",
+        "unknown"
+      ],
+      "title": "Submission State",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GDriveEngineError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "receipt": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Receipt"
+    },
+    "history": {
+      "items": {
+        "$ref": "#/$defs/GDriveMessage"
+      },
+      "maxItems": 10000,
+      "minItems": 1,
+      "title": "History",
+      "type": "array"
+    }
+  },
+  "required": [
+    "identity",
+    "engine_build_id",
+    "type",
+    "sequence",
+    "outcome",
+    "submission_state",
+    "history"
+  ],
+  "title": "GDriveResult",
+  "type": "object"
+}

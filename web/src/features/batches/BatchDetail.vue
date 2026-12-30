@@ -36,6 +36,7 @@ const resolvingDirId = ref<string | null>(null)
 const resolveConclusion = ref<'succeeded' | 'failed' | 'uncertain'>('succeeded')
 const resolveReason = ref('')
 const resolveEvidence = ref('')
+const resolveRemoteFsId = ref('')
 const statusFilter = ref<StatusFilter>('all')
 const dirPage = ref(1)
 const taskPage = ref(1)
@@ -246,6 +247,9 @@ function openDirResolve(op: DirectoryOperation) {
   resolveConclusion.value = 'succeeded'
   resolveReason.value = ''
   resolveEvidence.value = ''
+  const obsId = op.last_observation?.remote_fs_id
+  resolveRemoteFsId.value =
+    op.remote_fs_id ?? (typeof obsId === 'string' || typeof obsId === 'number' ? String(obsId) : '')
 }
 
 async function dirAction(op: DirectoryOperation, kind: 'cancel' | 'query' | 'resubmit') {
@@ -297,7 +301,8 @@ async function submitDirResolve(op: DirectoryOperation) {
   actionError.value = ''
   actionNotice.value = ''
   createdTarget.value = null
-  const body = {
+  const trimmedFsId = resolveRemoteFsId.value.trim()
+  const body: Record<string, unknown> = {
     expected_version: op.version,
     conclusion: resolveConclusion.value,
     reason: resolveReason.value.trim(),
@@ -305,6 +310,9 @@ async function submitDirResolve(op: DirectoryOperation) {
       .split('\n')
       .map(line => line.trim())
       .filter(Boolean),
+  }
+  if (resolveConclusion.value === 'succeeded' && trimmedFsId) {
+    body.remote_fs_id = trimmedFsId
   }
   const sig = `dir:resolve:${op.id}:${JSON.stringify(body)}`
   try {
@@ -319,6 +327,7 @@ async function submitDirResolve(op: DirectoryOperation) {
     resolvingDirId.value = null
     resolveReason.value = ''
     resolveEvidence.value = ''
+    resolveRemoteFsId.value = ''
     actionNotice.value = `已记录目录 ${op.remote_path} 的人工核验结论。`
     await load()
   } catch (failure) {
@@ -526,6 +535,13 @@ onUnmounted(() => {
                         <option value="failed">确认失败（failed）</option>
                         <option value="uncertain">维持待核验（uncertain）</option>
                       </select>
+                    </label>
+                    <label v-if="resolveConclusion === 'succeeded'" class="field">
+                      远端目录 ID（Google Drive 必填 folder_id）
+                      <input
+                        v-model="resolveRemoteFsId"
+                        placeholder="如 Google Drive 文件夹 ID（百度网盘可留空）"
+                      />
                     </label>
                     <label class="field">核验说明<input v-model="resolveReason" required /></label>
                     <label class="field">

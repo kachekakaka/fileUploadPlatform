@@ -631,18 +631,27 @@ class ExecutionStore:
                 .where(target.attempt_table.c.id == original["id"])
                 .values(execution=execution, phase="process_recorded")
             )
-        if execution.get("adapter") == "baidu":
+        if execution.get("adapter") in ("baidu", "gdrive"):
             from upload_platform.execution.job_observer import retain_job
 
             retain_job(self.database, original["id"])
 
-    def _baidu_accepted(self, target: _OwnerTarget, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
+    @staticmethod
+    def _verify_cloud_message_identity(message, owner_kind: str, attempt: dict, operation_id: str):
+        if attempt["execution"].get("adapter") == "gdrive":
+            from upload_platform.adapters.gdrive.protocol import verify_identity
 
+            verify_identity(message, owner_kind, attempt, operation_id)
+        else:
+            from upload_platform.adapters.baidu.protocol import verify_identity
+
+            verify_identity(message, owner_kind, attempt, operation_id)
+
+    def _baidu_accepted(self, target: _OwnerTarget, original, message):
         with self.database.transaction() as conn:
             owner, attempt = self._owned(target, conn, original)
             operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, target.owner_kind, attempt, operation_id)
+            self._verify_cloud_message_identity(message, target.owner_kind, attempt, operation_id)
             if (
                 message.type != "progress"
                 or message.phase != "accepted"
@@ -708,12 +717,10 @@ class ExecutionStore:
             return True
 
     def _baidu_event(self, target: _OwnerTarget, original, message):
-        from upload_platform.adapters.baidu.protocol import verify_identity
-
         with self.database.transaction() as conn:
             owner, attempt = self._owned(target, conn, original)
             operation_id = attempt["execution"]["operation_id"]
-            verify_identity(message, target.owner_kind, attempt, operation_id)
+            self._verify_cloud_message_identity(message, target.owner_kind, attempt, operation_id)
             if message.type != "progress" or message.phase == "accepted":
                 raise Problem("host_phase", target.event_type_error, 409)
             if attempt["permission_at"] is None and message.phase != "finished":
@@ -962,14 +969,17 @@ class ExecutionStore:
         table = db.directory_attempts if directory else db.attempts
         with self.database.transaction() as conn:
             owner, attempt = owned(conn, original, recovery)
-            if not attempt["exit_confirmed"] or attempt["execution"].get("adapter") != "baidu":
-                raise Problem("exit_unconfirmed", "尚无百度执行树退出证明", 409)
+            if not attempt["exit_confirmed"] or attempt["execution"].get("adapter") not in (
+                "baidu",
+                "gdrive",
+            ):
+                raise Problem("exit_unconfirmed", "尚无网盘执行树退出证明", 409)
             if owner["status"] != "RECOVERY_PENDING":
                 change_state(conn, owner, "RECOVERY_PENDING", self.clock())
             values = {}
             if attempt["error"] != reason:
                 values["error"] = reason
-            if reason == "baidu_inspect_timeout":
+            if reason in ("baidu_inspect_timeout", "gdrive_inspect_timeout"):
                 count = attempt["execution"].get("inspect_timeout_count", 0)
                 if type(count) is not int or count < 0:
                     count = 0
@@ -981,11 +991,12 @@ class ExecutionStore:
                 conn.execute(update(table).where(table.c.id == attempt["id"]).values(**values))
 
     def _inspection_paused(self, attempt):
+        adapter = attempt["execution"].get("adapter")
         return (
-            attempt["error"] == "baidu_inspect_pending"
+            attempt["error"] in ("baidu_inspect_pending", "gdrive_inspect_pending")
             and attempt["exit_confirmed"]
-            and attempt["execution"].get("adapter") == "baidu"
-            and self.config.engine_reason("baidu") == "engine_unavailable"
+            and adapter in ("baidu", "gdrive")
+            and self.config.engine_reason(adapter) == "engine_unavailable"
         )
 
     def recovery_claim(self, *, prechecked=False):
@@ -1046,7 +1057,7 @@ class ExecutionStore:
 
     def _delay_stalled_recovery(self, conn, table, attempt, reason):
         if (
-            attempt["execution"].get("adapter") == "baidu"
+            attempt["execution"].get("adapter") in ("baidu", "gdrive")
             and reason == attempt["error"]
             and not attempt["exit_confirmed"]
         ):
@@ -1096,6 +1107,7 @@ class ExecutionStore:
         error=None,
         error_details=None,
         recovery=False,
+        probe_retryable_verified=False,
     ):
         if not proof:
             raise Problem("exit_unconfirmed", "没有执行树退出证据，不能释放名额", 409)
@@ -1108,8 +1120,10 @@ class ExecutionStore:
             get_platform(platform)
             bilibili = platform == "bilibili"
             baidu = platform == "baidu"
+            gdrive = platform == "gdrive"
+            cloud = baidu or gdrive
             fake = platform == "fake"
-            if not (bilibili or baidu or fake):
+            if not (bilibili or cloud or fake):
                 raise Problem("unsupported_platform", f"不支持平台 {platform} 的执行收尾", 409)
             authorized = attempt["handed_off_at"] if bilibili else attempt["permission_at"]
             evidence = {}
@@ -1134,8 +1148,15 @@ class ExecutionStore:
                     or (result is None and outcome in ("retryable", "permanent", "succeeded"))
                 ):
                     raise Problem("unsafe_outcome", "已交接执行缺少安全收尾证据", 409)
-            elif baidu:
-                from upload_platform.adapters.baidu.runtime import _has_uncleared_finalize_intent
+            elif cloud:
+                if gdrive:
+                    from upload_platform.adapters.gdrive.runtime import (
+                        _has_uncleared_finalize_intent,
+                    )
+                else:
+                    from upload_platform.adapters.baidu.runtime import (
+                        _has_uncleared_finalize_intent,
+                    )
 
                 if proof == "create_process_rejected":
                     self._validate_create_process_rejected(
@@ -1151,18 +1172,26 @@ class ExecutionStore:
                     if task["cancel_requested_at"] is not None:
                         outcome = "cancelled"
                 elif attempt["execution"] and not attempt["exit_confirmed"]:
-                    raise Problem("exit_unconfirmed", "必须独立确认百度引擎进程树退出", 409)
+                    raise Problem("exit_unconfirmed", "必须独立确认网盘引擎进程树退出", 409)
                 if authorized is not None and result is None:
                     if outcome == "permanent":
                         raise Problem(
-                            "unsafe_outcome", "已获许可的百度执行缺少永久失败结果证据", 409
+                            "unsafe_outcome", "已获许可的网盘执行缺少永久失败结果证据", 409
                         )
-                    if outcome in ("cancelled", "retryable") and _has_uncleared_finalize_intent(
-                        attempt
+                    allow_308_retry = (
+                        gdrive
+                        and outcome == "retryable"
+                        and probe_retryable_verified
+                        and task["cancel_requested_at"] is None
+                    )
+                    if (
+                        outcome in ("cancelled", "retryable")
+                        and not allow_308_retry
+                        and _has_uncleared_finalize_intent(attempt)
                     ):
                         raise Problem(
                             "unsafe_outcome",
-                            "百度执行已观测到未决成品意图，缺少结果前禁止取消或重试",
+                            "网盘执行已观测到未决成品意图，缺少结果前禁止取消或重试",
                             409,
                         )
             if result is not None:
@@ -1170,14 +1199,17 @@ class ExecutionStore:
                     from upload_platform.adapters.bilibili.protocol import verify_result
 
                     parsed = verify_result(result, attempt)
-                elif baidu:
-                    from upload_platform.adapters.baidu.protocol import verify_result
+                elif cloud:
+                    if gdrive:
+                        from upload_platform.adapters.gdrive.protocol import verify_result
+                    else:
+                        from upload_platform.adapters.baidu.protocol import verify_result
 
                     op_id = attempt["execution"].get("operation_id")
                     if not op_id:
                         raise Problem(
                             "platform_execution_not_implemented",
-                            "百度执行记录缺少 operation_id，拒绝伪造结果",
+                            "网盘执行记录缺少 operation_id，拒绝伪造结果",
                             409,
                         )
                     parsed = verify_result(result, "task", attempt, op_id)
@@ -1192,7 +1224,7 @@ class ExecutionStore:
                     raise Problem("unsupported_platform", f"不支持平台 {platform} 的结果校验", 409)
                 if parsed.outcome != outcome:
                     raise Problem("invalid_result", "结果不能被改写为其他结论", 409)
-            if (bilibili or baidu) and (
+            if (bilibili or cloud) and (
                 (result and (result.get("error") or {}).get("code") == "CREDENTIAL_INVALID")
                 or error == "CREDENTIAL_INVALID"
             ):
@@ -1204,13 +1236,20 @@ class ExecutionStore:
                     raise Problem("invalid_success", "成功缺少执行许可证据", 409)
                 if result is not None:
                     receipt_evidence = result["receipt"]
-                elif baidu and isinstance(recovered_receipt, dict):
-                    from upload_platform.adapters.baidu.protocol import validate_baidu_receipt
+                elif cloud and isinstance(recovered_receipt, dict):
+                    if gdrive:
+                        from upload_platform.adapters.gdrive.protocol import (
+                            validate_gdrive_receipt as validate_cloud_receipt,
+                        )
+                    else:
+                        from upload_platform.adapters.baidu.protocol import (
+                            validate_baidu_receipt as validate_cloud_receipt,
+                        )
 
                     op_id = attempt["execution"].get("operation_id")
                     expected_uid = attempt["execution"].get("expected_uid")
                     try:
-                        validate_baidu_receipt(
+                        validate_cloud_receipt(
                             recovered_receipt,
                             owner_kind="task",
                             operation_id=op_id,
@@ -1218,7 +1257,7 @@ class ExecutionStore:
                             remote_path=attempt["execution"].get("remote_path"),
                         )
                     except ValueError as exc:
-                        raise Problem("invalid_success", "恢复的百度成功回执证据无效", 409) from exc
+                        raise Problem("invalid_success", "恢复的网盘成功回执证据无效", 409) from exc
                     receipt_evidence = recovered_receipt
                 else:
                     raise Problem("invalid_success", "成功缺少许可与结果证据", 409)
@@ -1506,6 +1545,8 @@ class ExecutionStore:
         with self.database.transaction() as conn:
             at = self.clock()
             op, attempt = self.owned_directory(conn, original, recovery)
+            platform = op["snapshot"]["target"]["platform"]
+            gdrive = platform == "gdrive"
             authorized = attempt["permission_at"]
             evidence = {}
             if proof == "create_process_rejected":
@@ -1524,7 +1565,14 @@ class ExecutionStore:
             elif attempt["execution"] and not attempt["exit_confirmed"]:
                 raise Problem("exit_unconfirmed", "必须独立确认目录引擎进程树退出", 409)
             if authorized is not None and result is None:
-                from upload_platform.adapters.baidu.runtime import _has_uncleared_finalize_intent
+                if gdrive:
+                    from upload_platform.adapters.gdrive.runtime import (
+                        _has_uncleared_finalize_intent,
+                    )
+                else:
+                    from upload_platform.adapters.baidu.runtime import (
+                        _has_uncleared_finalize_intent,
+                    )
 
                 if outcome == "permanent":
                     raise Problem("unsafe_outcome", "已获许可的目录执行缺少永久失败结果证据", 409)
@@ -1537,7 +1585,10 @@ class ExecutionStore:
                         409,
                     )
             if result is not None:
-                from upload_platform.adapters.baidu.protocol import verify_result
+                if gdrive:
+                    from upload_platform.adapters.gdrive.protocol import verify_result
+                else:
+                    from upload_platform.adapters.baidu.protocol import verify_result
 
                 parsed = verify_result(
                     result, "directory_operation", attempt, attempt["execution"]["operation_id"]
@@ -1558,10 +1609,17 @@ class ExecutionStore:
                 if result is not None:
                     rc = result["receipt"]
                 elif isinstance(recovered_receipt, dict):
-                    from upload_platform.adapters.baidu.protocol import validate_baidu_receipt
+                    if gdrive:
+                        from upload_platform.adapters.gdrive.protocol import (
+                            validate_gdrive_receipt as validate_dir_receipt,
+                        )
+                    else:
+                        from upload_platform.adapters.baidu.protocol import (
+                            validate_baidu_receipt as validate_dir_receipt,
+                        )
 
                     try:
-                        validate_baidu_receipt(
+                        validate_dir_receipt(
                             recovered_receipt,
                             owner_kind="directory_operation",
                             operation_id=attempt["execution"].get("operation_id"),
@@ -1569,7 +1627,7 @@ class ExecutionStore:
                             remote_path=attempt["execution"].get("remote_path"),
                         )
                     except ValueError as exc:
-                        raise Problem("invalid_success", "恢复的百度目录成功回执无效", 409) from exc
+                        raise Problem("invalid_success", "恢复的目录成功回执无效", 409) from exc
                     rc = recovered_receipt
                 else:
                     raise Problem("invalid_success", "目录成功缺少结果证据", 409)

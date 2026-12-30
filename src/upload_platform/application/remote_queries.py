@@ -9,6 +9,7 @@ from weakref import WeakValueDictionary
 from sqlalchemy import insert, select, update
 
 from upload_platform.adapters.bilibili.protocol import Message, verify_identity
+from upload_platform.adapters.gdrive.protocol import GDRIVE_REMOTE_FS_ID_PATTERN
 from upload_platform.application.contracts import Empty, CollectionCandidate
 from upload_platform.application.service import task_state
 from upload_platform.domain.core import Problem, uid
@@ -37,14 +38,15 @@ class RemoteQueries:
 
     @staticmethod
     def _check_baidu_account_queryable(conn, account: dict, expected_uid: str | None) -> None:
+        label = "Google Drive" if account.get("platform") == "gdrive" else "百度"
         if not account["enabled"]:
-            raise Problem("account_disabled", "目标百度账号已禁用", 409)
+            raise Problem("account_disabled", f"目标{label}账号已禁用", 409)
         if (
             not account.get("remote_user_id")
             or not account.get("credential_reference")
             or account["remote_user_id"] != expected_uid
         ):
-            raise Problem("invalid_account", "目标百度账号凭据或 UID 不可用", 409)
+            raise Problem("invalid_account", f"目标{label}账号凭据或账号标识不可用", 409)
         if db.one(
             conn,
             select(db.account_maintenance).where(
@@ -64,22 +66,91 @@ class RemoteQueries:
             )
         )
         if "credential_invalid" in blocks:
-            raise Problem("credential_invalid", "百度账号登录已失效，请重新扫码授权", 409)
+            raise Problem("credential_invalid", f"{label}账号登录已失效，请重新授权", 409)
         if "credential_unverified" in blocks:
             raise Problem(
-                "credential_unverified", "百度账号凭据尚未核实，请等待核验或重新扫码", 409
+                "credential_unverified", f"{label}账号凭据尚未核实，请等待核验或重新授权", 409
             )
+
+    def _resolve_gdrive_query_file_id(
+        self,
+        *,
+        owner_kind: str,
+        owner_row: dict,
+        receipt: dict | None = None,
+        engine_op: dict | None = None,
+    ) -> str:
+        from upload_platform.adapters.gdrive.runtime import inspect_operation
+
+        candidate = None
+        if owner_kind == "task":
+            ev = (
+                receipt["evidence"] if receipt and isinstance(receipt.get("evidence"), dict) else {}
+            )
+            if isinstance(ev.get("remote_fs_id"), str):
+                candidate = ev["remote_fs_id"].strip()
+        else:
+            if isinstance(owner_row.get("remote_fs_id"), str) and owner_row["remote_fs_id"].strip():
+                candidate = owner_row["remote_fs_id"].strip()
+            elif isinstance((owner_row.get("evidence") or {}).get("remote_fs_id"), str):
+                candidate = owner_row["evidence"]["remote_fs_id"].strip()
+
+        if not candidate and engine_op is not None:
+            inspected = inspect_operation(self.database.config, engine_op["id"])
+            if isinstance(inspected, dict) and inspected.get("found"):
+                op_rec = inspected.get("operation") or {}
+                cp_rec = inspected.get("upload_checkpoint") or {}
+                rc = op_rec.get("receipt") or (
+                    cp_rec.get("receipt") if isinstance(cp_rec, dict) else None
+                )
+                if isinstance(rc, dict) and isinstance(rc.get("remote_fs_id"), str):
+                    candidate = rc["remote_fs_id"].strip()
+                elif (
+                    owner_kind == "directory_operation"
+                    and isinstance(op_rec.get("segments"), list)
+                    and op_rec["segments"]
+                ):
+                    expected_segs = len([s for s in owner_row["remote_path"].split("/") if s])
+                    if len(op_rec["segments"]) == expected_segs and isinstance(
+                        op_rec["segments"][-1], dict
+                    ):
+                        last_seg = op_rec["segments"][-1]
+                        candidate = last_seg.get("resolved_folder_id") or last_seg.get(
+                            "preallocated_file_id"
+                        )
+                if not candidate:
+                    candidate = op_rec.get("preallocated_file_id") or (
+                        cp_rec.get("preallocated_file_id") if isinstance(cp_rec, dict) else None
+                    )
+
+        if (
+            not candidate
+            and owner_kind == "directory_operation"
+            and owner_row.get("parent_operation_id") is None
+        ):
+            candidate = owner_row["snapshot"]["target"]["options"].get("remote_directory_id")
+
+        if (
+            not isinstance(candidate, str)
+            or not candidate.strip()
+            or candidate.strip() == "root"
+            or not GDRIVE_REMOTE_FS_ID_PATTERN.fullmatch(candidate.strip())
+        ):
+            raise Problem(
+                "query_evidence_missing",
+                "本次 Google Drive 操作尚未绑定远端对象 ID，请核验或人工处置",
+                409,
+            )
+        return candidate.strip()
 
     def prepare(self, task_id, *, conn=None, task=None, attempt=None, receipt=_UNSET):
         def load(active_conn):
             row = task if task is not None else db.get(active_conn, db.tasks, task_id)
             platform = row["snapshot"]["target"]["platform"]
             self.database.config.require_engine(platform)
-            if platform == "baidu":
+            if platform in ("baidu", "gdrive"):
                 if row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
-                    raise Problem(
-                        "query_not_applicable", "仅查询百度网盘已成功或结果不明的任务", 409
-                    )
+                    raise Problem("query_not_applicable", "仅查询网盘已成功或结果不明的任务", 409)
                 if not row["current_attempt_id"]:
                     raise Problem("exit_unconfirmed", "任务尚未执行完成，无法远端查询", 409)
                 att = (
@@ -93,7 +164,25 @@ class RemoteQueries:
                 self._check_baidu_account_queryable(
                     active_conn, account, row["snapshot"]["target"].get("expected_uid")
                 )
-                return row, platform, att, None, account
+                rc = (
+                    receipt
+                    if receipt is not _UNSET
+                    else db.one(
+                        active_conn, select(db.receipts).where(db.receipts.c.task_id == task_id)
+                    )
+                )
+                eng_op = (
+                    db.one(
+                        active_conn,
+                        select(db.engine_operations).where(
+                            db.engine_operations.c.task_id == row["id"],
+                            db.engine_operations.c.submission_round == row["submission_round"],
+                        ),
+                    )
+                    if platform == "gdrive"
+                    else None
+                )
+                return row, platform, att, rc, account, eng_op
             if platform != "bilibili" or row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
                 raise Problem("query_not_applicable", "仅查询已受理或结果不明的远端任务", 409)
             att = (
@@ -111,13 +200,13 @@ class RemoteQueries:
                 )
             )
             account = db.get(active_conn, db.accounts, row["account_id"])
-            return row, platform, att, rc, account
+            return row, platform, att, rc, account, None
 
         if conn is not None:
-            task, platform, attempt, receipt, account = load(conn)
+            task, platform, attempt, receipt, account, eng_op = load(conn)
         else:
             with self.database.read() as read_conn:
-                task, platform, attempt, receipt, account = load(read_conn)
+                task, platform, attempt, receipt, account, eng_op = load(read_conn)
         if platform == "baidu":
             engine = self.database.config.baidu
             if engine is None:
@@ -133,6 +222,28 @@ class RemoteQueries:
                 engine,
                 [remote_path],
                 {"platform": "baidu", "remote_path": remote_path},
+            )
+        if platform == "gdrive":
+            engine = self.database.config.gdrive
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置 Google Drive 引擎", 409)
+            if engine.capabilities().get("supervised_exec") is not True:
+                raise Problem(
+                    "engine_incompatible", "当前 Google Drive 引擎不支持受监督远端查询", 409
+                )
+            oauth_status = engine.oauth_client_status()
+            if oauth_status is not None:
+                raise Problem(oauth_status, "Google Drive OAuth 客户端配置缺失或无效", 409)
+            file_id = self._resolve_gdrive_query_file_id(
+                owner_kind="task", owner_row=task, receipt=receipt, engine_op=eng_op
+            )
+            remote_path = task["snapshot"].get("remote_path") or ""
+            return (
+                task,
+                account,
+                engine,
+                [file_id],
+                {"platform": "gdrive", "file_id": file_id, "remote_path": remote_path},
             )
         evidence = receipt["evidence"] if receipt and isinstance(receipt["evidence"], dict) else {}
         keys = evidence.get("video_keys")
@@ -182,10 +293,11 @@ class RemoteQueries:
             )
             platform = row["snapshot"]["target"]["platform"]
             self.database.config.require_engine(platform)
-            if platform != "baidu" or row["status"] not in ("SUCCEEDED", "UNCERTAIN"):
-                raise Problem(
-                    "query_not_applicable", "仅查询百度网盘已成功或结果不明的目录操作", 409
-                )
+            if platform not in ("baidu", "gdrive") or row["status"] not in (
+                "SUCCEEDED",
+                "UNCERTAIN",
+            ):
+                raise Problem("query_not_applicable", "仅查询网盘已成功或结果不明的目录操作", 409)
             if not row["current_attempt_id"]:
                 raise Problem("exit_unconfirmed", "目录操作尚未执行完成，无法远端查询", 409)
             att = (
@@ -199,19 +311,51 @@ class RemoteQueries:
             self._check_baidu_account_queryable(
                 active_conn, account, row["snapshot"]["target"].get("expected_uid")
             )
-            return row, account
+            eng_op = (
+                db.one(
+                    active_conn,
+                    select(db.engine_operations).where(
+                        db.engine_operations.c.directory_operation_id == row["id"],
+                        db.engine_operations.c.submission_round == row["submission_round"],
+                    ),
+                )
+                if platform == "gdrive"
+                else None
+            )
+            return row, platform, account, eng_op
 
         if conn is not None:
-            op, account = load(conn)
+            op, platform, account, eng_op = load(conn)
         else:
             with self.database.read() as read_conn:
-                op, account = load(read_conn)
+                op, platform, account, eng_op = load(read_conn)
+        if platform == "gdrive":
+            engine = self.database.config.gdrive
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置 Google Drive 引擎", 409)
+            if engine.capabilities().get("supervised_exec") is not True:
+                raise Problem(
+                    "engine_incompatible", "当前 Google Drive 引擎不支持受监督远端查询", 409
+                )
+            oauth_status = engine.oauth_client_status()
+            if oauth_status is not None:
+                raise Problem(oauth_status, "Google Drive OAuth 客户端配置缺失或无效", 409)
+            file_id = self._resolve_gdrive_query_file_id(
+                owner_kind="directory_operation", owner_row=op, engine_op=eng_op
+            )
+            return (
+                op,
+                account,
+                engine,
+                {"platform": "gdrive", "file_id": file_id, "remote_path": op["remote_path"]},
+            )
+
         engine = self.database.config.baidu
         if engine is None:
             raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
         if engine.capabilities().get("supervised_exec") is not True:
             raise Problem("engine_incompatible", "当前百度引擎不支持受监督远端查询", 409)
-        return op, account, engine, op["remote_path"]
+        return op, account, engine, {"platform": "baidu", "remote_path": op["remote_path"]}
 
     def query(self, task_id, key, candidate: CollectionCandidate | None = None):
         try:
@@ -221,9 +365,9 @@ class RemoteQueries:
         with self._owner_lock("task:" + task_id):
             with self.database.read() as conn:
                 task = db.get(conn, db.tasks, task_id)
-            if task["snapshot"]["target"]["platform"] == "baidu":
+            if task["snapshot"]["target"]["platform"] in ("baidu", "gdrive"):
                 if candidate is not None:
-                    raise Problem("candidate_not_applicable", "百度网盘不支持合集候选核验", 409)
+                    raise Problem("candidate_not_applicable", "网盘任务不支持合集候选核验", 409)
                 return self._query_baidu_owner("task", task_id, key)
             return self._query(task_id, key, candidate)
 
@@ -242,10 +386,11 @@ class RemoteQueries:
             if is_dir:
                 return self.prepare_directory(owner_id)
             task, account, engine, _, evidence = self.prepare(owner_id)
-            return task, account, engine, evidence["remote_path"]
+            return task, account, engine, evidence
 
         def create(conn, prepared):
-            owner_row, account, engine, remote_path = prepared
+            owner_row, account, engine, target_info = prepared
+            platform = target_info["platform"]
             current_owner = db.get(conn, table, owner_id)
             if current_owner["version"] != owner_row["version"]:
                 raise Problem("version_conflict", "目标状态或版本已经变化", 409)
@@ -266,24 +411,37 @@ class RemoteQueries:
             )
             generation = latest["generation"] + 1 if latest else 1
             directory = self.database.config.data_dir / "queries" / identifier
+            if platform == "gdrive":
+                req_payload = {
+                    "protocol_version": 1,
+                    "operation_id": identifier,
+                    "result_path": str(directory / "result.json"),
+                    "expected_uid": account["remote_user_id"],
+                    "credential_reference": account["credential_reference"],
+                    "file_id": target_info["file_id"],
+                }
+                job_prefix = "GDriveStat"
+            else:
+                req_payload = {
+                    "protocol_version": 1,
+                    "operation_id": identifier,
+                    "result_path": str(directory / "result.json"),
+                    "expected_uid": account["remote_user_id"],
+                    "credential_reference": account["credential_reference"],
+                    "path": target_info["remote_path"],
+                }
+                job_prefix = "BaiduStat"
             execution = {
-                "platform": "baidu",
+                "platform": platform,
                 "owner_kind": owner_kind,
+                "remote_path": target_info.get("remote_path"),
                 "boot_id": boot_id(),
-                "job_name": "Local\\UploadPlatform-BaiduStat-" + identifier,
+                "job_name": f"Local\\UploadPlatform-{job_prefix}-{identifier}",
                 "result_path": str(directory / "result.json"),
                 "stderr_path": str(directory / "stderr.log"),
                 "engine_build_id": engine.build_id,
                 "owner_version": owner_row["version"],
-                "request": {
-                    "protocol_version": 1,
-                    "operation_id": identifier,
-                    "state_root": str(engine.state_root),
-                    "result_path": str(directory / "result.json"),
-                    "expected_uid": account["remote_user_id"],
-                    "credential_reference": account["credential_reference"],
-                    "path": remote_path,
-                },
+                "request": req_payload,
             }
             conn.execute(
                 insert(db.remote_queries).values(
@@ -316,7 +474,10 @@ class RemoteQueries:
         if execution.get("exit_confirmed") is True:
             return self._finish_exited_baidu(operation["id"])
         recovering = bool(execution.get("launch_claimed"))
-        engine = self.database.config.baidu
+        q_platform = execution.get("platform", "baidu")
+        engine = (
+            self.database.config.gdrive if q_platform == "gdrive" else self.database.config.baidu
+        )
         if recovering:
             proof, _ = stop_verified(execution)
             if not proof:
@@ -349,17 +510,30 @@ class RemoteQueries:
                     .values(execution=value, status="RUNNING")
                 )
 
+        q_label = "Google Drive " if q_platform == "gdrive" else "百度"
+        q_timeout = getattr(
+            self.database.config,
+            "gdrive_query_timeout" if q_platform == "gdrive" else "baidu_query_timeout",
+            60,
+        )
         host = None
         try:
             if not recovering:
                 host = self._launch(operation, execution, persist, engine, "supervised-stat")
-                host.send(execution["request"])
-                deadline = time.monotonic() + 45
+                stdin_req = {
+                    **execution["request"],
+                    "state_root": str(engine.state_root),
+                }
+                if q_platform == "gdrive":
+                    stdin_req["oauth_client_file"] = str(engine.oauth_client_file)
+                    stdin_req["proxy_url"] = engine.proxy_url
+                host.send(stdin_req)
+                deadline = time.monotonic() + q_timeout
                 while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
                     time.sleep(0.05)
                 if not host.exited() or host.active_count():
                     if not host.stop():
-                        raise Problem("query_exit_unconfirmed", "百度查询进程树尚未退出", 409)
+                        raise Problem("query_exit_unconfirmed", f"{q_label}查询进程树尚未退出", 409)
                 execution = {**host.execution, "exit_confirmed": True}
             persist(execution)
         except Problem:
@@ -373,7 +547,7 @@ class RemoteQueries:
                 except Exception:
                     pass
             raise Problem(
-                "query_exit_unconfirmed", "百度查询退出未确认，账号维护保持等待", 409
+                "query_exit_unconfirmed", f"{q_label}查询退出未确认，账号维护保持等待", 409
             ) from exc
         finally:
             if host:
@@ -591,10 +765,89 @@ class RemoteQueries:
         for identifier in identifiers:
             with self.database.read() as conn:
                 op = db.get(conn, db.remote_queries, identifier)
-            if op["execution"].get("platform") == "baidu":
+            if op["execution"].get("platform") in ("baidu", "gdrive"):
                 self._finish_exited_baidu(identifier)
             else:
                 self._finish_exited(identifier)
+
+    @staticmethod
+    def _read_gdrive_result(operation, queried_at: float):
+        execution = operation["execution"]
+        try:
+            path = Path(execution["result_path"])
+            if str(path.resolve()).casefold() != str(path.absolute()).casefold() or (
+                path.stat().st_size > 65536
+            ):
+                raise ValueError()
+            candidate = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(candidate, dict)
+                or type(candidate.get("protocol_version")) is not int
+                or candidate["protocol_version"] != 1
+                or candidate.get("operation_id") != operation["id"]
+                or candidate.get("engine_build_id") != execution["engine_build_id"]
+            ):
+                raise ValueError()
+            outcome = candidate.get("outcome")
+            if not isinstance(outcome, str):
+                raise ValueError()
+            if outcome == "succeeded":
+                req = execution["request"]
+                if (
+                    candidate.get("verified_uid") != req["expected_uid"]
+                    or candidate.get("file_id") != req["file_id"]
+                    or type(candidate.get("exists")) is not bool
+                ):
+                    raise ValueError()
+                item = candidate.get("item")
+                if not isinstance(item, dict) or item.get("file_id") != req["file_id"]:
+                    raise ValueError()
+                exists = candidate["exists"]
+                trashed = bool(candidate.get("trashed", False))
+                is_dir = item.get("is_dir")
+                if is_dir is not None and type(is_dir) is not bool:
+                    raise ValueError()
+                size = item.get("size")
+                if size is not None and (type(size) is not int or size < 0):
+                    raise ValueError()
+                md5 = item.get("md5")
+                parents = item.get("parents")
+                if not isinstance(parents, list) or any(not isinstance(p, str) for p in parents):
+                    parents = []
+                observation = {
+                    "platform": "gdrive",
+                    "owner_kind": execution["owner_kind"],
+                    "verified_uid": candidate["verified_uid"],
+                    "path": execution.get("remote_path"),
+                    "exists": exists,
+                    "trashed": trashed,
+                    "is_dir": is_dir if exists or trashed else None,
+                    "name": item.get("name") if isinstance(item.get("name"), str) else None,
+                    "remote_fs_id": req["file_id"] if (exists or trashed) else None,
+                    "size": size,
+                    "md5": md5 if isinstance(md5, str) and md5 else None,
+                    "parents": parents,
+                    "owned_by_me": item.get("owned_by_me")
+                    if type(item.get("owned_by_me")) is bool
+                    else None,
+                    "drive_id": item.get("drive_id")
+                    if isinstance(item.get("drive_id"), str)
+                    else None,
+                    "writable": item.get("writable")
+                    if type(item.get("writable")) is bool
+                    else None,
+                    "queried_at": queried_at,
+                    "query_id": operation["id"],
+                }
+                return observation, None
+            err = candidate.get("error")
+            code = err.get("code") if isinstance(err, dict) else None
+            # 仅明确的用户刷新令牌失效 CREDENTIAL_INVALID 才触发账号阻塞；OAUTH_CLIENT_INVALID 或网络失败不废号
+            if code == "CREDENTIAL_INVALID" and outcome == "failed":
+                return None, "CREDENTIAL_INVALID"
+            return None, "query_failed"
+        except (OSError, ValueError, KeyError, RecursionError, OverflowError):
+            return None, "query_invalid_or_unavailable"
 
     @staticmethod
     def _read_baidu_result(operation, queried_at: float):
@@ -685,9 +938,15 @@ class RemoteQueries:
             return 200, operation
         execution = operation["execution"]
         if execution.get("exit_confirmed") is not True:
-            raise Problem("query_exit_unconfirmed", "百度查询退出未确认，账号维护保持等待", 409)
+            q_label = "Google Drive " if execution.get("platform") == "gdrive" else "百度"
+            raise Problem(
+                "query_exit_unconfirmed", f"{q_label}查询退出未确认，账号维护保持等待", 409
+            )
         at = self.service.clock()
-        observation, error = self._read_baidu_result(operation, at)
+        if execution.get("platform") == "gdrive":
+            observation, error = self._read_gdrive_result(operation, at)
+        else:
+            observation, error = self._read_baidu_result(operation, at)
         with self.database.transaction() as conn:
             operation = db.get(conn, db.remote_queries, identifier)
             if operation["status"] == "FINISHED":

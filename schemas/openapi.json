@@ -1280,6 +1280,22 @@
             }
           },
           {
+            "name": "parent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Parent Id"
+            }
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -1300,6 +1316,22 @@
               "minimum": 1,
               "default": 200,
               "title": "Page Size"
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Token"
             }
           },
           {
@@ -2998,6 +3030,7 @@
                   "enum": [
                     "bilibili",
                     "baidu",
+                    "gdrive",
                     "fake"
                   ],
                   "type": "string"
@@ -7667,6 +7700,17 @@
             ],
             "title": "Default Remote Directory"
           },
+          "default_remote_directory_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Remote Directory Id"
+          },
           "recent_remote_directories": {
             "anyOf": [
               {
@@ -8369,13 +8413,40 @@
       },
       "Challenge": {
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "qr",
+              "oauth_url"
+            ],
+            "title": "Kind",
+            "default": "qr"
+          },
           "challenge_id": {
             "type": "string",
             "title": "Challenge Id"
           },
           "image_path": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Image Path"
+          },
+          "auth_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Url"
           },
           "expires_at": {
             "type": "null",
@@ -8396,7 +8467,6 @@
         "type": "object",
         "required": [
           "challenge_id",
-          "image_path",
           "deadline_at"
         ],
         "title": "Challenge"
@@ -9220,6 +9290,17 @@
             "type": "integer",
             "minimum": 1.0,
             "title": "Expected Version"
+          },
+          "remote_fs_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote Fs Id"
           }
         },
         "additionalProperties": false,
@@ -9500,12 +9581,16 @@
               "oneOf": [
                 {
                   "$ref": "#/components/schemas/BaiduTarget"
+                },
+                {
+                  "$ref": "#/components/schemas/GDriveTarget"
                 }
               ],
               "discriminator": {
                 "propertyName": "platform",
                 "mapping": {
-                  "baidu": "#/components/schemas/BaiduTarget"
+                  "baidu": "#/components/schemas/BaiduTarget",
+                  "gdrive": "#/components/schemas/GDriveTarget"
                 }
               }
             },
@@ -9520,6 +9605,68 @@
           "mode"
         ],
         "title": "FileSetUnit"
+      },
+      "GDriveOptions": {
+        "properties": {
+          "remote_directory": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Remote Directory"
+          },
+          "remote_directory_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote Directory Id"
+          },
+          "conflict_policy": {
+            "type": "string",
+            "const": "fail",
+            "title": "Conflict Policy",
+            "default": "fail"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "remote_directory"
+        ],
+        "title": "GDriveOptions"
+      },
+      "GDriveTarget": {
+        "properties": {
+          "platform": {
+            "type": "string",
+            "const": "gdrive",
+            "title": "Platform"
+          },
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Account"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "options": {
+            "$ref": "#/components/schemas/GDriveOptions"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "platform",
+          "account",
+          "options"
+        ],
+        "title": "GDriveTarget"
       },
       "GuiLoginCapability": {
         "properties": {
@@ -9549,7 +9696,8 @@
               "type": "string",
               "enum": [
                 "bilibili",
-                "baidu"
+                "baidu",
+                "gdrive"
               ]
             },
             "type": "array",
@@ -9564,7 +9712,8 @@
                 "propertyNames": {
                   "enum": [
                     "bilibili",
-                    "baidu"
+                    "baidu",
+                    "gdrive"
                   ]
                 },
                 "type": "object"
@@ -9653,7 +9802,8 @@
             "type": "string",
             "enum": [
               "bilibili",
-              "baidu"
+              "baidu",
+              "gdrive"
             ],
             "title": "Platform",
             "default": "bilibili"
@@ -9688,7 +9838,8 @@
             "type": "string",
             "enum": [
               "bilibili",
-              "baidu"
+              "baidu",
+              "gdrive"
             ],
             "title": "Platform",
             "default": "bilibili"
@@ -9818,7 +9969,8 @@
             "type": "string",
             "enum": [
               "bilibili",
-              "baidu"
+              "baidu",
+              "gdrive"
             ],
             "title": "Platform",
             "default": "bilibili"
@@ -10058,7 +10210,14 @@
       "RemoteDirectoryItem": {
         "properties": {
           "fs_id": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
             "title": "Fs Id"
           },
           "path": {
@@ -10105,6 +10264,17 @@
             "type": "integer",
             "title": "Server Mtime",
             "default": 0
+          },
+          "writable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Writable"
           }
         },
         "additionalProperties": false,
@@ -10121,12 +10291,34 @@
             "type": "string",
             "title": "Dir"
           },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/RemoteDirectoryItem"
             },
             "type": "array",
             "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
           }
         },
         "additionalProperties": false,

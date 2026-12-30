@@ -32,7 +32,7 @@ class _State(ctypes.Structure):
 
 _INCOMPATIBLE = 1
 _TIMEOUT = 258
-_NAMES = {"bilibili": "B 站", "baidu": "百度网盘"}
+_NAMES = {"bilibili": "B 站", "baidu": "百度网盘", "gdrive": "Google Drive"}
 log = logging.getLogger(__name__)
 
 
@@ -84,6 +84,8 @@ class EngineIsolation:
         parts = []
         for p, state in self._states.items():
             code = state.reason
+            if p not in self.builds and not code:
+                continue
             if code:
                 reason = (
                     "能力检查超时"

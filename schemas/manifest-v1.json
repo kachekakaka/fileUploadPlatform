@@ -319,13 +319,17 @@
           "items": {
             "discriminator": {
               "mapping": {
-                "baidu": "#/$defs/BaiduTarget"
+                "baidu": "#/$defs/BaiduTarget",
+                "gdrive": "#/$defs/GDriveTarget"
               },
               "propertyName": "platform"
             },
             "oneOf": [
               {
                 "$ref": "#/$defs/BaiduTarget"
+              },
+              {
+                "$ref": "#/$defs/GDriveTarget"
               }
             ]
           },
@@ -338,6 +342,69 @@
         "mode"
       ],
       "title": "FileSetUnit",
+      "type": "object"
+    },
+    "GDriveOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "remote_directory": {
+          "minLength": 1,
+          "title": "Remote Directory",
+          "type": "string"
+        },
+        "remote_directory_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Remote Directory Id"
+        },
+        "conflict_policy": {
+          "const": "fail",
+          "default": "fail",
+          "title": "Conflict Policy",
+          "type": "string"
+        }
+      },
+      "required": [
+        "remote_directory"
+      ],
+      "title": "GDriveOptions",
+      "type": "object"
+    },
+    "GDriveTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "const": "gdrive",
+          "title": "Platform",
+          "type": "string"
+        },
+        "account": {
+          "minLength": 1,
+          "title": "Account",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "options": {
+          "$ref": "#/$defs/GDriveOptions"
+        }
+      },
+      "required": [
+        "platform",
+        "account",
+        "options"
+      ],
+      "title": "GDriveTarget",
       "type": "object"
     },
     "Metadata": {

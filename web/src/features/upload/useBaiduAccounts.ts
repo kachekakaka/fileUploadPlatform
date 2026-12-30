@@ -55,7 +55,7 @@ export function useBaiduAccounts(
     try {
       const page = await get<Page<Account>>('/accounts?view=summary', current.signal, deployment.value)
       if (request !== current || !deployment.value) return
-      accounts.value = page.items.filter(a => a.platform === 'baidu')
+      accounts.value = page.items.filter(a => a.platform === 'baidu' || a.platform === 'gdrive')
       if (!loaded.value && !accountId.value) {
         const first = accounts.value.find(a => a.availability === 'ready') ?? accounts.value.find(a => a.enabled)
         if (first) selectInitial(first)

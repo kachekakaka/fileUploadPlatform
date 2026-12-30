@@ -45,7 +45,7 @@ onMounted(load)
         <td>{{ platform.available_accounts }}</td>
         <td>
           {{ platform.engine_build || platformReason(platform.reason) || '内置' }}
-          <small v-if="platform.id === 'baidu' && platform.configured" class="cell-detail">
+          <small v-if="(platform.id === 'baidu' || platform.id === 'gdrive') && platform.configured" class="cell-detail">
             路线：{{ (platform.capabilities.auth_routes ?? []).join('/') || 'qr' }} ·
             空目录：{{ platform.capabilities.empty_dir ? '支持' : '否' }} ·
             0 字节：{{ platform.capabilities.zero_byte ? '支持' : '否' }} ·

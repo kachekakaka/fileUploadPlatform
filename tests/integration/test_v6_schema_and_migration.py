@@ -331,7 +331,7 @@ def _seed_v5_database(db_path: Path, work_dir: Path, v1_manifest: dict):
 
 
 def test_v6_schema_constraints_baidu_account_and_shared_owner_leases(database):
-    assert db.SCHEMA_VERSION == 7
+    assert db.SCHEMA_VERSION == 8
     assert "status" not in db.accounts.c
 
     # 1. Valid Baidu account with concurrency=1 succeeds; invalid UID or concurrency>1 rejected

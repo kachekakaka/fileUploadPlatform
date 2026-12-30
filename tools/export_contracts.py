@@ -9,10 +9,12 @@ from upload_platform.application.contracts import (
     BaiduOptions,
     BilibiliOptions,
     FakeOptions,
+    GDriveOptions,
     Manifest,
 )
 from upload_platform.adapters.baidu.protocol import BaiduMessage, BaiduResult
 from upload_platform.adapters.bilibili.protocol import Message, Result
+from upload_platform.adapters.gdrive.protocol import GDriveMessage, GDriveResult
 from upload_platform.application.login_sessions import (
     LoginEvent,
     LoginRequest,
@@ -39,10 +41,13 @@ def main(argv=None):
         ("fake-options-v1", FakeOptions),
         ("bilibili-options-v1", BilibiliOptions),
         ("baidu-options-v1", BaiduOptions),
+        ("gdrive-options-v1", GDriveOptions),
         ("bilibili-event-v1", Message),
         ("bilibili-result-v1", Result),
         ("baidu-event-v1", BaiduMessage),
         ("baidu-result-v1", BaiduResult),
+        ("gdrive-event-v1", GDriveMessage),
+        ("gdrive-result-v1", GDriveResult),
         ("login-event-v1", LoginEvent),
         ("login-request-v1", LoginRequest),
         ("login-session-v1", LoginView),

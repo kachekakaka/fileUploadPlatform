@@ -65,7 +65,7 @@ def test_schema_v7_tables_indexes_leases_int_pk_and_query_plans(config, tmp_path
     database = db.Database(cfg)
     database.initialize()
     try:
-        assert db.SCHEMA_VERSION == 7
+        assert db.SCHEMA_VERSION == 8
         with database.read() as conn:
             tables = {
                 row[0]
@@ -1185,8 +1185,8 @@ def test_v6_database_readonly_rejection_upgrade_interrupt_and_rollback(tmp_path)
     assert finished["deployment_id"] == seeded["deployment_id"]
     assert "v6-pre-upgrade-" in finished["backup_database"]
     assert inspect_database(cfg.database) == {
-        "status": "v7_current",
-        "version": 7,
+        "status": "v8_current",
+        "version": 8,
         "deployment_id": seeded["deployment_id"],
     }
 
@@ -1405,7 +1405,7 @@ def test_v6_portable_upgrade_companion_protection_and_rollback(tmp_path, monkeyp
     up = manager.upgrade(data_dir=data, expected_deployment=dep)
     assert up["status"] == "upgraded"
     assert up["deployment_id"] == dep
-    assert inspect_database(data / "core" / "core.sqlite3")["status"] == "v7_current"
+    assert inspect_database(data / "core" / "core.sqlite3")["status"] == "v8_current"
     assert (
         json.loads((data / "baidu-engine.json").read_text(encoding="utf-8"))["build_id"] == "bdu-v7"
     )
@@ -1585,8 +1585,8 @@ def test_v5_database_direct_upgrade_to_v7_and_rollback_to_v5(tmp_path):
     assert res["status"] == "upgraded"
     assert "v5-pre-upgrade-" in res["backup_database"]
     assert inspect_database(cfg.database) == {
-        "status": "v7_current",
-        "version": 7,
+        "status": "v8_current",
+        "version": 8,
         "deployment_id": deployment_id,
     }
     upgraded_db = db.Database(cfg)
@@ -1736,7 +1736,7 @@ def test_v6_real_credentials_subdir_and_relocated_copy_drill(tmp_path, monkeypat
     up = manager.upgrade(data_dir=drill_dir, expected_deployment=dep)
     assert up["status"] == "upgraded"
     assert up["deployment_id"] == dep
-    assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v7_current"
+    assert inspect_database(drill_dir / "core" / "core.sqlite3")["status"] == "v8_current"
 
     drill_bili_cfg = json.loads((drill_dir / "engine.json").read_text(encoding="utf-8"))
     drill_baidu_cfg = json.loads((drill_dir / "baidu-engine.json").read_text(encoding="utf-8"))

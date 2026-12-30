@@ -137,7 +137,7 @@ class AccountView(StrictModel):
 
 
 class RemoteDirectoryItem(StrictModel):
-    fs_id: int
+    fs_id: int | str
     path: str
     server_filename: str = ""
     size: int = 0
@@ -146,11 +146,14 @@ class RemoteDirectoryItem(StrictModel):
     md5: str | None = None
     server_ctime: int = 0
     server_mtime: int = 0
+    writable: bool | None = None
 
 
 class RemoteDirectoryListing(StrictModel):
     dir: str
+    parent_id: str | None = None
     items: list[RemoteDirectoryItem]
+    next_page_token: str | None = None
 
 
 class RemoteQueryRow(StrictModel):

@@ -5,8 +5,13 @@ from uuid import UUID
 
 from sqlalchemy import func, insert, literal_column, select, update
 
+from upload_platform.adapters.baidu.protocol import (
+    REMOTE_FS_ID_PATTERN as BAIDU_REMOTE_FS_ID_PATTERN,
+)
+from upload_platform.adapters.gdrive.protocol import GDRIVE_REMOTE_FS_ID_PATTERN
 from upload_platform.adapters.registry import get_platform
 from upload_platform.application.contracts import (
+    RESERVED_DIRECTORY_LOGICAL_ID,
     Registration,
     CollectionRetry,
     DirectoryResolutionRequest,
@@ -656,6 +661,12 @@ class Service:
             "remote_path": item["remote_path"],
             "conflict_policy": item["target"]["options"]["conflict_policy"],
         }
+        if (
+            item["target"]["platform"] == "gdrive"
+            and parent_operation_id is None
+            and item["target"]["options"].get("remote_directory_id")
+        ):
+            frozen_input["remote_directory_id"] = item["target"]["options"]["remote_directory_id"]
         engine_op_id = self._record_engine_operation(
             conn,
             platform=item["target"]["platform"],
@@ -751,14 +762,15 @@ class Service:
             update(db.ledgers).where(db.ledgers.c.id == ledger["id"]),
             {"current_task_id": task_id, "round": values["submission_round"]},
         )
-        if item["target"]["platform"] == "baidu":
+        target_platform = item["target"]["platform"]
+        if target_platform in ("baidu", "gdrive"):
             remote_user_id = item["target"].get("expected_uid") or ""
             asset_rel = snapshot["assets"][0]["relative_path"]
             frozen_input = {
                 "owner_kind": "task",
                 "task_id": task_id,
                 "submission_round": values["submission_round"],
-                "platform": "baidu",
+                "platform": target_platform,
                 "account_id": account_id,
                 "owner_uid": remote_user_id,
                 "directory": prepared["directory"],
@@ -768,7 +780,7 @@ class Service:
             }
             self._record_engine_operation(
                 conn,
-                platform="baidu",
+                platform=target_platform,
                 owner_kind="task",
                 owner_id=task_id,
                 submission_round=values["submission_round"],
@@ -857,6 +869,31 @@ class Service:
                 return batch, members
         return None, None
 
+    @staticmethod
+    def _directory_target_matches_operation(
+        operation: dict, expected_remote_path: str, target_dict: dict
+    ) -> bool:
+        if (
+            operation["remote_path"] != expected_remote_path
+            or operation["snapshot"]["target"]["expected_uid"] != target_dict["expected_uid"]
+        ):
+            return False
+        if target_dict["platform"] == "gdrive":
+            if operation["logical_id"] == RESERVED_DIRECTORY_LOGICAL_ID:
+                old_dir_id = operation["snapshot"]["target"]["options"].get("remote_directory_id")
+                new_dir_id = target_dict["options"].get("remote_directory_id")
+                if old_dir_id != new_dir_id:
+                    return False
+            if operation["status"] == "SUCCEEDED":
+                raw_fid = (operation.get("remote_fs_id") or "").strip()
+                if (
+                    not raw_fid
+                    or raw_fid == "root"
+                    or not GDRIVE_REMOTE_FS_ID_PATTERN.fullmatch(raw_fid)
+                ):
+                    return False
+        return True
+
     def _matching_parent(self, conn, prepared, item):
         parent_id = item.get("parent_directory_logical_id")
         if not parent_id:
@@ -873,11 +910,9 @@ class Service:
                     "parent_directory_missing", f"请先提交父目录 {parent['remote_path']}", 409
                 )
             operation = db.get(conn, db.directory_operations, ledger["current_operation_id"])
-            if (
-                operation["remote_path"] != parent["remote_path"]
-                or operation["snapshot"]["target"]["expected_uid"] != item["target"]["expected_uid"]
-                or (child and child["parent_operation_id"] != operation["id"])
-            ):
+            if not self._directory_target_matches_operation(
+                operation, parent["remote_path"], item["target"]
+            ) or (child and child["parent_operation_id"] != operation["id"]):
                 raise Problem(
                     "parent_directory_changed",
                     f"父目录已变化，请重新预览并核对 {parent['remote_path']}",
@@ -1048,6 +1083,18 @@ class Service:
             )
             if d_ledger and d_ledger["current_operation_id"]:
                 op = existing_dirs[d_ledger["current_operation_id"]]
+                expected_parent_id = parent_op["id"] if parent_op else None
+                if (
+                    not self._directory_target_matches_operation(
+                        op, dir_item["remote_path"], dir_item["target"]
+                    )
+                    or op["parent_operation_id"] != expected_parent_id
+                ):
+                    raise Problem(
+                        "parent_directory_changed",
+                        f"父目录目标或远端目录 ID 已变化，请重新预览或重提父目录 {dir_item['remote_path']}",
+                        409,
+                    )
                 dir_lookup[key] = op
                 dir_response.append(
                     {
@@ -1587,7 +1634,7 @@ class Service:
             if request.conclusion != "uncertain":
                 platform = task["snapshot"]["target"]["platform"]
                 get_platform(platform)
-                if platform in ("bilibili", "baidu"):
+                if platform in ("bilibili", "baidu", "gdrive"):
                     refs = [ref.strip() for ref in request.evidence_refs if ref.strip()]
                     if not attempt["exit_confirmed"] or not refs:
                         raise Problem(
@@ -2039,6 +2086,150 @@ class Service:
             201,
         )
 
+    def _verify_gdrive_directory_resolution(
+        self,
+        op: dict,
+        account: dict,
+        parent_op: dict | None,
+        engine_op: dict | None,
+        requested_fs_id: str | None,
+    ) -> str:
+        from upload_platform.adapters.gdrive.runtime import inspect_operation, stat_remote_file
+
+        expected_uid = op["snapshot"]["target"]["expected_uid"]
+        locked_target_dir_id = (
+            op["snapshot"]["target"]["options"].get("remote_directory_id")
+            if op["parent_operation_id"] is None
+            else None
+        )
+        candidate = requested_fs_id
+        if candidate is None:
+            obs = op.get("last_observation")
+            if (
+                isinstance(obs, dict)
+                and obs.get("platform") == "gdrive"
+                and obs.get("verified_uid") == expected_uid
+                and obs.get("exists") is True
+                and isinstance(obs.get("remote_fs_id"), str)
+            ):
+                candidate = obs["remote_fs_id"].strip()
+        if candidate is None and engine_op is not None:
+            inspected = inspect_operation(self.database.config, engine_op["id"])
+            if isinstance(inspected, dict) and inspected.get("found"):
+                op_rec = inspected.get("operation") or {}
+                segs = op_rec.get("segments") if isinstance(op_rec.get("segments"), list) else []
+                expected_seg_count = len([s for s in op["remote_path"].split("/") if s])
+                if segs and len(segs) == expected_seg_count and isinstance(segs[-1], dict):
+                    candidate = segs[-1].get("resolved_folder_id") or segs[-1].get(
+                        "preallocated_file_id"
+                    )
+                else:
+                    candidate = op_rec.get("preallocated_file_id")
+        if candidate is None and locked_target_dir_id:
+            candidate = locked_target_dir_id
+
+        if (
+            not isinstance(candidate, str)
+            or not candidate.strip()
+            or candidate.strip() == "root"
+            or not GDRIVE_REMOTE_FS_ID_PATTERN.fullmatch(candidate.strip())
+        ):
+            raise Problem(
+                "insufficient_evidence",
+                "Google Drive 目录人工确认成功必须提供或可查回合法的远端文件夹 ID",
+                409,
+            )
+        candidate = candidate.strip()
+        if locked_target_dir_id and candidate != locked_target_dir_id:
+            raise Problem(
+                "invalid_remote_directory",
+                "人工指定的文件夹 ID 与目标锁定的 remote_directory_id 不一致",
+                409,
+            )
+
+        segments = [s for s in op["remote_path"].split("/") if s]
+        if not segments:
+            raise Problem("invalid_remote_directory", "无效的目录操作路径", 409)
+
+        def _fetch_item(fid: str) -> dict:
+            queried = stat_remote_file(self.database.config, account, fid, database=self.database)
+            raw_item = queried.get("item")
+            if not isinstance(raw_item, dict):
+                raise Problem("invalid_remote_directory", "无法读取远端目录元数据", 409)
+            return raw_item
+
+        if op["parent_operation_id"] is not None:
+            parent_fid = (parent_op.get("remote_fs_id") or "").strip() if parent_op else ""
+            if (
+                not parent_fid
+                or parent_fid == "root"
+                or not GDRIVE_REMOTE_FS_ID_PATTERN.fullmatch(parent_fid)
+            ):
+                raise Problem(
+                    "parent_directory_missing",
+                    "父目录操作尚未具备有效远端文件夹 ID，请先完成父目录核验",
+                    409,
+                )
+            leaf = _fetch_item(candidate)
+            if (
+                leaf.get("exists") is not True
+                or leaf.get("trashed") is True
+                or leaf.get("is_dir") is not True
+                or leaf.get("owned_by_me") is not True
+                or bool(leaf.get("drive_id"))
+                or leaf.get("writable") is not True
+                or leaf.get("name") != segments[-1]
+                or parent_fid not in (leaf.get("parents") or [])
+            ):
+                raise Problem(
+                    "invalid_remote_directory",
+                    "指定的远端文件夹不存在、非本人个人云盘可写文件夹或名称/父目录与目标不符",
+                    409,
+                )
+            return candidate
+
+        # 顶层基准目录操作：从末层沿着 parents 向上核验每一层名称与归属直至真实 root_folder_id
+        real_root_id = (account.get("preferences") or {}).get("root_folder_id")
+        if not isinstance(real_root_id, str) or not real_root_id:
+            root_stat = stat_remote_file(
+                self.database.config, account, "root", database=self.database
+            )
+            real_root_id = root_stat.get("file_id")
+        if not isinstance(real_root_id, str) or not real_root_id:
+            raise Problem("invalid_remote_directory", "无法解析 Google Drive 根目录真实 ID", 503)
+
+        current_id = candidate
+        for idx in range(len(segments) - 1, -1, -1):
+            node = _fetch_item(current_id)
+            is_leaf = idx == len(segments) - 1
+            if (
+                node.get("exists") is not True
+                or node.get("trashed") is True
+                or node.get("is_dir") is not True
+                or node.get("owned_by_me") is not True
+                or bool(node.get("drive_id"))
+                or (is_leaf and node.get("writable") is not True)
+                or node.get("name") != segments[idx]
+            ):
+                raise Problem(
+                    "invalid_remote_directory",
+                    "指定的远端文件夹不存在、非本人个人云盘可写文件夹或路径层级名称与目标不符",
+                    409,
+                )
+            parents = node.get("parents") or []
+            if idx == 0:
+                if real_root_id not in parents:
+                    raise Problem(
+                        "invalid_remote_directory",
+                        "指定的远端文件夹顶层父目录不在账号个人云盘根目录下",
+                        409,
+                    )
+            else:
+                if not parents or not isinstance(parents[0], str):
+                    raise Problem("invalid_remote_directory", "指定的远端文件夹缺少父目录链", 409)
+                current_id = parents[0]
+        return candidate
+
     def resolve_directory_operation(self, operation_id, key, request: DirectoryResolutionRequest):
         def prepare():
             with self.database.read() as conn:
@@ -2050,6 +2241,19 @@ class Service:
                     if op["current_attempt_id"]
                     else None
                 )
+                account = db.get(conn, db.accounts, op["account_id"])
+                parent_op = (
+                    db.get(conn, db.directory_operations, op["parent_operation_id"])
+                    if op["parent_operation_id"]
+                    else None
+                )
+                engine_op = db.one(
+                    conn,
+                    select(db.engine_operations).where(
+                        db.engine_operations.c.directory_operation_id == operation_id,
+                        db.engine_operations.c.submission_round == op["submission_round"],
+                    ),
+                )
             platform = op["snapshot"]["target"]["platform"]
             get_platform(platform)
             if request.conclusion != "uncertain":
@@ -2060,11 +2264,23 @@ class Service:
                         "人工处置目录操作需要旧执行树退出记录和明确核验依据",
                         409,
                     )
-                return attempt["id"], refs
-            return (attempt["id"] if attempt else None), request.evidence_refs
+                verified_fs_id = None
+                if request.conclusion == "succeeded":
+                    if platform == "gdrive":
+                        verified_fs_id = self._verify_gdrive_directory_resolution(
+                            op, account, parent_op, engine_op, request.remote_fs_id
+                        )
+                    elif platform == "baidu" and request.remote_fs_id is not None:
+                        if not BAIDU_REMOTE_FS_ID_PATTERN.fullmatch(request.remote_fs_id):
+                            raise Problem(
+                                "invalid_remote_directory", "百度网盘目录 fs_id 必须为正整数", 400
+                            )
+                        verified_fs_id = request.remote_fs_id
+                return attempt["id"], refs, verified_fs_id
+            return (attempt["id"] if attempt else None), request.evidence_refs, None
 
         def action(conn, prepared):
-            attempt_id, refs = prepared
+            attempt_id, refs, verified_fs_id = prepared
             op = db.get(conn, db.directory_operations, operation_id)
             attempt = (
                 db.get(conn, db.directory_attempts, attempt_id) if attempt_id is not None else None
@@ -2098,7 +2314,11 @@ class Service:
                 )
             )
             if request.conclusion != "uncertain":
-                extra = {"result_source": "manual"} if request.conclusion == "succeeded" else {}
+                extra = {}
+                if request.conclusion == "succeeded":
+                    extra["result_source"] = "manual"
+                    if verified_fs_id is not None:
+                        extra["remote_fs_id"] = verified_fs_id
                 op = directory_state(
                     conn,
                     op,

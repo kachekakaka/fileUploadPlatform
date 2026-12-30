@@ -80,13 +80,42 @@
     "Challenge": {
       "additionalProperties": false,
       "properties": {
+        "kind": {
+          "default": "qr",
+          "enum": [
+            "qr",
+            "oauth_url"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
         "challenge_id": {
           "title": "Challenge Id",
           "type": "string"
         },
         "image_path": {
-          "title": "Image Path",
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Path"
+        },
+        "auth_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Url"
         },
         "expires_at": {
           "default": null,
@@ -106,7 +135,6 @@
       },
       "required": [
         "challenge_id",
-        "image_path",
         "deadline_at"
       ],
       "title": "Challenge",
@@ -146,7 +174,8 @@
       "default": "bilibili",
       "enum": [
         "bilibili",
-        "baidu"
+        "baidu",
+        "gdrive"
       ],
       "title": "Platform",
       "type": "string"

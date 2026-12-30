@@ -65,7 +65,7 @@ class JobObserver:
         self.thread = None
 
     def start(self):
-        if os.name != "nt" or not self.database.config.baidu:
+        if os.name != "nt" or not (self.database.config.baidu or self.database.config.gdrive):
             return
         import pywintypes
         import win32event as events
@@ -141,7 +141,7 @@ class JobObserver:
                         current[identifier] = None
                     elif (
                         ex
-                        and ex.get("adapter") == "baidu"
+                        and ex.get("adapter") in ("baidu", "gdrive")
                         and ex.get("assigned")
                         and ex.get("job_name") == prefix + execution_id
                     ):

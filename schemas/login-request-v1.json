@@ -5,7 +5,8 @@
       "default": "bilibili",
       "enum": [
         "bilibili",
-        "baidu"
+        "baidu",
+        "gdrive"
       ],
       "title": "Platform",
       "type": "string"

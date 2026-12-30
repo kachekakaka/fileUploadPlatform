@@ -13,6 +13,7 @@ Version = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 LocalPath = Annotated[str, Field(min_length=1, max_length=32767)]
 BAIDU_ILLEGAL_CHARS = frozenset('/\\:*?"<>|')
 RESERVED_DIRECTORY_LOGICAL_ID = "__target_root__"
+GDRIVE_FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,256}$")
 
 
 def validate_baidu_segment(segment: str) -> str:
@@ -44,6 +45,9 @@ def normalize_baidu_remote_path(raw: str) -> str:
     clean = raw[:-1] if raw.endswith("/") else raw
     segments = [validate_baidu_segment(seg) for seg in clean.split("/")[1:]]
     return "/" + "/".join(segments)
+
+
+normalize_cloud_remote_path = normalize_baidu_remote_path
 
 
 def normalize_file_set_relative_path(raw: str) -> str:
@@ -203,8 +207,44 @@ class BaiduTarget(StrictModel):
     options: BaiduOptions
 
 
+class GDriveOptions(StrictModel):
+    remote_directory: str = Field(min_length=1)
+    remote_directory_id: str | None = None
+    conflict_policy: Literal["fail"] = "fail"
+
+    @field_validator("remote_directory")
+    @classmethod
+    def valid_remote_directory(cls, value):
+        return normalize_cloud_remote_path(value)
+
+    @field_validator("remote_directory_id")
+    @classmethod
+    def valid_remote_directory_id(cls, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or not GDRIVE_FOLDER_ID_PATTERN.fullmatch(cleaned):
+            raise ValueError("Google Drive 远端目录 ID 格式非法")
+        return cleaned
+
+    @model_validator(mode="after")
+    def match_root_and_folder_id(self):
+        if self.remote_directory == "/" and self.remote_directory_id not in (None, "root"):
+            raise ValueError("目标路径为根目录 / 时，remote_directory_id 只能省略或为 root")
+        if self.remote_directory != "/" and self.remote_directory_id == "root":
+            raise ValueError("目标路径非根目录时，remote_directory_id 不能为 root")
+        return self
+
+
+class GDriveTarget(StrictModel):
+    platform: Literal["gdrive"]
+    account: str = Field(min_length=1)
+    enabled: bool = True
+    options: GDriveOptions
+
+
 Target = Annotated[FakeTarget | BilibiliTarget, Field(discriminator="platform")]
-FileSetTarget = Annotated[BaiduTarget, Field(discriminator="platform")]
+FileSetTarget = Annotated[BaiduTarget | GDriveTarget, Field(discriminator="platform")]
 
 
 class FileEntry(StrictModel):
@@ -416,6 +456,13 @@ class Manifest(StrictModel):
                     if target["platform"] == "bilibili" and not target["options"]["hide_in_space"]:
                         # Omission and false keep the same legacy manifest and request replay key.
                         target["options"].pop("hide_in_space")
+            else:
+                for target in value["targets"]:
+                    if (
+                        target["platform"] == "gdrive"
+                        and target["options"].get("remote_directory_id") is None
+                    ):
+                        target["options"].pop("remote_directory_id", None)
         for video, value in zip(self.assets.videos, result["assets"]["videos"]):
             value["metadata"] = video.metadata.model_dump(exclude_unset=True)
         return result
@@ -496,6 +543,7 @@ class DirectoryResolutionRequest(StrictModel):
     reason: str = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
     expected_version: int = Field(ge=1)
+    remote_fs_id: str | None = None
 
     @field_validator("reason")
     @classmethod
@@ -503,6 +551,18 @@ class DirectoryResolutionRequest(StrictModel):
         if not value.strip():
             raise ValueError("需要非空理由")
         return value
+
+    @field_validator("remote_fs_id")
+    @classmethod
+    def valid_optional_remote_fs_id(cls, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or not (
+            GDRIVE_FOLDER_ID_PATTERN.fullmatch(cleaned) or re.fullmatch(r"[1-9][0-9]*", cleaned)
+        ):
+            raise ValueError("remote_fs_id 格式非法")
+        return cleaned
 
 
 class ScheduleRequest(StrictModel):

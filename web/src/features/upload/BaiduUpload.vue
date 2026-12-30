@@ -2,7 +2,7 @@
 // 仅同一标签页内的路由往返可恢复编辑内容。待查提交单独按原键持久化。
 let editor: {
   deployment: string; paths: string[]; input: string; keepTop: boolean; title: string
-  accountId: string; directory: string; edited: boolean; draft: string | null
+  accountId: string; directory: string; directoryId: string | null; edited: boolean; draft: string | null
   preview: DraftPreviewResponse | null
 } | undefined
 </script>
@@ -15,6 +15,7 @@ import { previewRequest } from '../../api/preview'
 import { usePreview } from '../../shared/usePreview'
 import type { Account, BatchSummary, DraftPreviewResponse, Page, Platform, RemoteDirectoryItem, RemoteDirectoryListing } from '../../api/types'
 import { detailPath, pageLocation } from '../../app/paths'
+import { platformIdLabel, platformName } from '../../platforms/registry'
 import { date, formatBytes, message, shortId } from '../../shared/display'
 import Pager from '../../shared/Pager.vue'
 import Status from '../../shared/Status.vue'
@@ -26,6 +27,7 @@ import { useBaiduAccounts } from './useBaiduAccounts'
 const { entries, restore, send, start, dismiss } = useSubmissions('upload-platform.baidu-submission.v1.')
 const router = useRouter()
 const baiduPlatform = ref<Platform>()
+const gdrivePlatform = ref<Platform>()
 const recentBatches = ref<BatchSummary[]>([])
 const deploymentId = ref('')
 const loading = ref(false)
@@ -46,10 +48,14 @@ const keepTopDirectory = ref(true)
 const title = ref('')
 const accountId = ref('')
 const remoteDirectory = ref('/')
+const remoteDirectoryId = ref<string | null>(null)
 
 // 远端目录浏览状态
 const browserOpen = ref(false)
 const browserDir = ref('/')
+const browserParentId = ref<string | null>(null)
+const browserNextPageToken = ref<string | null>(null)
+const browserStack = ref<Array<{ dir: string; parentId: string | null }>>([])
 const browserItems = ref<RemoteDirectoryItem[]>([])
 const browserBusy = ref(false)
 const browserError = ref('')
@@ -78,16 +84,32 @@ const {
   accounts: baiduAccounts, selected: activeAccount, error: accountError,
   loaded: accountsLoaded, loading: accountsLoading, refresh: refreshAccounts,
 } = useBaiduAccounts(deploymentId, accountId, selectInitial, bindingChanged, engineWaiting, loadPlatform)
+const currentCloudPlatformId = computed<'baidu' | 'gdrive'>(() => {
+  if (activeAccount.value?.platform === 'gdrive') return 'gdrive'
+  if (activeAccount.value?.platform === 'baidu') return 'baidu'
+  if (gdrivePlatform.value?.configured && !baiduPlatform.value?.configured) return 'gdrive'
+  return 'baidu'
+})
+const currentPlatform = computed(() =>
+  currentCloudPlatformId.value === 'gdrive' ? gdrivePlatform.value : baiduPlatform.value,
+)
+const currentCloudLabel = computed(() =>
+  currentCloudPlatformId.value === 'gdrive' ? 'Google Drive' : '百度网盘',
+)
+const isGDrive = computed(() => currentCloudPlatformId.value === 'gdrive')
 const canQueue = computed(() => !!deploymentId.value && activeAccount.value?.enabled && !!activeAccount.value.remote_user_id)
 const canBrowse = computed(() => canQueue.value && activeAccount.value?.availability === 'ready'
-  && !engineWaiting.value && baiduPlatform.value?.enabled !== false
-  && baiduPlatform.value?.capabilities.remote_directory_browse !== false)
+  && !engineWaiting.value && currentPlatform.value?.enabled !== false
+  && currentPlatform.value?.capabilities.remote_directory_browse !== false)
 const recentDirs = computed(() => activeAccount.value?.preferences?.recent_remote_directories ?? [])
 const canToggleTopDir = computed(() => selectedPaths.value.length <= 1)
 
 function selectInitial(acct: Account) {
   accountId.value = acct.id
-  if (!directoryEdited) remoteDirectory.value = acct.preferences?.default_remote_directory || '/'
+  if (!directoryEdited) {
+    remoteDirectory.value = acct.preferences?.default_remote_directory || '/'
+    remoteDirectoryId.value = acct.platform === 'gdrive' ? (acct.preferences?.default_remote_directory_id ?? null) : null
+  }
 }
 
 function selectAccount(event: Event) {
@@ -95,9 +117,20 @@ function selectAccount(event: Event) {
   accountId.value = (event.target as HTMLSelectElement).value
   if (previous || !directoryEdited) {
     remoteDirectory.value = activeAccount.value?.preferences?.default_remote_directory || '/'
+    remoteDirectoryId.value =
+      activeAccount.value?.platform === 'gdrive'
+        ? (activeAccount.value?.preferences?.default_remote_directory_id ?? null)
+        : null
     directoryEdited = false
   }
+  engineWaiting.value = currentPlatform.value?.reason === 'engine_unavailable'
   closeBrowser()
+  invalidatePreview()
+}
+
+function onRemoteDirectoryInput() {
+  directoryEdited = true
+  remoteDirectoryId.value = null
   invalidatePreview()
 }
 
@@ -106,6 +139,9 @@ function closeBrowser() {
   browseRequest = undefined
   browserBusy.value = false
   browserOpen.value = false
+  browserParentId.value = null
+  browserNextPageToken.value = null
+  browserStack.value = []
   browserItems.value = []
   browserError.value = ''
 }
@@ -206,7 +242,14 @@ async function pickFiles() {
   }
 }
 
-async function browseRemote(dir: string) {
+async function browseRemote(
+  dir: string,
+  opts: {
+    parentId?: string | null
+    pageToken?: string | null
+    nextStack?: Array<{ dir: string; parentId: string | null }>
+  } = {},
+) {
   if (!canBrowse.value || submitBusy.value || browserBusy.value) return
   const controller = new AbortController()
   browseRequest = controller
@@ -214,13 +257,22 @@ async function browseRemote(dir: string) {
   browserBusy.value = true
   browserError.value = ''
   try {
-    const res = await get<RemoteDirectoryListing>(
-      `/accounts/${encodeURIComponent(accountId.value)}/remote-directories?dir=${encodeURIComponent(dir)}`,
-      controller.signal, deploymentId.value,
-    )
+    let url = `/accounts/${encodeURIComponent(accountId.value)}/remote-directories?dir=${encodeURIComponent(dir)}`
+    if (isGDrive.value) {
+      if (opts.parentId) url += `&parent_id=${encodeURIComponent(opts.parentId)}`
+      if (opts.pageToken) url += `&page_token=${encodeURIComponent(opts.pageToken)}`
+    }
+    const res = await get<RemoteDirectoryListing>(url, controller.signal, deploymentId.value)
     if (browseRequest !== controller) return
+    if (opts.nextStack !== undefined) {
+      browserStack.value = opts.nextStack
+    }
     browserDir.value = res.dir
-    browserItems.value = res.items.filter(item => item.isdir === 1)
+    browserParentId.value =
+      res.parent_id ?? opts.parentId ?? (isGDrive.value && res.dir === '/' ? 'root' : null)
+    browserNextPageToken.value = res.next_page_token ?? null
+    const dirs = res.items.filter(item => item.isdir === 1)
+    browserItems.value = opts.pageToken ? [...browserItems.value, ...dirs] : dirs
   } catch (failure) {
     if (browseRequest !== controller || bindingChanged(failure)) return
     browserError.value = message(failure)
@@ -236,15 +288,65 @@ async function browseRemote(dir: string) {
   }
 }
 
+function openRemoteBrowser() {
+  const targetDir = remoteDirectory.value.trim() || '/'
+  if (isGDrive.value) {
+    // Google Drive 仅在已精确绑定 folder_id 时直接定位该子目录，手填或未绑定 ID 时统一从根目录 '/' 浏览防路径错配
+    if (remoteDirectoryId.value && targetDir !== '/') {
+      void browseRemote(targetDir, { parentId: remoteDirectoryId.value, nextStack: [] })
+    } else {
+      void browseRemote('/', { parentId: 'root', nextStack: [] })
+    }
+  } else {
+    void browseRemote(targetDir, { nextStack: [] })
+  }
+}
+
+function enterRemoteSubdir(entry: RemoteDirectoryItem) {
+  if (entry.writable === false) return
+  const committedStack = [
+    ...browserStack.value,
+    { dir: browserDir.value, parentId: browserParentId.value },
+  ]
+  void browseRemote(entry.path, {
+    parentId: isGDrive.value ? String(entry.fs_id) : null,
+    nextStack: committedStack,
+  })
+}
+
+function goUpRemoteDir() {
+  if (browserStack.value.length > 0) {
+    const nextStack = [...browserStack.value]
+    const prev = nextStack.pop()!
+    void browseRemote(prev.dir, { parentId: prev.parentId, nextStack })
+    return
+  }
+  if (isGDrive.value) {
+    void browseRemote('/', { parentId: 'root', nextStack: [] })
+    return
+  }
+  const upDir = parentRemoteDir(browserDir.value)
+  void browseRemote(upDir, { nextStack: [] })
+}
+
+function loadMoreRemoteDirs() {
+  if (!browserNextPageToken.value) return
+  void browseRemote(browserDir.value, {
+    parentId: browserParentId.value,
+    pageToken: browserNextPageToken.value,
+  })
+}
+
 function parentRemoteDir(dir: string) {
   if (dir === '/' || !dir.includes('/')) return '/'
   const idx = dir.lastIndexOf('/')
   return idx <= 0 ? '/' : dir.slice(0, idx)
 }
 
-function chooseRemoteDir(dir: string) {
+function chooseRemoteDir(dir: string, folderId: string | null = null) {
   if (submitBusy.value) return
   remoteDirectory.value = dir
+  remoteDirectoryId.value = isGDrive.value && folderId && folderId !== 'root' ? folderId : null
   directoryEdited = true
   closeBrowser()
   invalidatePreview()
@@ -255,14 +357,14 @@ function buildPreview() {
   invalidatePreview()
   error.value = ''
   if (!canQueue.value) {
-    error.value = '请先选择可用的百度网盘账号。'
+    error.value = `请先选择可用的${currentCloudLabel.value}账号。`
     return
   }
   if (!selectedPaths.value.length) {
     error.value = '请先选择或输入至少一个本机文件或文件夹路径。'
     return
   }
-  const body = {
+  const body: Record<string, unknown> = {
     draft_id: draftId.value,
     title: title.value.trim() || null,
     account_id: accountId.value,
@@ -270,8 +372,14 @@ function buildPreview() {
     paths: [...selectedPaths.value],
     keep_top_directory: canToggleTopDir.value ? keepTopDirectory.value : true,
   }
+  const previewEndpoint = isGDrive.value
+    ? '/dashboard/cloud-drafts/preview'
+    : '/dashboard/baidu-drafts/preview'
+  if (isGDrive.value && remoteDirectoryId.value) {
+    body.remote_directory_id = remoteDirectoryId.value
+  }
   void runPreview(
-    options => previewRequest<DraftPreviewResponse>('/dashboard/baidu-drafts/preview', body, deploymentId.value, options),
+    options => previewRequest<DraftPreviewResponse>(previewEndpoint, body, deploymentId.value, options),
     res => {
       draftId.value = res.draft_id
       preview.value = res
@@ -298,8 +406,9 @@ async function confirmSubmit() {
   if (!data || !canQueue.value || previewBusy.value || submitBusy.value) return
   error.value = ''
   let row: SubmissionEntry
+  const sourceKind = isGDrive.value ? 'gdrive_file_set' : 'baidu_file_set'
   try {
-    row = start(data, deploymentId.value, { application: 'dashboard_manual', kind: 'baidu_file_set' })
+    row = start(data, deploymentId.value, { application: 'dashboard_manual', kind: sourceKind })
   } catch {
     error.value = '浏览器无法保存原请求，本次未发送。请启用此页面的本地存储后重试。'
     return
@@ -371,8 +480,9 @@ async function loadPlatform(automatic = false) {
     const page = await get<Page<Platform>>('/platforms', current.signal, deployment)
     if (current !== platformRequest || !active || deploymentId.value !== deployment) return
     baiduPlatform.value = page.items.find(item => item.id === 'baidu')
-    engineWaiting.value = baiduPlatform.value?.reason === 'engine_unavailable'
-    platformError.value = baiduPlatform.value ? '' : '尚未配置百度网盘平台'
+    gdrivePlatform.value = page.items.find(item => item.id === 'gdrive')
+    engineWaiting.value = currentPlatform.value?.reason === 'engine_unavailable'
+    platformError.value = baiduPlatform.value || gdrivePlatform.value ? '' : '尚未配置网盘平台'
   } catch (failure) {
     if (current !== platformRequest || !active || deploymentId.value !== deployment) return
     if (!bindingChanged(failure)) platformError.value = message(failure)
@@ -392,6 +502,7 @@ function restoreEditor(deployment: string) {
   title.value = saved.title
   accountId.value = saved.accountId
   remoteDirectory.value = saved.directory
+  remoteDirectoryId.value = saved.directoryId
   directoryEdited = saved.edited
   draftId.value = saved.draft
   if (saved.preview && Date.parse(saved.preview.expires_at) > Date.now()) preview.value = saved.preview
@@ -428,7 +539,7 @@ onBeforeUnmount(() => {
   editor = {
     deployment: deploymentId.value, paths: [...selectedPaths.value], input: manualPathInput.value,
     keepTop: keepTopDirectory.value, title: title.value, accountId: accountId.value,
-    directory: remoteDirectory.value, edited: directoryEdited,
+    directory: remoteDirectory.value, directoryId: remoteDirectoryId.value, edited: directoryEdited,
     draft: previewBusy.value ? null : draftId.value, preview: preview.value,
   }
 })
@@ -438,8 +549,8 @@ onBeforeUnmount(() => {
   <template v-else>
   <header class="page-head">
     <div>
-      <h1>百度网盘手动上传</h1>
-      <p>直接选择本机文件或文件夹上传到百度网盘任意目录，不在原目录写入 upload.yaml，也不复制大文件副本</p>
+      <h1>{{ isGDrive ? 'Google Drive 手动上传' : '百度网盘手动上传' }}</h1>
+      <p>直接选择本机文件或文件夹上传到{{ currentCloudLabel }}任意目录，不在原目录写入 upload.yaml，也不复制大文件副本</p>
     </div>
     <ElButton :disabled="submitBusy" @click="resetDraft">新建草稿</ElButton>
   </header>
@@ -454,10 +565,10 @@ onBeforeUnmount(() => {
     平台读取失败。{{ platformError }} <ElButton @click="loadPlatform()">重试读取平台</ElButton>
   </p>
   <p v-if="engineWaiting" class="notice">
-    百度网盘引擎暂不可用，目录浏览已暂停。仍可手动填写目标目录并在本地排队，恢复后符合条件的任务会自动继续。
+    {{ currentCloudLabel }}引擎暂不可用，目录浏览已暂停。仍可手动填写目标目录并在本地排队，恢复后符合条件的任务会自动继续。
   </p>
-  <p v-else-if="baiduPlatform && !baiduPlatform.enabled" class="notice">
-    百度网盘引擎尚未就绪（{{ baiduPlatform.reason || '未配置' }}），请先在设置页核对引擎配置。
+  <p v-else-if="currentPlatform && !currentPlatform.enabled" class="notice">
+    {{ currentCloudLabel }}引擎尚未就绪（{{ currentPlatform.reason || '未配置' }}），请先在设置页核对引擎配置。
   </p>
 
   <section class="panel">
@@ -499,25 +610,25 @@ onBeforeUnmount(() => {
   </section>
 
   <section class="panel">
-    <h2>2. 选择百度账号与网盘目标父目录</h2>
+    <h2>2. 选择网盘账号与目标父目录</h2>
     <div class="row">
       <ElButton size="small" :loading="accountsLoading" :disabled="!deploymentId" @click="refreshAccounts()">刷新账号</ElButton>
       <span v-if="accountError" class="notice error" role="alert">{{ accountError }}</span>
       <template v-else-if="accountsLoaded && !baiduAccounts.length">
-        尚未添加百度网盘账号。<RouterLink :to="pageLocation('/accounts')">添加账号</RouterLink>
+        尚未添加网盘账号。<RouterLink :to="pageLocation('/accounts')">添加账号</RouterLink>
       </template>
       <template v-else-if="activeAccount && activeAccount.availability !== 'ready'">
         <span role="status">{{ waitingReason(activeAccount) }}。{{ canQueue ? '可先排队，恢复后才能上传。请保留本机原件。' : '' }}</span>
         <RouterLink :to="pageLocation('/accounts', { account: activeAccount.id })">查看账号</RouterLink>
       </template>
       <template v-else-if="accountsLoaded && !activeAccount && baiduAccounts.length">
-        {{ baiduAccounts.some(a => a.enabled) ? '请选择百度网盘账号。' : '百度网盘账号已手动停用，请先启用。' }}
+        {{ baiduAccounts.some(a => a.enabled) ? '请选择网盘账号。' : '网盘账号已手动停用，请先启用。' }}
         <RouterLink :to="pageLocation('/accounts')">查看账号</RouterLink>
       </template>
     </div>
     <div class="filters">
       <label class="field">
-        百度网盘账号
+        网盘账号
         <select :value="accountId" :disabled="submitBusy" @change="selectAccount">
           <option value="">请选择账号</option>
           <option
@@ -526,7 +637,7 @@ onBeforeUnmount(() => {
             :value="acct.id"
             :disabled="!acct.enabled || !acct.remote_user_id"
           >
-            {{ acct.display_name }}（UID {{ acct.remote_user_id }} · {{ waitingReason(acct) || '可用' }}）
+            [{{ platformName(acct.platform) }}] {{ acct.display_name }}（{{ platformIdLabel(acct.platform) }} {{ acct.remote_user_id }} · {{ waitingReason(acct) || '可用' }}）
           </option>
         </select>
       </label>
@@ -536,7 +647,7 @@ onBeforeUnmount(() => {
           v-model="remoteDirectory"
           :disabled="submitBusy"
           placeholder="/备份"
-          @input="directoryEdited = true; invalidatePreview()"
+          @input="onRemoteDirectoryInput"
         />
       </label>
       <label class="field">
@@ -552,10 +663,13 @@ onBeforeUnmount(() => {
     <div class="row" style="margin-top: 10px">
       <ElButton
         :disabled="!canBrowse || browserBusy || submitBusy"
-        @click="browseRemote(remoteDirectory.trim() || '/')"
+        @click="openRemoteBrowser"
       >
         浏览网盘目录
       </ElButton>
+      <small v-if="isGDrive && remoteDirectoryId" class="muted">
+        已绑定文件夹 ID：<code>{{ remoteDirectoryId }}</code>
+      </small>
       <template v-if="recentDirs.length">
         <span class="muted">最近目录：</span>
         <ElButton
@@ -563,7 +677,7 @@ onBeforeUnmount(() => {
           :key="dir"
           size="small"
           :disabled="submitBusy"
-          @click="chooseRemoteDir(dir)"
+          @click="chooseRemoteDir(dir, null)"
         >
           {{ dir }}
         </ElButton>
@@ -574,18 +688,31 @@ onBeforeUnmount(() => {
       <div class="row" style="justify-content: space-between; margin-bottom: 8px">
         <strong>远端目录：<code>{{ browserDir }}</code></strong>
         <div class="row">
-          <ElButton size="small" :disabled="browserDir === '/' || browserBusy" @click="browseRemote(parentRemoteDir(browserDir))">上级目录</ElButton>
-          <ElButton size="small" type="primary" @click="chooseRemoteDir(browserDir)">选中当前目录</ElButton>
+          <ElButton size="small" :disabled="(browserDir === '/' && !browserStack.length) || browserBusy" @click="goUpRemoteDir">
+            {{ isGDrive && !browserStack.length && browserDir !== '/' ? '返回根目录' : '上级目录' }}
+          </ElButton>
+          <ElButton size="small" type="primary" @click="chooseRemoteDir(browserDir, browserParentId)">选中当前目录</ElButton>
           <ElButton size="small" @click="closeBrowser">关闭</ElButton>
         </div>
       </div>
       <p v-if="browserError" class="notice error" role="alert">{{ browserError }}</p>
-      <p v-else-if="browserBusy" class="muted" role="status">正在读取网盘目录…</p>
-      <ul v-else-if="browserItems.length">
-        <li v-for="entry in browserItems" :key="entry.path" style="margin-bottom: 4px">
-          <ElButton size="small" @click="browseRemote(entry.path)">📁 {{ entry.server_filename || entry.path }}</ElButton>
-        </li>
-      </ul>
+      <p v-else-if="browserBusy && !browserItems.length" class="muted" role="status">正在读取网盘目录…</p>
+      <template v-else-if="browserItems.length">
+        <ul>
+          <li v-for="entry in browserItems" :key="String(entry.fs_id) + ':' + entry.path" style="margin-bottom: 4px">
+            <ElButton
+              size="small"
+              :disabled="entry.writable === false || browserBusy"
+              @click="enterRemoteSubdir(entry)"
+            >
+              📁 {{ entry.server_filename || entry.path }}{{ entry.writable === false ? '（只读）' : '' }}
+            </ElButton>
+          </li>
+        </ul>
+        <div v-if="browserNextPageToken" class="row" style="margin-top: 8px">
+          <ElButton size="small" :loading="browserBusy" @click="loadMoreRemoteDirs">加载更多</ElButton>
+        </div>
+      </template>
       <p v-else class="muted">该目录下暂无子文件夹</p>
     </div>
 

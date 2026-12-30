@@ -3,7 +3,10 @@
 from dataclasses import dataclass
 from typing import Callable
 
-from upload_platform.application.contracts import normalize_baidu_remote_path
+from upload_platform.application.contracts import (
+    normalize_baidu_remote_path,
+    normalize_cloud_remote_path,
+)
 from upload_platform.domain.core import Problem
 
 
@@ -218,6 +221,105 @@ def _describe_baidu(
     }
 
 
+def _bind_gdrive(account: dict, target: dict) -> None:
+    uid_val = account.get("remote_user_id")
+    if not uid_val or not account.get("credential_reference"):
+        raise Problem("invalid_account", "Google Drive 账号缺少稳定标识或凭据引用")
+    target["expected_uid"] = uid_val
+
+
+def _unchanged_gdrive(account: dict, target: dict) -> bool:
+    return target.get("expected_uid") == account.get("remote_user_id")
+
+
+def _validate_gdrive_target_and_engine(
+    target: dict, remote_path: str, config: object, capabilities=None
+) -> None:
+    deployment = getattr(config, "gdrive", None)
+    if deployment is None:
+        raise Problem("engine_not_configured", "尚未配置 Google Drive 引擎", 409)
+    if capabilities is None:
+        capabilities = deployment.capabilities()
+    if target["options"].get("conflict_policy") != "fail":
+        raise Problem("UNSUPPORTED_OPTION", "Google Drive 首版冲突策略仅支持 fail")
+    if capabilities.get("implemented_conflict_fail") is not True:
+        raise Problem("UNSUPPORTED_OPTION", "当前 Google Drive 引擎构建不支持 fail 冲突策略", 409)
+    try:
+        normalize_cloud_remote_path(remote_path)
+    except ValueError as exc:
+        raise Problem("invalid_path", str(exc)) from exc
+    target["engine_build_id"] = deployment.build_id
+
+
+def _validate_gdrive_item(item: dict, config: object, *, capabilities=None) -> None:
+    if item["mode"] != "file_set":
+        raise Problem("invalid_manifest", "Google Drive 仅支持 file_set 通用文件单元")
+    _validate_gdrive_target_and_engine(item["target"], item["remote_path"], config, capabilities)
+
+
+def _validate_gdrive_directory(directory_item: dict, config: object, *, capabilities=None) -> None:
+    _validate_gdrive_target_and_engine(
+        directory_item["target"], directory_item["remote_path"], config, capabilities
+    )
+
+
+def _describe_gdrive(
+    config: object, login_capabilities: dict, available: int, *, prefetched_caps=None
+) -> dict:
+    deployment = getattr(config, "gdrive", None)
+    gui_login = login_capabilities.get("gui_login", {})
+    gdrive_login = (gui_login.get("by_platform") or {}).get("gdrive")
+    engine, error = _resolve_engine_capabilities(deployment, "gdrive", prefetched_caps)
+    if error is None and engine.get("supervised_exec") is not True:
+        error = "execution_not_implemented"
+    if error is None and deployment is not None:
+        oauth_status = deployment.oauth_client_status()
+        if oauth_status is not None:
+            error = oauth_status
+    login_available = (
+        bool(gdrive_login and gdrive_login.get("available")) if gdrive_login else False
+    )
+    login_reason = (
+        gdrive_login.get("reason")
+        if gdrive_login is not None
+        else (error or "engine_interaction_incompatible")
+    )
+    implemented = deployment is not None and error != "execution_not_implemented"
+    return {
+        "id": "gdrive",
+        "implemented": implemented,
+        "configured": deployment is not None,
+        "enabled": error is None,
+        "reason": error,
+        "available_accounts": available,
+        "engine_build": engine.get("engine_build_id"),
+        "capabilities": {
+            "login": login_available,
+            "login_reason": login_reason,
+            "multipart": False,
+            "file_set": True,
+            "empty_dir": bool(engine.get("implemented_empty_dir", False))
+            if deployment is not None
+            and error in (None, "oauth_client_not_configured", "oauth_client_invalid")
+            else False,
+            "zero_byte": bool(engine.get("implemented_zero_byte", False))
+            if deployment is not None
+            and error in (None, "oauth_client_not_configured", "oauth_client_invalid")
+            else False,
+            "conflict_fail": bool(engine.get("implemented_conflict_fail", False))
+            if deployment is not None
+            and error in (None, "oauth_client_not_configured", "oauth_client_invalid")
+            else False,
+            "remote_query": error is None,
+            "remote_directory_browse": error is None,
+            "auth_routes": list(engine.get("auth_routes", ["oauth_pkce"])) if error is None else [],
+            "verified_execution": bool(
+                error is None and engine.get("verified_supervised_exec", False)
+            ),
+        },
+    }
+
+
 REGISTRY: dict[str, PlatformSpec] = {
     "bilibili": PlatformSpec(
         id="bilibili",
@@ -242,6 +344,18 @@ REGISTRY: dict[str, PlatformSpec] = {
         validate_item=_validate_baidu_item,
         validate_directory=_validate_baidu_directory,
         describe=_describe_baidu,
+    ),
+    "gdrive": PlatformSpec(
+        id="gdrive",
+        allowed_modes=frozenset({"file_set"}),
+        min_concurrency=1,
+        max_concurrency=1,
+        supports_directories=True,
+        bind_account=_bind_gdrive,
+        check_account_unchanged=_unchanged_gdrive,
+        validate_item=_validate_gdrive_item,
+        validate_directory=_validate_gdrive_directory,
+        describe=_describe_gdrive,
     ),
     "fake": PlatformSpec(
         id="fake",
@@ -270,7 +384,7 @@ def get_platform(platform_id: str) -> PlatformSpec:
 def probe_engine_capabilities(config: object) -> dict[str, tuple[dict | None, str | None]]:
     """单次请求内按平台只读一次 capabilities.json，不跨请求缓存。"""
     result: dict[str, tuple[dict | None, str | None]] = {}
-    for platform in ("bilibili", "baidu"):
+    for platform in ("bilibili", "baidu", "gdrive"):
         deployment = getattr(config, platform, None)
         if deployment is None:
             result[platform] = (None, "engine_not_configured")

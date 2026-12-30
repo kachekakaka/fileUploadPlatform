@@ -10,12 +10,14 @@
 
 ## 命令和覆盖
 
-先选用[安装时的虚拟环境](../docs/operations/core-mvp.md#安装与启动)。以下路径对应安装示例，已有环境放在别处时，直接将 `$pythonExe` 指向该环境的 `Scripts/python.exe`。仅查文档时，执行下面两行即可，无需创建测试轮次。
+优先使用[已安装本仓依赖的环境](../docs/operations/core-mvp.md#安装与启动)。将 `$pythonExe` 指向该环境的 `Scripts/python.exe`，若当前 `python` 已有依赖，可直接用下例。仅核对文档链接和索引需要 `markdown-it-py`，无需新建测试轮次。
 
 ```powershell
-$pythonExe = Join-Path (Split-Path (Get-Location) -Parent) 'fileUploadPlatform_datas/venv/Scripts/python.exe'
+$pythonExe = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 & $pythonExe -B tools/check_docs.py
 ```
+
+修改操作示例、CLI 参数、包内说明或库格式时，运行 `& $pythonExe -B -m pytest tests/unit/test_check_docs.py -q`。[文档用例](unit/test_check_docs.py)检查操作文档命令块和行内完整命令，仅解析参数，不执行登录或提交。随包说明按当前源码库版本检查，成品另见[便携版验收](#mumu-便携版验收)。
 
 测试按[影响范围](../docs/测试/README.md#失败结果复用与停止条件)选用下表中的目录、文件或用例。测试夹具默认在仓外 `../fileUploadPlatform_tmp/core-mvp-tests/<随机UUID>/` 留存数据库、合成素材与日志，父目录可用 `UPLOAD_PLATFORM_TEST_ROOT` 指定。以下演示需要完整本地回归时如何另存本轮日志与 JUnit。
 
@@ -39,7 +41,7 @@ $LASTEXITCODE
 | 恢复（Windows 进程与故障） | `& $pythonExe -m pytest tests/recovery -q` | Fake 与 Bilibili 真实进程/Job 监督、取消与成功竞争、启动与交接窗口崩溃、引擎镜像临时占用（32/33）单/双引擎自动重试与安全守卫、百度操作查回 3 次超时自动重查、崩溃 stderr 内存脱敏尾部与全仓脱敏异常堆栈日志、宿主资源泄漏保护、便携状态文件锁与进程存活核验、账号维护与查询重启收尾、人工处置 |
 | 端到端（CLI / Server / Worker） | `& $pythonExe -m pytest tests/e2e/test_cli_server_worker.py tests/e2e/test_bilibili_cli.py -q` | CLI → HTTP API → 独立 Worker → Fake/Bilibili 模拟宿主 → 取消/重提/重启/外置清单恢复/定时规则/审核查询 |
 
-时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql`、`schema-v5.sql`、`schema-v6.sql` 为有意冻结的历史库结构夹具，用于验证 `Database.initialize()` 只读拒开旧库且不修改原库或生成 WAL，以及 `v6 → v7` / `v5 → v7` 升级与安全回退。
+时间边界采用可控 `Clock` 与真实 SQLite，进程与 HTTP 用真实时间与子进程，媒体均为最小合成字节，不接触真实平台账号。`tests/fixtures/schema-v1.sql`、`schema-v5.sql`、`schema-v6.sql`、`schema-v7.sql` 为有意冻结的历史库结构夹具，用于验证 `Database.initialize()` 只读拒开旧库且不修改原库或生成 WAL，以及 `v5 / v6 / v7 → v8` 升级与安全回退（见 [Schema v8 迁移与回退](integration/test_schema_v8_and_migration.py)）。
 
 [任务](integration/test_leases_and_schedules.py)与[目录](integration/test_file_set_batches_and_directories.py)的跨页领取用例共用[排队样本和查询计数](helpers/claim_queue.py)。在隔离库中构造带取消标记或超过迟到窗口的排队项，验证受阻账号的收尾、其他账号的领取和名额恢复。只统计候选分页时排除读取租约及依赖子项的查询。写锁等待期间的时间边界见[锁与时钟用例](integration/test_lock_time_boundaries.py)。
 
@@ -79,14 +81,25 @@ npm --prefix web ci
 npm --prefix web run build
 & $pythonExe -m pip install playwright
 $env:UPLOAD_PLATFORM_TEST_CHROME = '<本机 Chrome 可执行文件的绝对路径>'
-& $pythonExe -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_dashboard_baidu.py tests/e2e/test_dashboard_perf_ux.py tests/e2e/test_full_embed.py -q
+& $pythonExe -m pytest tests/e2e/test_dashboard.py tests/e2e/test_dashboard_works.py tests/e2e/test_dashboard_bilibili.py tests/e2e/test_dashboard_baidu.py tests/e2e/test_dashboard_gdrive.py tests/e2e/test_dashboard_perf_ux.py tests/e2e/test_full_embed.py -q
 ```
+
+## Google Drive 独立引擎与跨进程恢复
+
+在同级引擎仓 `../gdrive-upload-engine` 构建 `cargo build --locked -p gdrive-upload-engine --features protocol-fixture`（测试构建严禁用于真实账号）后，运行 [Google Drive 跨仓集成与恢复测试](integration/test_gdrive_real_engine_and_recovery.py) 与 [Google Drive 面板浏览器 E2E](e2e/test_dashboard_gdrive.py)，覆盖 OAuth PKCE `S256` 授权与域名白名单、客户端配置故障与 `invalid_grant` 隔离、分页浏览与重名 `folder_id` 精确绑定、流式分块取消与 `308` 跨进程续传、同大小改 `mtime` 拦截、成品窗口 `200 / 308 / 404` 保守恢复及 `UNCERTAIN` 目录人工核验。三引擎单端故障隔离见 [test_engine_isolation.py](recovery/test_engine_isolation.py)。
 
 ## 百度网盘独立引擎、跨进程恢复与 P5 便携隔离/升级
 
 - **本仓**。[文件集校验](unit/test_file_set_contracts.py)覆盖根路径复用、文件属性读取和目录联接替换。[私有草稿和面板](integration/test_baidu_manual_drafts_and_dashboard_p4.py)覆盖预览明细、版本冲突、待核验时排队、首次提交复查及进度视图。[文件及目录批次](integration/test_file_set_batches_and_directories.py)覆盖混合清单并发首提、批量写入回滚、受阻账号与其他账号分别领取、在途引用、局部重提、目录依赖、新旧快照及多轮历史复用。升级样本见[历史 v5 升级](integration/test_v6_schema_and_migration.py)与[Schema v7 索引及迁移回退](integration/test_schema_v7_and_migration.py)。
 - **协议与恢复**。在同级引擎仓构建 `cargo build --locked -p baidu-upload-engine --features protocol-fixture`，将 `BAIDU_FIXTURE_ENGINE_EXE` 指向生成的测试 EXE。运行 [P2](integration/test_baidu_real_engine_p2.py) 和 [P3](recovery/test_baidu_upload_recovery_p3.py) 可验证扫码、名额、分片接管、源变更、冲突、0 字节、秒传及失联查验。真实 Windows 进程连接的是本机模拟服务。
 - **定向恢复验证**。设置上述夹具后，用 `& $pythonExe -m pytest tests/recovery/test_baidu_upload_recovery_p3.py -k "worker_loss or directory_exit_proof or invalid_baidu_validation" -q -rs` 验证默认租期接管、API 句柄边界、核验与浏览失效后同 UID 重登及原任务恢复。测试只结束本用例创建的 Worker 或进程树。配好 Chrome 和前端构建后，[网盘与批次](e2e/test_dashboard_baidu.py)使用隔离库验证扫码往返、账号提示与刷新放缓、断线、超时、定向重提和同端口切换部署。
+- **引擎临时占用**。使用上述百度测试 EXE 运行下方 P3 用例，核对文件与目录未启动时释放名额、取消优先及隔离恢复后继续原单。[尝试次数与依赖](recovery/test_engine_busy_retry.py)另用独立程序副本验证父目录等待和失败两种情况，无需外部引擎。
+
+```powershell
+$p3 = 'tests/recovery/test_baidu_upload_recovery_p3.py'
+& $pythonExe -B -m pytest -q -rs "${p3}::test_locked_engine_releases_baidu_slot_for_next_file" "${p3}::test_isolated_baidu_waits_on_original_work[launch]"
+```
+
 - **P5 便携包**。在引擎仓运行 `cargo build --release --locked -p baidu-upload-engine`，用该版 EXE 输出 `capabilities.json`，将 `BAIDU_RELEASE_ENGINE_DIR` 指向两者所在的正式构建目录。[P5 套件](e2e/test_p5_portable_isolation_and_upgrade.py)覆盖打包输入、能力、A/B 隔离及合成 v5 副本升级回退。双引擎用例还需 `BUE_RELEASE_ENGINE_DIR` 指向含正式 B 站 EXE 和对应能力文件的目录。测试只锁临时副本，加载当前源码，覆盖两端交替占用、补起、解锁和仅 API 在线时的复查。
 - **运行中故障**。[共享状态测试](recovery/test_engine_isolation.py)覆盖并发、迟到结果、退避和接手。业务用例另按上文提供两端协议夹具及 Chrome。跨平台积压测试同时需要 `BUE_TEST_EXECUTABLE`、`BUE_HTTP_TEST_MODULE` 和 `BAIDU_FIXTURE_ENGINE_EXE`。普通夹具验证单次未启动的收尾，[启用隔离的副本](helpers/engine_isolation.py)另验后续原单等待与恢复。正式验包始终使用正式引擎。
 
@@ -116,7 +129,9 @@ $env:UPLOAD_PLATFORM_TEST_FFMPEG = '<FFmpeg 可执行文件的绝对路径>' # �
 
 ### MuMu 便携版验收
 
-需要空闲的本机 8765 端口、本机 Chrome 与较短的仓外临时目录（旧格式数据库拒开保护已直接复用仓内 `tests/fixtures/schema-v1.sql` 自包含校验，无需外部历史 ZIP）：
+设置 `UPLOAD_PLATFORM_TEST_PORTABLE_ZIP` 指向待验 ZIP 后，可单独运行 `& $pythonExe -B -m pytest tests/e2e/test_windows_portable.py::test_portable_release_matches_runtime_and_readme -q -rs`。该用例一次解包，用包内 Python 读取启动预算和数据库版本，核对清单、根目录 README 及其相对引用，无需 Chrome 或空闲端口。
+
+完整便携验收另需空闲的本机 8765 端口、本机 Chrome 与较短的仓外临时目录。旧格式拒开使用仓内 `tests/fixtures/schema-v1.sql`，无需历史 ZIP。
 
 ```powershell
 $env:UPLOAD_PLATFORM_TEST_PORTABLE_ZIP = '<Windows 便携 ZIP 的绝对路径>'

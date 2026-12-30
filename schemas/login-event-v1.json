@@ -4,6 +4,7 @@
     "type": {
       "enum": [
         "login_qr_ready",
+        "login_oauth_ready",
         "login_progress"
       ],
       "title": "Type",
@@ -58,6 +59,19 @@
       ],
       "default": null,
       "title": "Png Base64"
+    },
+    "auth_url": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Auth Url"
     },
     "deadline_at": {
       "anyOf": [

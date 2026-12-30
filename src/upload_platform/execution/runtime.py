@@ -62,6 +62,10 @@ def read_result(attempt, *, platform=None, owner_kind="task"):
             from upload_platform.adapters.baidu.runtime import read_baidu_result
 
             return read_baidu_result(attempt, owner_kind)
+        if adapter == "gdrive":
+            from upload_platform.adapters.gdrive.runtime import read_gdrive_result
+
+            return read_gdrive_result(attempt, owner_kind)
         if adapter == "fake":
             result = HostResult.model_validate_json(Path(path).read_text(encoding="utf-8"))
             verify_identity(result, attempt)
@@ -166,13 +170,18 @@ class Supervisor:
         from upload_platform.adapters.registry import get_platform
 
         spec = get_platform(platform)
-        if not spec.supports_directories or platform != "baidu":
+        if not spec.supports_directories or platform not in ("baidu", "gdrive"):
             self.store.finish_directory(
                 original,
                 "permanent",
                 proof="no_execution_intent",
                 error="unsupported_operation",
             )
+            return
+        if platform == "gdrive":
+            from upload_platform.adapters.gdrive.runtime import execute_directory
+
+            execute_directory(self, original)
             return
         from upload_platform.adapters.baidu.runtime import execute_directory
 
@@ -193,6 +202,11 @@ class Supervisor:
                 return
             if platform == "baidu":
                 from upload_platform.adapters.baidu.runtime import execute_task
+
+                execute_task(self, original)
+                return
+            if platform == "gdrive":
+                from upload_platform.adapters.gdrive.runtime import execute_task
 
                 execute_task(self, original)
                 return
@@ -391,6 +405,11 @@ class Supervisor:
 
                 recover_owner(self, original, "task", proof)
                 return
+            if platform == "gdrive":
+                from upload_platform.adapters.gdrive.runtime import recover_owner
+
+                recover_owner(self, original, "task", proof)
+                return
             error, result = None, None
             if platform in ("bilibili", "fake"):
                 try:
@@ -461,7 +480,7 @@ class Supervisor:
             from upload_platform.adapters.registry import get_platform
 
             spec = get_platform(platform)
-            if not spec.supports_directories or platform != "baidu":
+            if not spec.supports_directories or platform not in ("baidu", "gdrive"):
                 outcome = (
                     ("cancelled" if op["cancel_requested_at"] else "permanent")
                     if proof == "no_execution_intent"
@@ -474,6 +493,11 @@ class Supervisor:
                     error="unsupported_operation",
                     recovery=True,
                 )
+                return
+            if platform == "gdrive":
+                from upload_platform.adapters.gdrive.runtime import recover_owner
+
+                recover_owner(self, original, "directory_operation", proof)
                 return
             from upload_platform.adapters.baidu.runtime import recover_owner
 

@@ -13,7 +13,11 @@ from pydantic import Field, model_validator
 from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from upload_platform.application.contracts import StrictModel, Empty
+from upload_platform.adapters.gdrive.protocol import (
+    GDRIVE_REMOTE_FS_ID_PATTERN,
+    GDRIVE_UID_PATTERN,
+)
+from upload_platform.application.contracts import Empty, GDRIVE_FOLDER_ID_PATTERN, StrictModel
 from upload_platform.domain.core import Problem, uid
 from upload_platform.infrastructure import database as db
 from upload_platform.infrastructure.windows import (
@@ -26,7 +30,7 @@ from upload_platform.infrastructure.windows import (
 
 
 class MaintenanceRequest(StrictModel):
-    platform: Literal["bilibili", "baidu"] = "bilibili"
+    platform: Literal["bilibili", "baidu", "gdrive"] = "bilibili"
     kind: Literal["login", "validate", "renew"] = "login"
     account_id: str | None = None
     import_file: str | None = None
@@ -44,12 +48,17 @@ class AccountEnabled(StrictModel):
 
 class AccountPreferences(StrictModel):
     default_remote_directory: str | None = None
+    default_remote_directory_id: str | None = None
     recent_remote_directories: list[str] | None = Field(default=None, max_length=20)
 
     @model_validator(mode="after")
     def require_at_least_one_field(self):
-        if self.default_remote_directory is None and self.recent_remote_directories is None:
-            raise ValueError("至少需要提供 default_remote_directory 或 recent_remote_directories")
+        if (
+            self.default_remote_directory is None
+            and self.recent_remote_directories is None
+            and "default_remote_directory_id" not in self.model_fields_set
+        ):
+            raise ValueError("至少需要提供一项远端目录偏好字段")
         return self
 
 
@@ -61,7 +70,7 @@ def schedule_renewal(conn, account_id, execution, at):
     reference = execution.get("credential_reference")
     if reference != account["credential_reference"]:
         return
-    if account["platform"] == "baidu":
+    if account["platform"] in ("baidu", "gdrive"):
         # 明确失效取代同一凭据的待核验，旧版本的结果不能影响新登录。
         block = db.account_blocks.c
         conn.execute(
@@ -89,8 +98,8 @@ def schedule_renewal(conn, account_id, execution, at):
             created_at=at,
         )
     )
-    if account["platform"] == "baidu":
-        # 百度网盘凭据失效后立即阻塞新领取，由用户在面板通过扫码重新授权（不自动发无交互续期）。
+    if account["platform"] in ("baidu", "gdrive"):
+        # 百度网盘与 Google Drive 凭据明确失效后立即阻塞新领取，由用户在面板以同一账号重新授权（不发无交互后台 renew）。
         return
     if db.one(
         conn,
@@ -209,6 +218,19 @@ class Accounts:
             if engine is None:
                 raise Problem("engine_not_configured", "尚未配置百度网盘引擎", 409)
             return engine, engine.capabilities()
+        if platform == "gdrive":
+            engine = self.database.config.gdrive
+            if engine is None:
+                raise Problem("engine_not_configured", "尚未配置 Google Drive 引擎", 409)
+            caps = engine.capabilities()
+            oauth_status = engine.oauth_client_status()
+            if oauth_status is not None:
+                raise Problem(
+                    oauth_status,
+                    "Google Drive OAuth 客户端配置缺失或无效，请核对私有配置文件",
+                    409,
+                )
+            return engine, caps
         raise Problem("unsupported_platform", f"不支持平台维护操作: {platform}", 409)
 
     def deployment(self, platform: str = "bilibili"):
@@ -277,7 +299,12 @@ class Accounts:
                 except Problem as exc:
                     if exc.code == "engine_unavailable":
                         continue
-                    if exc.code in ("engine_incompatible", "engine_not_configured"):
+                    if exc.code in (
+                        "engine_incompatible",
+                        "engine_not_configured",
+                        "oauth_client_not_configured",
+                        "oauth_client_invalid",
+                    ):
                         self._unstarted(operation, "WAITING", exc.code)
                     elif exc.code not in ("maintenance_waiting", "maintenance_already_started"):
                         raise
@@ -310,7 +337,11 @@ class Accounts:
                 != current["old_credential_reference"]
             ):
                 return
-            if reason == "engine_unavailable":
+            if reason in (
+                "engine_unavailable",
+                "oauth_client_not_configured",
+                "oauth_client_invalid",
+            ):
                 ex = self._retry_validation(ex)
             conn.execute(
                 update(db.account_maintenance)
@@ -368,7 +399,11 @@ class Accounts:
             self._unstarted(operation, "STARTING", exc.code)
             return
         try:
-            host.send(started["engine_request"])
+            host.send(
+                self.engine_stdin_payload(
+                    operation.get("platform", "bilibili"), started["engine_request"]
+                )
+            )
             deadline = time.monotonic() + 150
             while (not host.exited() or host.active_count()) and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -385,8 +420,10 @@ class Accounts:
             for platform, engine in (
                 ("bilibili", self.database.config.bilibili),
                 ("baidu", self.database.config.baidu),
+                ("gdrive", self.database.config.gdrive),
             )
             if engine is not None
+            and (platform != "gdrive" or engine.oauth_client_status() is None)
             and not (retries_only and self.database.config.engine_reason(platform))
         }
         if not configured:
@@ -532,20 +569,20 @@ class Accounts:
             if body.account_id:
                 with self.database.read() as conn:
                     account = db.get(conn, db.accounts, body.account_id)
-                if account["platform"] not in ("bilibili", "baidu"):
+                if account["platform"] not in ("bilibili", "baidu", "gdrive"):
                     raise Problem("invalid_account", "该操作仅用于真实平台账号")
                 if "platform" in body.model_fields_set and body.platform != account["platform"]:
                     raise Problem("invalid_account", "请求平台与目标账号所属平台不符", 409)
                 platform = account["platform"]
             if body.import_file is not None:
-                if platform == "baidu":
+                if platform in ("baidu", "gdrive"):
                     raise Problem(
-                        "invalid_import_path", "百度网盘首版仅支持扫码登录，不支持导入文件"
+                        "invalid_import_path", "网盘账号仅支持面板交互授权登录，不支持导入文件"
                     )
                 if body.kind != "login" or not Path(body.import_file).is_absolute():
                     raise Problem("invalid_import_path", "仅登录可导入本机绝对路径的凭据文件")
-            if platform == "baidu" and body.kind == "renew":
-                raise Problem("unsupported_operation", "百度网盘请通过扫码登录完成重新授权", 409)
+            if platform in ("baidu", "gdrive") and body.kind == "renew":
+                raise Problem("unsupported_operation", "网盘账号请通过交互登录完成重新授权", 409)
             engine = self.deployment(platform)
             return platform, engine
 
@@ -711,6 +748,20 @@ class Accounts:
                     coordinate_registration=operation["account_id"] is None,
                 )
                 command = [*engine.command, subcmd]
+            elif platform == "gdrive":
+                subcmd = (
+                    "supervised-login" if operation["kind"] == "login" else "supervised-validate"
+                )
+                request = dict(
+                    protocol_version=1,
+                    operation_id=operation_id,
+                    state_root=str(engine.state_root),
+                    result_path=execution["result_path"],
+                    expected_uid=operation["expected_mid"],
+                    credential_reference=operation["old_credential_reference"],
+                    coordinate_registration=operation["account_id"] is None,
+                )
+                command = [*engine.command, subcmd]
             else:
                 request = dict(
                     protocol_version=1,
@@ -733,6 +784,16 @@ class Accounts:
         return self.service.mutate(
             "account-maintenance:start:" + operation_id, key, Empty(), prepare, action
         )
+
+    def engine_stdin_payload(self, platform: str, engine_request: dict) -> dict:
+        if platform == "gdrive":
+            engine = self.deployment("gdrive")
+            return {
+                **engine_request,
+                "oauth_client_file": str(engine.oauth_client_file),
+                "proxy_url": engine.proxy_url,
+            }
+        return engine_request
 
     def process(self, operation_id, key, body):
         def action(conn, _):
@@ -768,10 +829,18 @@ class Accounts:
         self.observe(operation_id)
         return result
 
+    @staticmethod
+    def _valid_platform_user_id(platform: str, value) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        if platform == "gdrive":
+            return bool(GDRIVE_UID_PATTERN.fullmatch(value))
+        return value.isascii() and value.isdecimal() and int(value) > 0 and str(int(value)) == value
+
     def identified(self, operation_id, key):
         operation = self.get(operation_id)
         platform = operation.get("platform", "bilibili")
-        id_key = "verified_uid" if platform == "baidu" else "verified_mid"
+        id_key = "verified_uid" if platform in ("baidu", "gdrive") else "verified_mid"
         path = Path(operation["execution"]["result_path"]).with_name("identified.json")
         try:
             if path.resolve() != path.absolute() or path.stat().st_size > 4096:
@@ -788,11 +857,7 @@ class Accounts:
                     id_key: mid,
                 }
                 or type(evidence["protocol_version"]) is not int
-                or not isinstance(mid, str)
-                or not mid.isascii()
-                or not mid.isdecimal()
-                or int(mid) <= 0
-                or str(int(mid)) != mid
+                or not self._valid_platform_user_id(platform, mid)
             ):
                 raise ValueError()
         except (OSError, ValueError, KeyError) as exc:
@@ -853,7 +918,7 @@ class Accounts:
             return {
                 "id": operation_id,
                 "verified_mid": mid,
-                **({"verified_uid": mid} if platform == "baidu" else {}),
+                **({"verified_uid": mid} if platform in ("baidu", "gdrive") else {}),
                 "ready": ready,
             }
 
@@ -863,7 +928,7 @@ class Accounts:
 
     def _evidence(self, operation):
         platform = operation.get("platform", "bilibili")
-        id_key = "verified_uid" if platform == "baidu" else "verified_mid"
+        id_key = "verified_uid" if platform in ("baidu", "gdrive") else "verified_mid"
         path = Path(operation["execution"]["result_path"])
         if path.resolve() != path.absolute() or path.stat().st_size > 65536:
             raise ValueError("unsafe result")
@@ -878,13 +943,7 @@ class Accounts:
             raise ValueError("wrong maintenance identity")
         if result.get("outcome") == "succeeded":
             mid = result.get(id_key)
-            if (
-                not isinstance(mid, str)
-                or not mid.isascii()
-                or not mid.isdecimal()
-                or str(int(mid)) != mid
-                or int(mid) <= 0
-            ):
+            if not self._valid_platform_user_id(platform, mid):
                 raise ValueError("wrong remote user id")
             reference = result.get("credential_reference")
             prefix = mid + "-"
@@ -915,11 +974,18 @@ class Accounts:
             vip_type = result.get("vip_type")
             if platform == "baidu" and type(vip_type) is int and vip_type >= 0:
                 parsed["vip_type"] = vip_type
+            root_fid = result.get("root_folder_id")
+            if (
+                platform == "gdrive"
+                and isinstance(root_fid, str)
+                and GDRIVE_REMOTE_FS_ID_PATTERN.fullmatch(root_fid)
+            ):
+                parsed["root_folder_id"] = root_fid
             return parsed
         code = result.get("error", {})
         code = code.get("code") if isinstance(code, dict) else None
         if (
-            platform == "baidu"
+            platform in ("baidu", "gdrive")
             and code == "CREDENTIAL_INVALID"
             and result.get("outcome") != "failed"
         ):
@@ -928,10 +994,16 @@ class Accounts:
             "QR_REQUEST_FAILED",
             "QR_UNAVAILABLE",
             "QR_EXPIRED",
+            "OAUTH_CLIENT_NOT_CONFIGURED",
+            "OAUTH_CLIENT_INVALID",
+            "LOGIN_ACCESS_DENIED",
+            "LOGIN_STATE_MISMATCH",
             "LOGIN_PLATFORM_ERROR",
             "LOGIN_NETWORK_FAILED",
             "LOGIN_PROTOCOL_ERROR",
             "LOGIN_LOCAL_TIMEOUT",
+            "NETWORK_RETRYABLE",
+            "RATE_LIMITED",
             "COORDINATOR_UNAVAILABLE",
             "MID_MISMATCH",
             "UID_MISMATCH",
@@ -954,7 +1026,12 @@ class Accounts:
         try:
             engine = self.deployment(platform)
         except Problem as exc:
-            if exc.code in ("engine_unavailable", "engine_incompatible"):
+            if exc.code in (
+                "engine_unavailable",
+                "engine_incompatible",
+                "oauth_client_not_configured",
+                "oauth_client_invalid",
+            ):
                 return exc.code
             raise
         if engine.build_id != operation["execution"]["engine_build_id"]:
@@ -983,7 +1060,7 @@ class Accounts:
                 )
 
         persist(execution)
-        subcmd = "supervised-validate" if platform == "baidu" else "validate"
+        subcmd = "supervised-validate" if platform in ("baidu", "gdrive") else "validate"
         try:
             host = JobHost(
                 execution,
@@ -1009,6 +1086,17 @@ class Accounts:
                     operation_id=identifier,
                     state_root=str(engine.state_root),
                     result_path=execution["result_path"],
+                    expected_uid=mid,
+                    credential_reference=reference,
+                )
+            elif platform == "gdrive":
+                payload = dict(
+                    protocol_version=1,
+                    operation_id=identifier,
+                    state_root=str(engine.state_root),
+                    result_path=execution["result_path"],
+                    oauth_client_file=str(engine.oauth_client_file),
+                    proxy_url=engine.proxy_url,
                     expected_uid=mid,
                     credential_reference=reference,
                 )
@@ -1232,6 +1320,8 @@ class Accounts:
                         prefs = dict(acct_row.get("preferences") or {})
                         if platform == "baidu" and "vip_type" in result:
                             prefs["vip_type"] = result["vip_type"]
+                        if platform == "gdrive" and "root_folder_id" in result:
+                            prefs["root_folder_id"] = result["root_folder_id"]
                         conn.execute(
                             update(db.accounts)
                             .where(db.accounts.c.id == account_id)
@@ -1244,22 +1334,31 @@ class Accounts:
                         )
                     else:
                         account_id = uid()
-                        prefs = (
-                            {
+                        if platform == "baidu":
+                            prefs = {
                                 "vip_type": result.get("vip_type", 0),
                                 "default_remote_directory": "/",
                                 "recent_remote_directories": [],
                             }
-                            if platform == "baidu"
-                            else {}
-                        )
+                        elif platform == "gdrive":
+                            prefs = {
+                                "default_remote_directory": "/",
+                                "recent_remote_directories": [],
+                                **(
+                                    {"root_folder_id": result["root_folder_id"]}
+                                    if result.get("root_folder_id")
+                                    else {}
+                                ),
+                            }
+                        else:
+                            prefs = {}
                         conn.execute(
                             insert(db.accounts).values(
                                 id=account_id,
                                 platform=platform,
                                 reference=f"{platform}:{mid}",
                                 display_name=result["display_name"],
-                                concurrency_limit=1 if platform == "baidu" else 3,
+                                concurrency_limit=1 if platform in ("baidu", "gdrive") else 3,
                                 remote_user_id=mid,
                                 credential_reference=reference,
                                 preferences=prefs,
@@ -1276,13 +1375,20 @@ class Accounts:
                         verified,
                         retry=meta.get("reason") == "credential_retry",
                         invalid=(
-                            current["platform"] == "baidu"
+                            current["platform"] in ("baidu", "gdrive")
                             and validation_error == "CREDENTIAL_INVALID"
                             and reference == old_reference
                         ),
                     )
                     if (
-                        validation_error == "IDENTITY_QUERY_FAILED"
+                        validation_error
+                        in (
+                            "IDENTITY_QUERY_FAILED",
+                            "NETWORK_RETRYABLE",
+                            "RATE_LIMITED",
+                            "OAUTH_CLIENT_NOT_CONFIGURED",
+                            "OAUTH_CLIENT_INVALID",
+                        )
                         and reference == old_reference
                         or validation_error == "engine_unavailable"
                         and old_reference
@@ -1323,37 +1429,54 @@ class Accounts:
         return self.service.mutate("account:enabled:" + account_id, key, body, lambda: None, action)
 
     def preferences(self, account_id, key, body: AccountPreferences):
-        from upload_platform.application.contracts import normalize_baidu_remote_path
+        from upload_platform.application.contracts import normalize_cloud_remote_path
 
         def prepare():
             normalized_default = None
             if body.default_remote_directory is not None:
                 try:
-                    normalized_default = normalize_baidu_remote_path(body.default_remote_directory)
+                    normalized_default = normalize_cloud_remote_path(body.default_remote_directory)
                 except ValueError as exc:
                     raise Problem("invalid_path", str(exc)) from exc
+            normalized_default_id = None
+            if body.default_remote_directory_id is not None:
+                cleaned_id = body.default_remote_directory_id.strip()
+                if cleaned_id:
+                    if not GDRIVE_FOLDER_ID_PATTERN.fullmatch(cleaned_id):
+                        raise Problem("invalid_path", "Google Drive 默认远端目录 ID 格式非法")
+                    normalized_default_id = cleaned_id
             normalized_recent = None
             if body.recent_remote_directories is not None:
                 seen, deduped = set(), []
                 for item in body.recent_remote_directories[:20]:
                     try:
-                        p = normalize_baidu_remote_path(item)
+                        p = normalize_cloud_remote_path(item)
                     except ValueError as exc:
                         raise Problem("invalid_path", str(exc)) from exc
                     if p.casefold() not in seen:
                         seen.add(p.casefold())
                         deduped.append(p)
                 normalized_recent = deduped
-            return normalized_default, normalized_recent
+            return normalized_default, normalized_default_id, normalized_recent
 
         def action(conn, prepared):
-            normalized_default, normalized_recent = prepared
+            normalized_default, normalized_default_id, normalized_recent = prepared
             account = db.get(conn, db.accounts, account_id)
-            if account["platform"] != "baidu":
-                raise Problem("unsupported_operation", "远端目录偏好仅适用于百度网盘账号", 409)
+            if account["platform"] not in ("baidu", "gdrive"):
+                raise Problem("unsupported_operation", "远端目录偏好仅适用于网盘账号", 409)
+            if (
+                "default_remote_directory_id" in body.model_fields_set
+                and account["platform"] != "gdrive"
+            ):
+                raise Problem(
+                    "unsupported_operation",
+                    "default_remote_directory_id 仅适用于 Google Drive 账号",
+                    409,
+                )
             prefs = dict(account.get("preferences") or {})
             if normalized_recent is not None:
                 prefs["recent_remote_directories"] = normalized_recent[:10]
+            prev_default = prefs.get("default_remote_directory", "/")
             if normalized_default is not None:
                 prefs["default_remote_directory"] = normalized_default
                 recents = [
@@ -1362,6 +1485,27 @@ class Accounts:
                     if isinstance(p, str) and p.casefold() != normalized_default.casefold()
                 ]
                 prefs["recent_remote_directories"] = [normalized_default, *recents][:10]
+                if (
+                    account["platform"] == "gdrive"
+                    and "default_remote_directory_id" not in body.model_fields_set
+                    and normalized_default != prev_default
+                ):
+                    prefs.pop("default_remote_directory_id", None)
+            if (
+                account["platform"] == "gdrive"
+                and "default_remote_directory_id" in body.model_fields_set
+            ):
+                effective_dir = prefs.get("default_remote_directory", "/")
+                if normalized_default_id is None:
+                    prefs.pop("default_remote_directory_id", None)
+                else:
+                    if effective_dir == "/" and normalized_default_id != "root":
+                        raise Problem(
+                            "invalid_path", "默认目录为根目录 / 时，目录 ID 只能为 root 或省略"
+                        )
+                    if effective_dir != "/" and normalized_default_id == "root":
+                        raise Problem("invalid_path", "默认目录非根目录时，目录 ID 不能为 root")
+                    prefs["default_remote_directory_id"] = normalized_default_id
             conn.execute(
                 update(db.accounts)
                 .where(db.accounts.c.id == account_id)

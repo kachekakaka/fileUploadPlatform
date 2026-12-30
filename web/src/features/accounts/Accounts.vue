@@ -15,7 +15,7 @@ const error = ref('')
 const prefMessage = ref('')
 const loading = ref(true)
 const action = ref('')
-const activePlatform = ref<'bilibili' | 'baidu'>('bilibili')
+const activePlatform = ref<'bilibili' | 'baidu' | 'gdrive'>('bilibili')
 const loginOpen = ref(false)
 const selected = ref<string | null>(null)
 const editingPrefId = ref<string | null>(null)
@@ -63,7 +63,7 @@ async function load() {
 }
 
 function openLogin(platformId: string, accountId: string | null) {
-  if (platformId !== 'bilibili' && platformId !== 'baidu') return
+  if (platformId !== 'bilibili' && platformId !== 'baidu' && platformId !== 'gdrive') return
   activePlatform.value = platformId
   selected.value = accountId
   loginOpen.value = true
@@ -99,11 +99,12 @@ async function savePref(account: Account) {
   error.value = ''
   prefMessage.value = ''
   try {
-    await manage(
-      `/accounts/${account.id}/preferences`,
-      { default_remote_directory: editingRemoteDir.value.trim() || '/' },
-      'PATCH',
-    )
+    const nextDir = editingRemoteDir.value.trim() || '/'
+    const payload: Record<string, unknown> = { default_remote_directory: nextDir }
+    if (account.platform === 'gdrive' && nextDir !== (account.preferences?.default_remote_directory || '/')) {
+      payload.default_remote_directory_id = null
+    }
+    await manage(`/accounts/${account.id}/preferences`, payload, 'PATCH')
     editingPrefId.value = null
     prefMessage.value = '已更新默认网盘目录偏好。'
     await load()
@@ -121,12 +122,12 @@ onMounted(() => {
 </script>
 <template>
   <header class="page-head">
-    <div><h1>账号</h1><p>添加、查看和维护 Bilibili 与百度网盘账号</p></div>
+    <div><h1>账号</h1><p>添加、查看和维护 Bilibili、百度网盘与 Google Drive 账号</p></div>
     <div class="row">
       <ElButton
         v-for="plat in realPlatforms"
         :key="plat.id"
-        :type="plat.id === 'baidu' ? 'primary' : 'default'"
+        :type="plat.id === 'baidu' || plat.id === 'gdrive' ? 'primary' : 'default'"
         :disabled="!plat.capabilities.login"
         :title="!plat.capabilities.login ? platformReason(plat.capabilities.login_reason || plat.reason) : undefined"
         @click="openLogin(plat.id, null)"
@@ -141,7 +142,7 @@ onMounted(() => {
   <p v-if="prefMessage" class="notice" role="status">{{ prefMessage }}</p>
   <template v-for="plat in realPlatforms" :key="'notice-' + plat.id">
     <p v-if="!plat.capabilities.login" class="notice">
-      {{ platformName(plat.id) }}扫码暂不可用：{{ platformReason(plat.capabilities.login_reason || plat.reason) }}
+      {{ platformName(plat.id) }}{{ plat.id === 'gdrive' ? '授权' : '扫码' }}暂不可用：{{ platformReason(plat.capabilities.login_reason || plat.reason) }}
     </p>
   </template>
   <section class="panel">
@@ -166,7 +167,7 @@ onMounted(() => {
               </small>
             </td>
             <td>
-              <template v-if="account.platform === 'baidu'">
+              <template v-if="account.platform === 'baidu' || account.platform === 'gdrive'">
                 <form v-if="editingPrefId === account.id" class="row" @submit.prevent="savePref(account)">
                   <input v-model="editingRemoteDir" aria-label="默认网盘目录" placeholder="/备份" />
                   <ElButton native-type="submit" size="small" type="primary" :loading="action === 'pref:' + account.id">保存</ElButton>
@@ -190,7 +191,7 @@ onMounted(() => {
                 :disabled="!canLogin(account.platform)"
                 @click="openLogin(account.platform, account.id)"
               >
-                重新扫码
+                {{ account.platform === 'gdrive' ? '重新授权' : '重新扫码' }}
               </ElButton>
               <ElButton size="small" :disabled="!!action" @click="toggle(account)">
                 {{ account.enabled ? '停用' : '启用' }}
@@ -210,6 +211,7 @@ onMounted(() => {
       :open="loginOpen && activePlatform === plat.id"
       :initial-sessions="sessionsByPlatform[plat.id] ?? []"
       :initial-error="activePlatform === plat.id ? sessionError : ''"
+      :allow-loopback-oauth="Boolean(plat.engine_build?.endsWith('-fixture'))"
       @changed="load"
     />
   </template>

@@ -48,11 +48,13 @@ def _make_baidu_config(tmp_path: Path, state_root: Path | None = None) -> BaiduE
 
 
 def test_registry_lists_explicit_platforms_and_rejects_unknown():
-    assert REGISTERED_PLATFORMS == ("bilibili", "baidu", "fake")
+    assert REGISTERED_PLATFORMS == ("bilibili", "baidu", "gdrive", "fake")
     assert get_platform("bilibili").id == "bilibili"
     assert get_platform("baidu").id == "baidu"
+    assert get_platform("gdrive").id == "gdrive"
     assert get_platform("fake").id == "fake"
     assert get_platform("baidu").allowed_modes == frozenset({"file_set"})
+    assert get_platform("gdrive").allowed_modes == frozenset({"file_set"})
     assert get_platform("bilibili").allowed_modes == frozenset({"multipart", "independent"})
 
     with pytest.raises(Problem) as exc:
@@ -69,7 +71,9 @@ def test_baidu_descriptor_honestly_reports_capabilities_and_unimplemented_execut
             cfg, login_caps, {"bilibili": 0, "baidu": 0, "fake": 1}
         )
     }
-    assert set(descriptors) == {"bilibili", "baidu", "fake"}
+    assert set(descriptors) == {"bilibili", "baidu", "gdrive", "fake"}
+    assert descriptors["gdrive"]["configured"] is False
+    assert descriptors["gdrive"]["reason"] == "engine_not_configured"
     baidu = descriptors["baidu"]
     assert baidu["implemented"] is False
     assert baidu["configured"] is False

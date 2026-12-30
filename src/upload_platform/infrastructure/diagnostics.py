@@ -16,13 +16,14 @@ _AUTH_HEADER = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|(?:(?:bearer|basic|token)\s+)?[^\s,;'\")}\]]+)"
 )
 _BEARER_TOKEN = re.compile(r"(?i)\b(bearer\s+)[^\s,;'\")}\]]+")
-_URL_PATTERN = re.compile(r"https?://[^\s'\"<>)}\]]+")
-_URL_USERINFO = re.compile(r"(https?://)([^/\s@]+)@")
+_URL_PATTERN = re.compile(r"(?i)(?:https?|socks5h?)://[^\s'\"<>)}\]]+")
+_URL_USERINFO = re.compile(r"(?i)((?:https?|socks5h?)://)([^/\s@]+)@")
 _URL_QUERY_VALUE = re.compile(r"([?#&][^=&#\s]+)=([^&#\s]*)")
 
 _SENSITIVE_KEYS = (
     "SESSDATA|bili_jct|DedeUserID__ckMd5|DedeUserID|"
     "BDUSS|STOKEN|PANPSC|BAIDUID|pass_token|bdstoken|"
+    "session_uri|client_secret|code_verifier|"
     "authorization|access_token|refresh_token|access_key|credentials|credential|"
     "password|passwd|secret|cookies|cookie|token|api_key|apikey|session_id|csrf"
 )
